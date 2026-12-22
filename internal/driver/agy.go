@@ -29,7 +29,10 @@ func (AgyDriver) ResumeHint(sessionID, workDir string) string {
 	return formatResumeHint(workDir, "agy -r "+shellQuote(sessionID))
 }
 
-const agyReadonlySettings = `{"permissions":{"allow":["read_file(*)"]}}`
+const (
+	agyReadonlySettings       = `{"permissions":{"allow":["read_file(*)"]}}`
+	agyWorkspaceWriteSettings = `{"toolPermission":"proceed-in-sandbox"}`
+)
 
 func (AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	// agy -p takes the prompt directly via argv (no shell interpolation via os/exec).
@@ -47,7 +50,7 @@ func (AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	case protocol.SandboxReadonly:
 		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyReadonlySettings)
 	case protocol.SandboxWorkspaceWrite:
-		args = append(args, "--mode", "auto", "--sandbox")
+		args = append(args, "--mode", "accept-edits", "--sandbox", "--settings", agyWorkspaceWriteSettings)
 	case protocol.SandboxFullAccess:
 		args = append(args, "--dangerously-skip-permissions")
 	default:

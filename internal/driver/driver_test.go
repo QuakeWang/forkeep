@@ -2,7 +2,6 @@ package driver
 
 import (
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
@@ -127,24 +126,24 @@ func hasFlagValue(args []string, flag, val string) bool {
 func TestAgyCommandSandboxFlags(t *testing.T) {
 	d := AgyDriver{}
 
+	const wantReadonlySettings = `{"permissions":{"allow":["read_file(*)"]}}`
 	ro, err := d.BuildCommand(LaunchSpec{Prompt: "inspect", Sandbox: protocol.SandboxReadonly})
 	if err != nil {
 		t.Fatalf("readonly BuildCommand: %v", err)
 	}
 	if !hasFlagValue(ro.Args, "--mode", "plan") || !slices.Contains(ro.Args, "--sandbox") ||
-		!hasFlagValue(ro.Args, "--settings", agyReadonlySettings) {
+		!hasFlagValue(ro.Args, "--settings", wantReadonlySettings) {
 		t.Fatalf("unexpected agy readonly args: %v", ro.Args)
 	}
-	if strings.Contains(agyReadonlySettings, "command(") || strings.Contains(agyReadonlySettings, "write_file(") {
-		t.Fatalf("readonly settings must not grant command or write_file: %s", agyReadonlySettings)
-	}
 
+	const wantWorkspaceWriteSettings = `{"toolPermission":"proceed-in-sandbox"}`
 	ww, err := d.BuildCommand(LaunchSpec{Prompt: "edit", Sandbox: protocol.SandboxWorkspaceWrite})
 	if err != nil {
 		t.Fatalf("workspace_write BuildCommand: %v", err)
 	}
-	if !hasFlagValue(ww.Args, "--mode", "auto") || !slices.Contains(ww.Args, "--sandbox") ||
-		slices.Contains(ww.Args, "accept-edits") || slices.Contains(ww.Args, "--dangerously-skip-permissions") {
+	if !hasFlagValue(ww.Args, "--mode", "accept-edits") || !slices.Contains(ww.Args, "--sandbox") ||
+		!hasFlagValue(ww.Args, "--settings", wantWorkspaceWriteSettings) ||
+		hasFlagValue(ww.Args, "--mode", "auto") || slices.Contains(ww.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("unexpected agy workspace_write args: %v", ww.Args)
 	}
 
