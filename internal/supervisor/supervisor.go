@@ -452,7 +452,14 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	case terminalErr:
 		result.ExecStatus = protocol.ExecCrashed
 		if result.ErrorMessage == "" {
+			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
+		}
+		if result.ErrorMessage == "" {
 			result.ErrorMessage = "provider reported an error event"
+		}
+	default:
+		if result.LastMessage == "" && result.ErrorMessage == "" && len(stderrTail) > 0 {
+			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
 		}
 	}
 	return result

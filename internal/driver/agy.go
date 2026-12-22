@@ -30,6 +30,11 @@ func (d AgyDriver) ResumeHint(sessionID, workDir string) string {
 	return formatResumeHint(workDir, d.BinaryName(), "-r", sessionID)
 }
 
+const (
+	agyReadonlySettings       = `{"permissions":{"allow":["read_file(*)"]}}`
+	agyWorkspaceWriteSettings = `{"toolPermission":"proceed-in-sandbox"}`
+)
+
 func (d AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	// agy -p takes the prompt directly via argv (no shell interpolation via os/exec).
 	args := []string{"-p", spec.Prompt, "--output-format", "stream-json"}
@@ -44,9 +49,9 @@ func (d AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	}
 	switch spec.Sandbox {
 	case protocol.SandboxReadonly:
-		args = append(args, "--mode", "plan", "--sandbox")
+		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyReadonlySettings)
 	case protocol.SandboxWorkspaceWrite:
-		args = append(args, "--mode", "accept-edits", "--sandbox")
+		args = append(args, "--mode", "accept-edits", "--sandbox", "--settings", agyWorkspaceWriteSettings)
 		for _, dir := range spec.WritableDirs {
 			args = append(args, "--add-dir", dir)
 		}
@@ -124,8 +129,11 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		respText, _ := res["response"].(string)
 		if strings.EqualFold(status, "ERROR") || strings.EqualFold(status, "FAILED") {
 			errText := respText
-			if errText == "" {
+			if strings.TrimSpace(errText) == "" {
 				errText, _ = res["error"].(string)
+			}
+			if strings.TrimSpace(errText) == "" {
+				errText = formatAgyDeniedActionsError(res["denied_actions"])
 			}
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp: now,
@@ -140,6 +148,13 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				Text:          respText,
 				TurnCompleted: true,
 				Raw:           append([]byte(nil), line...),
+			})
+		} else if deniedErr := formatAgyDeniedActionsError(res["denied_actions"]); deniedErr != "" {
+			events = append(events, protocol.NormalizedEvent{
+				Timestamp: now,
+				Kind:      protocol.EventError,
+				Text:      deniedErr,
+				Raw:       append([]byte(nil), line...),
 			})
 		} else {
 			events = append(events, protocol.NormalizedEvent{
@@ -202,6 +217,47 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 		})
 	}
 	return models, nil
+}
+
+func formatAgyDeniedActionsError(v any) string {
+	items, _ := v.([]any)
+	if len(items) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(items))
+	labels := make([]string, 0, len(items))
+	for _, item := range items {
+		var label string
+		switch m := item.(type) {
+		case map[string]any:
+			action, _ := m["action"].(string)
+			display, _ := m["display_name"].(string)
+			action = strings.TrimSpace(action)
+			display = strings.TrimSpace(display)
+			switch {
+			case action != "" && display != "" && !strings.EqualFold(action, display):
+				label = fmt.Sprintf("%s (%s)", action, display)
+			case action != "":
+				label = action
+			case display != "":
+				label = display
+			}
+		case string:
+			label = strings.TrimSpace(m)
+		}
+		if label == "" {
+			continue
+		}
+		if _, dup := seen[label]; dup {
+			continue
+		}
+		seen[label] = struct{}{}
+		labels = append(labels, label)
+	}
+	if len(labels) == 0 {
+		return "agy headless permission denied (unknown action)"
+	}
+	return fmt.Sprintf("agy headless permission denied: %s", strings.Join(labels, ", "))
 }
 
 func modelIDCarriesEffort(modelID, effort string) bool {
