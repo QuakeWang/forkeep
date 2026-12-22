@@ -1,0 +1,413 @@
+package protocol
+
+import "encoding/json"
+
+type SandboxPolicy string
+
+const (
+	SandboxReadonly       SandboxPolicy = "readonly"
+	SandboxWorkspaceWrite SandboxPolicy = "workspace_write"
+	SandboxFullAccess     SandboxPolicy = "full_access"
+)
+
+type TaskMode string
+
+const (
+	ModeReadonly TaskMode = "readonly"
+	ModeEdit     TaskMode = "edit"
+)
+
+type Placement string
+
+const (
+	PlacementCurrent     Placement = "current"
+	PlacementNewWorktree Placement = "new_worktree"
+)
+
+type TaskStatus string
+
+const (
+	TaskRunning TaskStatus = "running"
+	TaskDormant TaskStatus = "dormant"
+	TaskClosed  TaskStatus = "closed"
+)
+
+type DispatchKind string
+
+const (
+	DispatchInitial  DispatchKind = "initial"
+	DispatchFollowup DispatchKind = "followup"
+	DispatchRetry    DispatchKind = "retry"
+)
+
+type ExecStatus string
+
+const (
+	ExecRunning     ExecStatus = "running"
+	ExecCompleted   ExecStatus = "completed"
+	ExecStartFailed ExecStatus = "start_failed"
+	ExecTimedOut    ExecStatus = "timed_out"
+	ExecStopped     ExecStatus = "stopped"
+	ExecCrashed     ExecStatus = "crashed"
+)
+
+func (s ExecStatus) IsTerminal() bool {
+	return s != ExecRunning && s != ""
+}
+
+func (s ExecStatus) IsInfraFailure() bool {
+	return s == ExecStartFailed || s == ExecTimedOut || s == ExecCrashed
+}
+
+type WorkOutcome string
+
+const (
+	OutcomeDone               WorkOutcome = "done"
+	OutcomeFindingsReported   WorkOutcome = "findings_reported"
+	OutcomeNeedsClarification WorkOutcome = "needs_clarification"
+	OutcomeBlocked            WorkOutcome = "blocked"
+	OutcomeUnreported         WorkOutcome = "unreported"
+)
+
+type EventKind string
+
+const (
+	EventSessionBound EventKind = "session_bound"
+	EventThought      EventKind = "thought"
+	EventToolCall     EventKind = "tool_call"
+	EventMessage       EventKind = "message"
+	EventError         EventKind = "error"
+	EventUsage         EventKind = "usage"
+	EventTurnCompleted EventKind = "turn_completed"
+)
+
+type ErrorBody struct {
+	Code      string         `json:"code"`
+	Message   string         `json:"message"`
+	Data      map[string]any `json:"data,omitempty"`
+	NextSteps []string       `json:"next_steps,omitempty"`
+}
+
+func (e *ErrorBody) Error() string {
+	return e.Code + ": " + e.Message
+}
+
+type Envelope struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *ErrorBody      `json:"error,omitempty"`
+}
+
+type Task struct {
+	ID                string     `json:"id"`
+	Name              string     `json:"name,omitempty"`
+	RepoRoot          string     `json:"repo_root"`
+	Title             string     `json:"title"`
+	Mode              TaskMode   `json:"mode"`
+	Placement         Placement  `json:"placement"`
+	WorktreePath      string     `json:"worktree_path"`
+	BranchName        string     `json:"branch_name,omitempty"`
+	BaseCommit        string     `json:"base_commit,omitempty"`
+	Status            TaskStatus `json:"status"`
+	ActiveDispatchID  string     `json:"active_dispatch_id,omitempty"`
+	SessionAgentID    string     `json:"session_agent_id,omitempty"`
+	ProviderSessionID string     `json:"provider_session_id,omitempty"`
+	LastHeadSHA       string     `json:"last_head_sha,omitempty"`
+	LastDirtyHash     string     `json:"last_dirty_hash,omitempty"`
+	CreatedAt         int64      `json:"created_at"`
+	UpdatedAt         int64      `json:"updated_at"`
+}
+
+type TokenUsage struct {
+	InputTokens       int64 `json:"input_tokens,omitempty"`
+	CachedInputTokens int64 `json:"cached_input_tokens,omitempty"`
+	OutputTokens      int64 `json:"output_tokens,omitempty"`
+}
+
+type WorkerReport struct {
+	Outcome           WorkOutcome `json:"outcome"`
+	Summary           string      `json:"summary"`
+	FinalMessagePath  string      `json:"final_message_path,omitempty"`
+	Question          string      `json:"question,omitempty"`
+	ChangedFiles      []string    `json:"changed_files,omitempty"`
+	ChangedFilesTotal int         `json:"changed_files_total,omitempty"`
+	DiffStat          string      `json:"diff_stat,omitempty"`
+	Usage             *TokenUsage `json:"usage,omitempty"`
+}
+
+type Dispatch struct {
+	ID                string        `json:"id"`
+	TaskID            string        `json:"task_id"`
+	SeqNo             int           `json:"seq_no"`
+	Kind              DispatchKind  `json:"kind"`
+	Depth             int           `json:"depth"`
+	AgentID           string        `json:"agent_id"`
+	ResolvedModel     string        `json:"resolved_model,omitempty"`
+	ResolvedEffort    string        `json:"resolved_effort,omitempty"`
+	SandboxPolicy     SandboxPolicy `json:"sandbox_policy"`
+	ProviderSessionID string        `json:"provider_session_id,omitempty"`
+	PID               int           `json:"pid,omitempty"`
+	PGID              int           `json:"pgid,omitempty"`
+	ExecStatus        ExecStatus    `json:"exec_status"`
+	WorkOutcome       WorkOutcome   `json:"work_outcome"`
+	DeltaInjected     bool          `json:"delta_injected"`
+	ArtifactDir       string        `json:"artifact_dir"`
+	Report            *WorkerReport `json:"report,omitempty"`
+	ExitCode          *int          `json:"exit_code,omitempty"`
+	ErrorMessage      string        `json:"error_message,omitempty"`
+	LastActivityAt    int64         `json:"last_activity_at"`
+	StartedAt         int64         `json:"started_at"`
+	EndedAt           int64         `json:"ended_at,omitempty"`
+}
+
+type NormalizedEvent struct {
+	Seq               int64           `json:"seq"`
+	Timestamp         int64           `json:"ts"`
+	Kind              EventKind       `json:"kind"`
+	ProviderSessionID string          `json:"provider_session_id,omitempty"`
+	Text              string          `json:"text,omitempty"`
+	Usage             *TokenUsage     `json:"usage,omitempty"`
+	TurnCompleted     bool            `json:"turn_completed,omitempty"`
+	Raw               json.RawMessage `json:"raw,omitempty"`
+}
+
+type ModelInfo struct {
+	AgentID          string   `json:"agent_id"`
+	ID               string   `json:"id"`
+	DisplayName      string   `json:"display_name"`
+	SupportedEfforts []string `json:"supported_efforts,omitempty"`
+	DefaultEffort    string   `json:"default_effort,omitempty"`
+	IsDefault        bool     `json:"is_default,omitempty"`
+}
+
+type HealthReport struct {
+	AgentID   string `json:"agent_id"`
+	Installed bool   `json:"installed"`
+	Binary    string `json:"binary,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// RPC Requests and Responses
+
+type SpawnRequest struct {
+	Agent             string        `json:"agent"`
+	Model             string        `json:"model,omitempty"`
+	Effort            string        `json:"effort,omitempty"`
+	Mode              TaskMode      `json:"mode"`
+	Worktree          Placement     `json:"worktree"`
+	Name              string        `json:"name,omitempty"`
+	Reuse             bool          `json:"reuse,omitempty"`
+	SetupCmd          string        `json:"setup_cmd,omitempty"`
+	Title             string        `json:"title,omitempty"`
+	SpecFile          string        `json:"spec_file"`
+	Cwd               string        `json:"cwd"`
+	BaseRef           string        `json:"base_ref,omitempty"`
+	CallerDepth       *int          `json:"caller_depth,omitempty"`
+	Sandbox           SandboxPolicy `json:"sandbox,omitempty"`
+	WallTimeoutSec    int           `json:"wall_timeout_sec,omitempty"`
+	IdleTimeoutSec    int           `json:"idle_timeout_sec,omitempty"`
+	AllowInPlaceNoGit bool          `json:"allow_in_place_no_git,omitempty"`
+	AllowSharedEdit   bool          `json:"allow_shared_edit,omitempty"`
+}
+
+type SpawnResponse struct {
+	TaskID         string        `json:"task_id"`
+	TaskName       string        `json:"task_name,omitempty"`
+	Reused         bool          `json:"reused,omitempty"`
+	DispatchID     string        `json:"dispatch_id"`
+	AgentID        string        `json:"agent_id"`
+	ResolvedModel  string        `json:"resolved_model,omitempty"`
+	ResolvedEffort string        `json:"resolved_effort,omitempty"`
+	SandboxPolicy  SandboxPolicy `json:"sandbox_policy"`
+	WorktreePath   string        `json:"worktree_path"`
+	BranchName     string        `json:"branch_name,omitempty"`
+	ExecStatus     ExecStatus    `json:"exec_status"`
+	Warnings       []string      `json:"warnings,omitempty"`
+	NextSteps      []string      `json:"next_steps,omitempty"`
+}
+
+type SendRequest struct {
+	TaskID         string `json:"task_id"`
+	BodyFile       string `json:"body_file"`
+	Cwd            string `json:"cwd,omitempty"`
+	Interrupt      bool   `json:"interrupt,omitempty"`
+	PromoteEdit     bool   `json:"promote_edit,omitempty"`
+	AllowSharedEdit bool   `json:"allow_shared_edit,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	WallTimeoutSec int    `json:"wall_timeout_sec,omitempty"`
+	IdleTimeoutSec int    `json:"idle_timeout_sec,omitempty"`
+}
+
+type RetryRequest struct {
+	TaskID         string `json:"task_id"`
+	SpecFile       string `json:"spec_file,omitempty"`
+	Cwd            string `json:"cwd,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+	Agent          string `json:"agent,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
+	WallTimeoutSec int    `json:"wall_timeout_sec,omitempty"`
+	IdleTimeoutSec int    `json:"idle_timeout_sec,omitempty"`
+}
+
+type WaitRequest struct {
+	DispatchIDs []string `json:"dispatch_ids"`
+	Cwd         string   `json:"cwd,omitempty"`
+	BudgetSec   int      `json:"budget_sec,omitempty"`
+	Any         bool     `json:"any,omitempty"`
+}
+
+type WaitDispatchItem struct {
+	DispatchID         string        `json:"dispatch_id"`
+	TaskID             string        `json:"task_id"`
+	TaskName           string        `json:"task_name,omitempty"`
+	AgentID            string        `json:"agent_id"`
+	ResolvedModel      string        `json:"resolved_model,omitempty"`
+	ResolvedEffort     string        `json:"resolved_effort,omitempty"`
+	ExecStatus         ExecStatus    `json:"exec_status"`
+	WorkOutcome        WorkOutcome   `json:"work_outcome"`
+	ElapsedSec         int64         `json:"elapsed_sec"`
+	LastActivityAgeSec int64         `json:"last_activity_age_sec"`
+	TurnCount          int           `json:"turn_count"`
+	WorktreePath       string        `json:"worktree_path"`
+	BranchName         string        `json:"branch_name,omitempty"`
+	ArtifactDir        string        `json:"artifact_dir"`
+	ResumeCommand      string        `json:"resume_command,omitempty"`
+	ExitCode           *int          `json:"exit_code,omitempty"`
+	ErrorMessage       string        `json:"error_message,omitempty"`
+	RecentActions      []string      `json:"recent_actions,omitempty"`
+	Report             *WorkerReport `json:"report,omitempty"`
+}
+
+type WaitResponse struct {
+	AllSettled bool               `json:"all_settled"`
+	Dispatches []WaitDispatchItem `json:"dispatches"`
+	NextSteps  []string           `json:"next_steps,omitempty"`
+}
+
+type LogsRequest struct {
+	DispatchID string `json:"dispatch_id"`
+	Cursor     int64  `json:"cursor"`
+	Limit      int    `json:"limit"`
+	Raw        bool   `json:"raw"`
+}
+
+type LogsResponse struct {
+	DispatchID string            `json:"dispatch_id"`
+	ExecStatus ExecStatus        `json:"exec_status"`
+	Events     []NormalizedEvent `json:"events,omitempty"`
+	RawLines   []string          `json:"raw_lines,omitempty"`
+	NextCursor int64             `json:"next_cursor"`
+	HasMore    bool              `json:"has_more"`
+}
+
+type DiffRequest struct {
+	TaskID   string `json:"task_id"`
+	Cwd      string `json:"cwd,omitempty"`
+	StatOnly bool   `json:"stat_only"`
+}
+
+type DiffResponse struct {
+	TaskID       string   `json:"task_id"`
+	WorktreePath string   `json:"worktree_path"`
+	BranchName   string   `json:"branch_name,omitempty"`
+	BaseCommit   string   `json:"base_commit,omitempty"`
+	ChangedFiles []string `json:"changed_files"`
+	DiffStat     string   `json:"diff_stat"`
+	Patch        string   `json:"patch,omitempty"`
+	Truncated    bool     `json:"truncated,omitempty"`
+}
+
+type StopRequest struct {
+	DispatchID string `json:"dispatch_id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+type StopResponse struct {
+	DispatchID string     `json:"dispatch_id"`
+	TaskID     string     `json:"task_id"`
+	ExecStatus ExecStatus `json:"exec_status"`
+	Confirmed  bool       `json:"confirmed"`
+}
+
+type CloseRequest struct {
+	TaskID          string `json:"task_id"`
+	Cwd             string `json:"cwd,omitempty"`
+	CleanupWorktree bool   `json:"cleanup_worktree"`
+	DiscardChanges  bool   `json:"discard_changes"`
+}
+
+type CloseResponse struct {
+	TaskID          string     `json:"task_id"`
+	Status          TaskStatus `json:"status"`
+	WorktreeRemoved bool       `json:"worktree_removed"`
+	Note            string     `json:"note,omitempty"`
+}
+
+type PSResponse struct {
+	DaemonPID     int             `json:"daemon_pid"`
+	DaemonUptimeS int64           `json:"daemon_uptime_sec"`
+	Tasks         []PSTaskSummary `json:"tasks"`
+}
+
+type PSTaskSummary struct {
+	Task           Task      `json:"task"`
+	LatestDispatch *Dispatch `json:"latest_dispatch,omitempty"`
+	RecentActions  []string  `json:"recent_actions,omitempty"`
+	ResumeCommand  string    `json:"resume_command,omitempty"`
+}
+
+type ModelsRequest struct {
+	Agent   string `json:"agent,omitempty"`
+	Query   string `json:"query,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Refresh bool   `json:"refresh"`
+}
+
+type ResolvedModelInfo struct {
+	AgentID     string `json:"agent_id"`
+	ModelID     string `json:"model_id"`
+	DisplayName string `json:"display_name"`
+	Effort      string `json:"effort,omitempty"`
+}
+
+type ModelsResponse struct {
+	Models   []ModelInfo        `json:"models"`
+	Resolved *ResolvedModelInfo `json:"resolved,omitempty"`
+	Warnings []string           `json:"warnings,omitempty"`
+}
+
+type DoctorResponse struct {
+	DaemonRunning bool           `json:"daemon_running"`
+	DaemonPID     int            `json:"daemon_pid,omitempty"`
+	DataDir       string         `json:"data_dir"`
+	DBPath        string         `json:"db_path"`
+	SocketPath    string         `json:"socket_path"`
+	Agents        []HealthReport `json:"agents"`
+}
+
+type GCRequest struct {
+	DryRun   bool `json:"dry_run"`
+	MaxAgeHr int  `json:"max_age_hours,omitempty"`
+}
+
+type GCItem struct {
+	TaskID       string `json:"task_id"`
+	WorktreePath string `json:"worktree_path"`
+	Action       string `json:"action"` // "removed" | "would_remove" | "retained_dirty" | "retained_active"
+	Reason       string `json:"reason,omitempty"`
+}
+
+type GCResponse struct {
+	Items []GCItem `json:"items"`
+}
+
+type HealthCheckResponse struct {
+	Status    string `json:"status"`
+	PID       int    `json:"pid"`
+	Version   string `json:"version"`
+	UptimeSec int64  `json:"uptime_sec"`
+	Active    int    `json:"active_dispatches"`
+}

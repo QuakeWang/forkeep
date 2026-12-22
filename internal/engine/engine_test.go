@@ -1,0 +1,555 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+type fakeDriver struct {
+	id       string
+	script   string
+	listHook func()
+}
+
+func (f fakeDriver) ID() string         { return f.id }
+func (f fakeDriver) BinaryName() string { return "sh" }
+func (f fakeDriver) ProbeHealth(context.Context) protocol.HealthReport {
+	return protocol.HealthReport{AgentID: f.id, Installed: true, Binary: "/bin/sh"}
+}
+func (f fakeDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) {
+	if f.listHook != nil {
+		f.listHook()
+	}
+	return []protocol.ModelInfo{{AgentID: f.id, ID: "test-model", DisplayName: "Test Model", SupportedEfforts: []string{"low", "high"}}}, nil
+}
+func (f fakeDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", f.script, "worker", spec.ResumeSessionID}, Stdin: spec.Prompt}, nil
+}
+func (f fakeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	var m map[string]string
+	if json.Unmarshal(line, &m) != nil {
+		return nil
+	}
+	switch m["type"] {
+	case "session":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventSessionBound, ProviderSessionID: m["id"]}}
+	case "msg":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m["text"]}}
+	case "tool":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m["text"]}}
+	case "err":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m["text"]}}
+	case "usage":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventUsage, Usage: &protocol.TokenUsage{InputTokens: 1000, CachedInputTokens: 800, OutputTokens: 50}}}
+	}
+	return nil
+}
+func (f fakeDriver) ResumeHint(sessionID, workDir string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return "cd " + workDir + " && " + f.id + " -r " + sessionID
+}
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	repo, err := workspace.CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "t@e.com"}, {"config", "user.name", "T"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repo, "app.txt"), []byte("v1\n"), 0o644)
+	for _, args := range [][]string{{"add", "app.txt"}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		_ = cmd.Run()
+	}
+	return repo
+}
+
+func setupEngineTest(t *testing.T, drvs ...driver.Driver) (*Engine, string, string) {
+	t.Helper()
+	home := t.TempDir()
+	paths := config.Paths{
+		DataDir: home, ConfigPath: filepath.Join(home, "config.json"), DBPath: filepath.Join(home, "state.db"),
+		SocketPath: filepath.Join(home, "forkeep.sock"), LockPath: filepath.Join(home, "daemon.lock"),
+		DispatchesDir: filepath.Join(home, "dispatches"), WorktreesDir: filepath.Join(home, "worktrees"),
+	}
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := config.DefaultConfig()
+	cfg.MaxDepth = 1
+	repo := initTestRepo(t)
+	brief := filepath.Join(t.TempDir(), "brief.md")
+	_ = os.WriteFile(brief, []byte("Role preamble.\n\n## Fix timezone contract\nDetails.\n"), 0o644)
+	return New(st, driver.NewRegistry(drvs...), cfg, paths), repo, brief
+}
+
+func waitBound(t *testing.T, eng *Engine, taskID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if tk, err := eng.store.GetTask(context.Background(), taskID); err == nil && tk.ProviderSessionID != "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for session binding on %s", taskID)
+}
+
+func TestCoreLifecycleNamedReusePromoteDeltaAndDepth(t *testing.T) {
+	ctx := context.Background()
+	script := `cat > /dev/null; echo '{"type":"session","id":"sess-core"}'; printf '{"type":"msg","text":"resume=%s depth=%s"}\n' "$1" "$FORKEEP_DEPTH"`
+	eng, repoA, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script}, fakeDriver{id: "other", script: script})
+	repoB := initTestRepo(t)
+
+	// Spawn named readonly task; title prefers Markdown heading.
+	sp1, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Name: "coder", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repoA})
+	if err != nil || sp1.TaskName != "coder" || sp1.Reused {
+		t.Fatalf("spawn1: %+v err=%v", sp1, err)
+	}
+	w1, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{"coder"}, Cwd: repoA, BudgetSec: 10})
+	if err != nil || !w1.AllSettled || w1.Dispatches[0].Report.Summary != "resume= depth=0" {
+		t.Fatalf("wait1 by name: %+v err=%v", w1, err)
+	}
+	if tk, _ := eng.store.GetTask(ctx, sp1.TaskID); tk.Title != "Fix timezone contract" {
+		t.Fatalf("expected markdown heading title, got %q", tk.Title)
+	}
+
+	// Nesting depth enforcement: depth 0 -> child depth 1 OK, depth 1 -> depth 2 rejected.
+	d0, d1 := 0, 1
+	if spC, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repoB, CallerDepth: &d0}); err != nil {
+		t.Fatalf("depth 1 spawn failed: %v", err)
+	} else {
+		_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spC.DispatchID}, BudgetSec: 10})
+	}
+	if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repoB, CallerDepth: &d1}); !isErrorCode(err, "depth_limit_exceeded") {
+		t.Fatalf("expected depth_limit_exceeded, got %v", err)
+	}
+
+	// Duplicate open name refused without --reuse; incompatible --reuse refused.
+	if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Name: "coder", SpecFile: brief, Cwd: repoA}); !isErrorCode(err, "task_name_exists") {
+		t.Fatalf("expected task_name_exists, got %v", err)
+	}
+	if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "other", Name: "coder", Reuse: true, SpecFile: brief, Cwd: repoA}); !isErrorCode(err, "reuse_conflict") {
+		t.Fatalf("expected reuse_conflict, got %v", err)
+	}
+
+	// External workspace change triggers delta injection on --reuse / send.
+	_ = os.WriteFile(filepath.Join(repoA, "app.txt"), []byte("external-v2\n"), 0o644)
+	sp2, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Name: "coder", Reuse: true, SpecFile: brief, Cwd: repoA})
+	if err != nil || !sp2.Reused || !strings.Contains(strings.Join(sp2.Warnings, "\n"), "external_delta_injected") {
+		t.Fatalf("reuse with delta: %+v err=%v", sp2, err)
+	}
+	w2, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp1.TaskID, "coder", sp2.DispatchID}, Cwd: repoA, BudgetSec: 10})
+	if len(w2.Dispatches) != 1 || w2.Dispatches[0].TurnCount != 2 || w2.Dispatches[0].Report.Summary != "resume=sess-core depth=0" {
+		t.Fatalf("dedup wait2: %+v", w2)
+	}
+
+	// --promote-edit upgrades readonly -> edit in the same session; non-git promote refused.
+	spP, err := eng.Send(ctx, protocol.SendRequest{TaskID: "coder", Cwd: repoA, BodyFile: brief, PromoteEdit: true})
+	if err != nil || spP.SandboxPolicy != protocol.SandboxWorkspaceWrite {
+		t.Fatalf("promote-edit: %+v err=%v", spP, err)
+	}
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spP.DispatchID}, BudgetSec: 10})
+	if tk, _ := eng.store.GetTask(ctx, sp1.TaskID); tk.Mode != protocol.ModeEdit {
+		t.Fatalf("expected task promoted to edit, got %+v", tk)
+	}
+	nonGit := t.TempDir()
+	spNG, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: nonGit})
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spNG.DispatchID}, BudgetSec: 10})
+	if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: spNG.TaskID, BodyFile: brief, PromoteEdit: true}); !isErrorCode(err, "non_git_edit_requires_opt_in") {
+		t.Fatalf("expected non_git_edit_requires_opt_in, got %v", err)
+	}
+
+	// PS compact omits report, verbose includes it, close clears resume_command and hides from --open.
+	psCompact, err := eng.PS(ctx, repoA, true, false)
+	if err != nil || len(psCompact.Tasks) != 1 || psCompact.Tasks[0].LatestDispatch.Report != nil || psCompact.Tasks[0].ResumeCommand == "" {
+		t.Fatalf("compact ps: %+v err=%v", psCompact, err)
+	}
+	psVerbose, _ := eng.PS(ctx, repoA, true, true)
+	if len(psVerbose.Tasks) != 1 || psVerbose.Tasks[0].LatestDispatch.Report == nil {
+		t.Fatalf("verbose ps missing report: %+v", psVerbose)
+	}
+	if _, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: "coder", Cwd: repoA}); err != nil {
+		t.Fatal(err)
+	}
+	if psOpen, _ := eng.PS(ctx, repoA, true, false); len(psOpen.Tasks) != 0 {
+		t.Fatalf("expected closed task excluded from --open: %+v", psOpen)
+	}
+	if wClosed, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spP.DispatchID}, BudgetSec: 2}); wClosed.Dispatches[0].ResumeCommand != "" {
+		t.Fatalf("closed task should clear resume_command: %+v", wClosed)
+	}
+}
+
+func TestWriteLeaseMutexSymlinkInterruptAndValidation(t *testing.T) {
+	ctx := context.Background()
+	slow := `cat > /dev/null; echo '{"type":"session","id":"sess-slow"}'; echo '{"type":"tool","text":"go test ./..."}'; sleep 10`
+	quick := `cat > /dev/null; echo '{"type":"session","id":"sess-q"}'; printf '{"type":"msg","text":"resumed=%s\\nOUTCOME: done"}\n' "$1"`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "slow", script: slow}, fakeDriver{id: "quick", script: quick})
+
+	// Reject unknown sandbox, readonly+writable sandbox, and unknown placement.
+	for _, req := range []protocol.SpawnRequest{
+		{Agent: "quick", Mode: protocol.ModeReadonly, Sandbox: "read-only", SpecFile: brief, Cwd: repo},
+		{Agent: "quick", Mode: protocol.ModeReadonly, Sandbox: protocol.SandboxWorkspaceWrite, SpecFile: brief, Cwd: repo},
+		{Agent: "quick", Mode: protocol.ModeEdit, Worktree: protocol.Placement("new"), SpecFile: brief, Cwd: repo},
+	} {
+		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_argument") {
+			t.Fatalf("expected invalid_argument for %+v, got %v", req, err)
+		}
+	}
+
+	// Symlink + subdir single-writer lease mutex + live recent_actions in PS.
+	linkRepo := filepath.Join(t.TempDir(), "repo-link")
+	_ = os.Symlink(repo, linkRepo)
+	subDir := filepath.Join(repo, "sub")
+	_ = os.MkdirAll(subDir, 0o755)
+	spW, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Name: "writer", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spW.DispatchID})
+	waitBound(t, eng, spW.TaskID)
+
+	for _, alt := range []string{linkRepo, subDir} {
+		if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "quick", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: alt}); !isErrorCode(err, "workspace_busy") {
+			t.Fatalf("expected workspace_busy on %s, got %v", alt, err)
+		}
+	}
+	// --allow-shared-edit permits concurrent in-place edit on disjoint scope; also works with --promote-edit.
+	spRO, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "quick", Name: "ro", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spRO.DispatchID}, BudgetSec: 10})
+	spShared, err := eng.Send(ctx, protocol.SendRequest{TaskID: "ro", Cwd: repo, BodyFile: brief, PromoteEdit: true, AllowSharedEdit: true})
+	if err != nil {
+		t.Fatalf("expected --promote-edit --allow-shared-edit to succeed alongside active writer, got %v", err)
+	}
+	wShared, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spShared.DispatchID}, BudgetSec: 10})
+	if err != nil || !wShared.AllSettled || wShared.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		wShared.Dispatches[0].WorkOutcome != protocol.OutcomeDone || wShared.Dispatches[0].Report == nil ||
+		!strings.Contains(wShared.Dispatches[0].Report.Summary, "resumed=sess-q") {
+		t.Fatalf("unexpected shared edit wait result: %+v err=%v", wShared, err)
+	}
+
+	// Running readonly task: invalid --interrupt --allow-shared-edit or conflicting --interrupt --promote-edit MUST NOT kill it.
+	spAud, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Name: "aud", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spAud.DispatchID})
+	waitBound(t, eng, spAud.TaskID)
+
+	if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: "aud", Cwd: repo, BodyFile: brief, Interrupt: true, AllowSharedEdit: true}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("expected invalid_argument, got %v", err)
+	}
+	if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: "aud", Cwd: repo, BodyFile: brief, Interrupt: true, PromoteEdit: true}); !isErrorCode(err, "workspace_busy") {
+		t.Fatalf("expected workspace_busy, got %v", err)
+	}
+	if tk, _ := eng.store.GetTask(ctx, spAud.TaskID); tk.Status != protocol.TaskRunning || tk.ActiveDispatchID != spAud.DispatchID {
+		t.Fatalf("pre-stop validation failure must not kill running task: %+v", tk)
+	}
+
+	// Valid send --interrupt atomically stops running dispatch and resumes same session.
+	spInt, err := eng.Send(ctx, protocol.SendRequest{TaskID: "writer", Cwd: repo, BodyFile: brief, Interrupt: true})
+	if err != nil || spInt.DispatchID == spW.DispatchID {
+		t.Fatalf("send --interrupt: %+v err=%v", spInt, err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spInt.DispatchID})
+	if prev, _ := eng.store.GetDispatch(ctx, spW.DispatchID); prev.ExecStatus != protocol.ExecStopped {
+		t.Fatalf("expected previous dispatch stopped, got %+v", prev)
+	}
+}
+
+func TestParallelWaitAnyBreakerInheritanceAndHistoricalWait(t *testing.T) {
+	ctx := context.Background()
+	fast := `cat > /dev/null; echo '{"type":"session","id":"s-fast"}'; echo '{"type":"msg","text":"fast\nOUTCOME: done"}'`
+	slow := `cat > /dev/null; echo '{"type":"session","id":"s-slow"}'; sleep 10`
+	fail := `cat > /dev/null; exit 1`
+	eng, repo, brief := setupEngineTest(t,
+		fakeDriver{id: "fast", script: fast},
+		fakeDriver{id: "slow", script: slow},
+		fakeDriver{id: "fail", script: fail},
+	)
+
+	// wait --any settles immediately on first finished worker while slow worker keeps running.
+	spS, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spS.DispatchID})
+	spF, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fast", Model: "Test Model High", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	wAny, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spS.DispatchID, spF.DispatchID}, Any: true, BudgetSec: 10})
+	if err != nil || wAny.AllSettled || wAny.Dispatches[1].ExecStatus != protocol.ExecCompleted {
+		t.Fatalf("wait --any: %+v err=%v", wAny, err)
+	}
+
+	// Model & effort inheritance on follow-up send when omitted.
+	spF2, err := eng.Send(ctx, protocol.SendRequest{TaskID: spF.TaskID, BodyFile: brief})
+	if err != nil || spF2.ResolvedModel != "test-model" || spF2.ResolvedEffort != "high" {
+		t.Fatalf("model/effort not inherited on send: %+v err=%v", spF2, err)
+	}
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spF2.DispatchID}, BudgetSec: 10})
+
+	// Stateless 3-failure retry circuit breaker + --force override.
+	spFail, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fail", Name: "flaky", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spFail.DispatchID}, BudgetSec: 10})
+	for i := 0; i < 2; i++ {
+		rt, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: "flaky", Cwd: repo, SpecFile: brief})
+		if err != nil {
+			t.Fatalf("retry %d: %v", i, err)
+		}
+		_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{rt.DispatchID}, BudgetSec: 10})
+	}
+	if _, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: "flaky", Cwd: repo, SpecFile: brief}); !isErrorCode(err, "retry_circuit_open") {
+		t.Fatalf("expected retry_circuit_open after 3 failures, got %v", err)
+	}
+	// Force retry with healthy agent succeeds, and historical wait on old failed dispatch must NOT borrow new session or suggest send.
+	rtOK, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: "flaky", Cwd: repo, SpecFile: brief, Agent: "fast", Force: true})
+	if err != nil {
+		t.Fatalf("forced retry failed: %v", err)
+	}
+	_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{rtOK.DispatchID}, BudgetSec: 10})
+	wHist, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spFail.DispatchID}, BudgetSec: 5})
+	if wHist.Dispatches[0].ResumeCommand != "" || strings.Contains(strings.Join(wHist.NextSteps, "\n"), "forkeep send") {
+		t.Fatalf("historical failed wait leaked current session/send hint: %+v", wHist)
+	}
+
+	// Cross-repo duplicate partner names: wait next_steps must emit immutable task ID, never reusable name.
+	// Closed timed-out task + reused name must NOT recommend send on old dispatch.
+	tOut := `cat > /dev/null; echo '{"type":"session","id":"s-to"}'; echo '{"type":"msg","text":"Partial output"}'; sleep 10`
+	engT, repoT, briefT := setupEngineTest(t, fakeDriver{id: "to", script: tOut}, fakeDriver{id: "fast", script: fast})
+	repoOther := initTestRepo(t)
+	spOther, err := engT.Spawn(ctx, protocol.SpawnRequest{Agent: "fast", Name: "coder", Mode: protocol.ModeReadonly, SpecFile: briefT, Cwd: repoOther})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = engT.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spOther.DispatchID}, BudgetSec: 10})
+	spA, _ := engT.Spawn(ctx, protocol.SpawnRequest{Agent: "to", Name: "coder", Mode: protocol.ModeReadonly, SpecFile: briefT, Cwd: repoT, WallTimeoutSec: 1})
+	wA, _ := engT.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spA.DispatchID}, BudgetSec: 10})
+	if steps := strings.Join(wA.NextSteps, "\n"); !strings.Contains(steps, "final_message.md") ||
+		!strings.Contains(steps, "forkeep send --task "+spA.TaskID) || strings.Contains(steps, "--task coder") {
+		t.Fatalf("active dormant timeout must recommend immutable task id + final_message.md: %s", steps)
+	}
+	_, _ = engT.CloseTask(ctx, protocol.CloseRequest{TaskID: "coder", Cwd: repoT})
+	spB, _ := engT.Spawn(ctx, protocol.SpawnRequest{Agent: "fast", Name: "coder", Mode: protocol.ModeReadonly, SpecFile: briefT, Cwd: repoT})
+	_, _ = engT.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spB.DispatchID}, BudgetSec: 10})
+	wAOld, _ := engT.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spA.DispatchID}, BudgetSec: 5})
+	if strings.Contains(strings.Join(wAOld.NextSteps, "\n"), "forkeep send") {
+		t.Fatalf("closed task historical wait must NOT recommend send to reused name: %+v", wAOld.NextSteps)
+	}
+}
+
+func TestReportTruncationUsageReadonlyDiffCappingAndLogs(t *testing.T) {
+	ctx := context.Background()
+	longFooter := `cat > /dev/null; python3 -c 'import json; print(json.dumps({"type":"session","id":"s-long"})); print(json.dumps({"type":"usage"})); print(json.dumps({"type":"msg","text": "中"*2000 + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?"}))'`
+	bulkEdit := `cat > /dev/null; echo '{"type":"session","id":"s-bulk"}'; for i in $(seq -w 1 35); do echo "$i" > "f_${i}.txt"; done; echo '{"type":"msg","text":"done\nOUTCOME: done"}'`
+	emptyOK := `cat > /dev/null; echo '{"type":"session","id":"s-empty"}'; exit 0`
+	errZero := `cat > /dev/null; echo '{"type":"err","text":""}'; exit 0`
+	eng, repo, brief := setupEngineTest(t,
+		fakeDriver{id: "long", script: longFooter},
+		fakeDriver{id: "bulk", script: bulkEdit},
+		fakeDriver{id: "empty", script: emptyOK},
+		fakeDriver{id: "err0", script: errZero},
+	)
+
+	// Dirty repo before readonly spawn: readonly report must omit pre-existing dirty files; >4 KiB footer parsed before truncation + final_message.md + usage.
+	_ = os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o644)
+	spL, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "long", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	wL, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spL.DispatchID}, BudgetSec: 10})
+	repL := wL.Dispatches[0].Report
+	if repL == nil || repL.Outcome != protocol.OutcomeNeedsClarification || repL.Question != "Proceed?" ||
+		repL.FinalMessagePath == "" || len(repL.ChangedFiles) != 0 || repL.Usage == nil || repL.Usage.InputTokens != 1000 {
+		t.Fatalf("unexpected long readonly report: %+v", repL)
+	}
+
+	// >30 changed files capped with total and actionable --task ref hint.
+	spB, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "bulk", Name: "builder", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wB, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{"builder"}, Cwd: repo, BudgetSec: 10})
+	if wB.Dispatches[0].DispatchID != spB.DispatchID {
+		t.Fatalf("wait by name returned wrong dispatch: %+v", wB)
+	}
+	repB := wB.Dispatches[0].Report
+	if len(repB.ChangedFiles) != maxReportChangedFiles || repB.ChangedFilesTotal != 36 || !strings.Contains(repB.DiffStat, "forkeep diff --task "+spB.TaskID+" --stat") {
+		t.Fatalf("unexpected capped diff report: files=%d total=%d stat=%q", len(repB.ChangedFiles), repB.ChangedFilesTotal, repB.DiffStat)
+	}
+
+	// Empty stdout exit 0 -> unreported; EventError exit 0 -> ExecCrashed.
+	spE, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "empty", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if wE, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spE.DispatchID}, BudgetSec: 10}); wE.Dispatches[0].WorkOutcome != protocol.OutcomeUnreported {
+		t.Fatalf("empty stdout should be unreported, got %+v", wE.Dispatches[0])
+	}
+	spErr, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "err0", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if wErr, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spErr.DispatchID}, BudgetSec: 10}); wErr.Dispatches[0].ExecStatus != protocol.ExecCrashed {
+		t.Fatalf("EventError exit 0 should be crashed, got %+v", wErr.Dispatches[0])
+	}
+}
+
+func TestWorktreeSetupConcurrencyInUseAndGC(t *testing.T) {
+	ctx := context.Background()
+	quick := `cat > /dev/null; echo '{"type":"session","id":"s-wt"}'; echo '{"type":"msg","text":"ok"}'`
+	slow := `cat > /dev/null; echo '{"type":"session","id":"s-sl"}'; sleep 10`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "q", script: quick}, fakeDriver{id: "slow", script: slow})
+
+	// Concurrent spawn --name --reuse --setup-cmd runs setup-cmd exactly once.
+	counter := filepath.Join(t.TempDir(), "count")
+	var wg sync.WaitGroup
+	var okCount int
+	var mu sync.Mutex
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if sp, err := eng.Spawn(ctx, protocol.SpawnRequest{
+				Agent: "q", Name: "shared-wt", Reuse: true, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree,
+				SetupCmd: "echo x >> " + counter + " && sleep 0.2", SpecFile: brief, Cwd: repo,
+			}); err == nil {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+				_, _ = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+			}
+		}()
+	}
+	wg.Wait()
+	if b, err := os.ReadFile(counter); err != nil || okCount != 1 || len(strings.Fields(string(b))) != 1 {
+		t.Fatalf("expected setup-cmd executed once (ok=%d), got %q err=%v", okCount, b, err)
+	}
+
+	// Active task inside worktree blocks close --cleanup-worktree.
+	ps, _ := eng.PS(ctx, repo, true, false)
+	wtPath := ps.Tasks[0].Task.WorktreePath
+	spInside, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: wtPath})
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spInside.DispatchID})
+	if _, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: "shared-wt", Cwd: repo, CleanupWorktree: true, DiscardChanges: true}); !isErrorCode(err, "worktree_in_use") {
+		t.Fatalf("expected worktree_in_use, got %v", err)
+	}
+
+	// GC skips already-closed missing worktree tasks.
+	gone := protocol.Task{ID: "task_gone", RepoRoot: repo, Title: "gone", Mode: protocol.ModeEdit, Placement: protocol.PlacementNewWorktree, WorktreePath: filepath.Join(t.TempDir(), "missing"), Status: protocol.TaskClosed, SessionAgentID: "q", CreatedAt: 1, UpdatedAt: 1}
+	_ = eng.store.CreateTaskAndDispatch(ctx, gone, protocol.Dispatch{ID: "disp_gone", TaskID: gone.ID, SeqNo: 1, Kind: protocol.DispatchInitial, AgentID: "q", SandboxPolicy: protocol.SandboxWorkspaceWrite, ExecStatus: protocol.ExecCompleted, WorkOutcome: protocol.OutcomeDone, ArtifactDir: t.TempDir(), StartedAt: 1, LastActivityAt: 1, EndedAt: 2}, false)
+	if gcRes, err := eng.GC(ctx, protocol.GCRequest{MaxAgeHr: 1}); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, it := range gcRes.Items {
+			if it.TaskID == gone.ID {
+				t.Fatalf("GC should skip already-closed missing worktree: %+v", it)
+			}
+		}
+	}
+}
+
+func TestProcessReapStopAllActiveAndOrphanReconciliation(t *testing.T) {
+	ctx := context.Background()
+	ignoreTerm := `trap '' TERM; cat > /dev/null; echo '{"type":"session","id":"s-ig"}'; while true; do sleep 1; done`
+	strayPipe := `cat > /dev/null; sleep 30 & echo '{"type":"msg","text":"done-with-stray"}'`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "ig", script: ignoreTerm}, fakeDriver{id: "stray", script: strayPipe})
+
+	// Stray background child inheriting stdio pipes is reaped without causing timed_out.
+	spStray, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "stray", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo, WallTimeoutSec: 3, IdleTimeoutSec: 2})
+	if wS, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spStray.DispatchID}, BudgetSec: 8}); !wS.AllSettled || wS.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+		t.Fatalf("stray child caused non-completed settle: %+v", wS)
+	}
+
+	// Parallel StopAllActive terminates TERM-ignoring workers in <8s and releases leases.
+	sp1, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "ig", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	sp2, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "ig", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	waitBound(t, eng, sp1.TaskID)
+	waitBound(t, eng, sp2.TaskID)
+	start := time.Now()
+	if err := eng.StopAllActive(ctx, "test_shutdown"); err != nil || time.Since(start) > 8*time.Second {
+		t.Fatalf("StopAllActive failed or slow (%v): %v", time.Since(start), err)
+	}
+
+	// Orphan with surviving PGID (dead leader) holds write lease on ReconcileOnStartup until child exits; PID>0 PGID==0 Stop terminates and releases cleanly.
+	pgCmd := exec.Command("sh", "-c", "sleep 2 >/dev/null 2>&1 &")
+	pgCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := pgCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := pgCmd.Process.Pid
+	_ = pgCmd.Wait()
+	_ = eng.store.CreateTaskAndDispatch(ctx,
+		protocol.Task{ID: "task_pg", RepoRoot: repo, Title: "pg", Mode: protocol.ModeEdit, Placement: protocol.PlacementCurrent, WorktreePath: repo, Status: protocol.TaskRunning, ActiveDispatchID: "disp_pg", SessionAgentID: "ig", CreatedAt: time.Now().Unix(), UpdatedAt: time.Now().Unix()},
+		protocol.Dispatch{ID: "disp_pg", TaskID: "task_pg", SeqNo: 1, Kind: protocol.DispatchInitial, AgentID: "ig", SandboxPolicy: protocol.SandboxWorkspaceWrite, PID: pgid, PGID: pgid, ExecStatus: protocol.ExecRunning, ArtifactDir: t.TempDir(), StartedAt: time.Now().Unix(), LastActivityAt: time.Now().Unix()},
+		false,
+	)
+	if err := eng.ReconcileOnStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "stray", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo}); !isErrorCode(err, "workspace_busy") {
+		t.Fatalf("expected workspace_busy while orphan PGID child alive, got %v", err)
+	}
+	if wPG, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{"disp_pg"}, BudgetSec: 6}); err != nil || !wPG.AllSettled || wPG.Dispatches[0].ExecStatus != protocol.ExecCrashed {
+		t.Fatalf("expected orphan PGID dispatch settled after child exit: %+v err=%v", wPG, err)
+	}
+
+	// PID>0 PGID==0 orphan stopped cleanly with concurrent watcher running.
+	sleepCmd := exec.Command("sleep", "30")
+	_ = sleepCmd.Start()
+	reaped := make(chan struct{})
+	go func() { _ = sleepCmd.Wait(); close(reaped) }()
+	defer func() { _ = sleepCmd.Process.Kill(); <-reaped }()
+	orphanDisp := protocol.Dispatch{ID: "disp_pid", TaskID: "task_pid", SeqNo: 1, Kind: protocol.DispatchInitial, AgentID: "ig", SandboxPolicy: protocol.SandboxWorkspaceWrite, PID: sleepCmd.Process.Pid, PGID: 0, ExecStatus: protocol.ExecRunning, ArtifactDir: t.TempDir(), StartedAt: time.Now().Unix(), LastActivityAt: time.Now().Unix()}
+	_ = eng.store.CreateTaskAndDispatch(ctx, protocol.Task{ID: "task_pid", RepoRoot: repo, Title: "pid", Mode: protocol.ModeEdit, Placement: protocol.PlacementCurrent, WorktreePath: filepath.Join(repo, "sub-pid"), Status: protocol.TaskRunning, ActiveDispatchID: "disp_pid", SessionAgentID: "ig", CreatedAt: time.Now().Unix(), UpdatedAt: time.Now().Unix()}, orphanDisp, false)
+	eng.watchOrphanDispatch(ctx, orphanDisp)
+	if stopRes, err := eng.Stop(ctx, protocol.StopRequest{DispatchID: "disp_pid", Reason: "kill_pid"}); err != nil || !stopRes.Confirmed {
+		t.Fatalf("expected confirmed Stop on PID>0 PGID==0 orphan, got %+v err=%v", stopRes, err)
+	}
+	<-reaped
+	if tk, _ := eng.store.GetTask(ctx, "task_pid"); tk.Status != protocol.TaskDormant {
+		t.Fatalf("expected orphan task dormant after Stop, got %+v", tk)
+	}
+
+	// Nonexistent --cwd fails synchronously on Spawn; nested git repo losing its inner .git refuses send/retry.
+	if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "stray", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: filepath.Join(t.TempDir(), "missing")}); !isErrorCode(err, "invalid_cwd") {
+		t.Fatalf("expected synchronous invalid_cwd on missing dir, got %v", err)
+	}
+	nested := filepath.Join(repo, "nested-repo")
+	_ = os.MkdirAll(nested, 0o755)
+	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "t@e.com"}, {"config", "user.name", "T"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = nested
+		_ = cmd.Run()
+	}
+	_ = os.WriteFile(filepath.Join(nested, "x.txt"), []byte("1\n"), 0o644)
+	for _, args := range [][]string{{"add", "x.txt"}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = nested
+		_ = cmd.Run()
+	}
+	engN, _, briefN := setupEngineTest(t, fakeDriver{id: "q", script: `cat > /dev/null; echo '{"type":"session","id":"s-n"}'; echo '{"type":"msg","text":"ok"}'`})
+	spN, err := engN.Spawn(ctx, protocol.SpawnRequest{Agent: "q", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: briefN, Cwd: nested})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = engN.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spN.DispatchID}, BudgetSec: 10})
+	_ = os.RemoveAll(filepath.Join(nested, ".git"))
+	if _, err := engN.Send(ctx, protocol.SendRequest{TaskID: spN.TaskID, BodyFile: briefN}); !isErrorCode(err, "non_git_edit_requires_opt_in") {
+		t.Fatalf("expected nested repo losing .git to refuse send, got %v", err)
+	}
+	if _, err := engN.Retry(ctx, protocol.RetryRequest{TaskID: spN.TaskID, SpecFile: briefN}); !isErrorCode(err, "non_git_edit_requires_opt_in") {
+		t.Fatalf("expected nested repo losing .git to refuse retry, got %v", err)
+	}
+}

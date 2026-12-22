@@ -1,0 +1,626 @@
+package supervisor
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+const (
+	MaxSummaryBytes      = 4096
+	DefaultTeardownGrace = 30 * time.Second
+)
+
+type RunParams struct {
+	TaskID         string
+	DispatchID     string
+	Depth          int
+	SocketPath     string
+	DataDir        string
+	ArtifactDir    string
+	WorkDir        string
+	Driver         driver.Driver
+	LaunchSpec     driver.LaunchSpec
+	WallTimeout    time.Duration
+	IdleTimeout    time.Duration
+	TeardownGrace  time.Duration
+	OnStarted      func(pid, pgid int)
+	OnSessionBound func(sessionID string)
+	OnEvent        func(ev protocol.NormalizedEvent)
+}
+
+type RunResult struct {
+	ExecStatus             protocol.ExecStatus
+	ExitCode               int
+	HasExitCode            bool
+	LastMessage            string
+	ErrorMessage           string
+	Usage                  *protocol.TokenUsage
+	SkippedOversizedStdout bool
+}
+
+// BuildWorkerPrompt wraps the user brief with a compact, unambiguous preamble so workers know their identity and report contract.
+func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNotice, body string, isFollowup bool) string {
+	var b strings.Builder
+	if isFollowup {
+		b.WriteString("Please carry out this follow-up instruction from your Forkeep coordinator.\n")
+	} else {
+		b.WriteString("Please carry out the engineering task below assigned by your Forkeep coordinator.\n")
+	}
+	fmt.Fprintf(&b, "[Forkeep Worker Context]\n")
+	fmt.Fprintf(&b, "- Task ID: %s | Dispatch ID: %s | Nesting Depth: %d/%d\n", taskID, dispatchID, depth, maxDepth)
+	b.WriteString("- Role: Direct Executor. Do NOT spawn sub-workers via forkeep unless the brief explicitly asks.\n")
+	b.WriteString("- Ambiguity Rule: Do NOT guess on ambiguous requirements. If blocked by a missing decision, stop and end your message with:\n")
+	b.WriteString("  OUTCOME: needs_clarification\n  QUESTION: <concise question for coordinator>\n")
+	b.WriteString("- Completion Rule: Put your complete findings/summary and verification results directly in your final response (responses over 4 KiB are automatically archived in full by Forkeep; avoid writing stray /tmp report files unless asked) and end with a final line:\n")
+	b.WriteString("  OUTCOME: done | findings_reported | blocked\n")
+	b.WriteString("  A failing test or bug found during review/investigation is a valid result to report (findings_reported or done with evidence), not blocked, unless it prevents you from finishing.\n\n")
+	if strings.TrimSpace(deltaNotice) != "" {
+		b.WriteString(deltaNotice)
+		b.WriteByte('\n')
+	}
+	b.WriteString("=== TASK BRIEF ===\n")
+	b.WriteString(strings.TrimSpace(body))
+	b.WriteByte('\n')
+	return b.String()
+}
+
+func Run(ctx context.Context, p RunParams) RunResult {
+	if err := os.MkdirAll(p.ArtifactDir, 0o700); err != nil {
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("create artifact dir: %v", err)}
+	}
+	cmdSpec, err := p.Driver.BuildCommand(p.LaunchSpec)
+	if err != nil {
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	binPath, err := exec.LookPath(cmdSpec.Binary)
+	if err != nil {
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("binary %q not found: %v", cmdSpec.Binary, err)}
+	}
+
+	_ = os.WriteFile(filepath.Join(p.ArtifactDir, "prompt.txt"), []byte(p.LaunchSpec.Prompt), 0o600)
+
+	cmd := exec.Command(binPath, cmdSpec.Args...)
+	cmd.Dir = p.WorkDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = buildWorkerEnv(p.TaskID, p.DispatchID, p.Depth, p.SocketPath, p.DataDir)
+
+	var stdinPipe io.WriteCloser
+	if cmdSpec.Stdin != "" {
+		stdinPipe, err = cmd.StdinPipe()
+		if err != nil {
+			return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+		}
+	}
+	// Use explicit OS pipes so cmd.Wait() can return as soon as the worker leader exits
+	// without closing read ends prematurely or deadlocking on stray children inheriting stdio.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	defer stdoutR.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutW.Close()
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	defer stderrR.Close()
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	closeWritePipes := func() {
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+	}
+
+	rawStdoutFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		closeWritePipes()
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	defer rawStdoutFile.Close()
+
+	rawStderrFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		closeWritePipes()
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	defer rawStderrFile.Close()
+
+	eventsFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "events.ndjson"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		closeWritePipes()
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+	}
+	defer eventsFile.Close()
+
+	if ctx.Err() != nil {
+		closeWritePipes()
+		return RunResult{ExecStatus: protocol.ExecStopped, ErrorMessage: "stopped"}
+	}
+	if err := cmd.Start(); err != nil {
+		closeWritePipes()
+		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
+	}
+	closeWritePipes()
+
+	pid := cmd.Process.Pid
+	pgid := pid
+	if pg, gerr := syscall.Getpgid(pid); gerr == nil && pg > 0 {
+		pgid = pg
+	}
+	if p.OnStarted != nil {
+		p.OnStarted(pid, pgid)
+	}
+
+	if stdinPipe != nil {
+		go func() {
+			_, _ = io.WriteString(stdinPipe, cmdSpec.Stdin)
+			_ = stdinPipe.Close()
+		}()
+	}
+
+	var (
+		seq                    int64
+		lastMsg                string
+		lastErr                string
+		terminalErr            bool
+		skippedOversizedStdout bool
+		oversizedAfterLastMsg  bool
+		boundSession           string
+		totalUsage             protocol.TokenUsage
+		hasUsage               bool
+		lastActivityNs         atomic.Int64
+		turnCompleted          atomic.Bool
+		teardownKilled         atomic.Bool
+		timedOutKind           string
+	)
+	lastActivityNs.Store(time.Now().UnixNano())
+	turnDoneCh := make(chan struct{})
+	var turnDoneOnce sync.Once
+
+	recordEvent := func(ev protocol.NormalizedEvent) {
+		seq++
+		ev.Seq = seq
+		if ev.Timestamp == 0 {
+			ev.Timestamp = time.Now().Unix()
+		}
+		if ev.ProviderSessionID != "" && boundSession == "" {
+			boundSession = ev.ProviderSessionID
+			if p.OnSessionBound != nil {
+				p.OnSessionBound(boundSession)
+			}
+		}
+		if ev.Usage != nil {
+			totalUsage.InputTokens += ev.Usage.InputTokens
+			totalUsage.CachedInputTokens += ev.Usage.CachedInputTokens
+			totalUsage.OutputTokens += ev.Usage.OutputTokens
+			hasUsage = true
+		}
+		switch ev.Kind {
+		case protocol.EventMessage:
+			if strings.TrimSpace(ev.Text) != "" {
+				lastMsg = ev.Text
+				terminalErr = false
+				oversizedAfterLastMsg = false
+			}
+		case protocol.EventError:
+			terminalErr = true
+			if strings.TrimSpace(ev.Text) != "" {
+				lastErr = ev.Text
+			}
+		}
+		if ev.TurnCompleted && !terminalErr {
+			turnCompleted.Store(true)
+			turnDoneOnce.Do(func() { close(turnDoneCh) })
+		}
+		// raw.stdout.log already preserves every raw stdout line; avoid duplicating large payloads in events.ndjson.
+		if ev.Text != "" || len(ev.Raw) > 64*1024 {
+			ev.Raw = nil
+		}
+		var evBuf bytes.Buffer
+		evEnc := json.NewEncoder(&evBuf)
+		evEnc.SetEscapeHTML(false)
+		if err := evEnc.Encode(ev); err == nil {
+			_, _ = eventsFile.Write(evBuf.Bytes())
+		}
+		if p.OnEvent != nil {
+			p.OnEvent(ev)
+		}
+	}
+
+	// Dual timeout & parent cancellation watchdog.
+	doneCh := make(chan struct{})
+	watchdogDone := make(chan struct{})
+	go func() {
+		defer close(watchdogDone)
+		wall := p.WallTimeout
+		if wall <= 0 {
+			wall = 40 * time.Minute
+		}
+		idle := p.IdleTimeout
+		if idle <= 0 {
+			idle = 5 * time.Minute
+		}
+		wallTimer := time.NewTimer(wall)
+		defer wallTimer.Stop()
+		idleTick := time.NewTicker(2 * time.Second)
+		defer idleTick.Stop()
+
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-ctx.Done():
+				KillProcessGroup(pgid)
+				return
+			case <-turnDoneCh:
+				// Protocol turn completed: disarm wall/idle timeouts and grant a bounded
+				// teardown grace period for the CLI process to flush and exit cleanly.
+				grace := p.TeardownGrace
+				if grace <= 0 {
+					grace = DefaultTeardownGrace
+				}
+				graceTimer := time.NewTimer(grace)
+				defer graceTimer.Stop()
+				select {
+				case <-doneCh:
+					return
+				case <-ctx.Done():
+					KillProcessGroup(pgid)
+					return
+				case <-graceTimer.C:
+					teardownKilled.Store(true)
+					fmt.Fprintf(os.Stderr, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
+						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, grace)
+					KillProcessGroup(pgid)
+					return
+				}
+			case <-wallTimer.C:
+				if turnCompleted.Load() {
+					continue
+				}
+				timedOutKind = "wall"
+				ageSec := int64(time.Since(time.Unix(0, lastActivityNs.Load())).Seconds())
+				fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
+					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
+				KillProcessGroup(pgid)
+				return
+			case <-idleTick.C:
+				if turnCompleted.Load() {
+					continue
+				}
+				last := time.Unix(0, lastActivityNs.Load())
+				if time.Since(last) >= idle {
+					timedOutKind = "idle"
+					ageSec := int64(time.Since(last).Seconds())
+					fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
+						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
+					KillProcessGroup(pgid)
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		streamLines(&activityReader{r: stdoutR, lastActivityNs: &lastActivityNs}, 16*1024*1024, func(chunk []byte) {
+			_, _ = rawStdoutFile.Write(chunk)
+		}, func(line []byte, oversized bool) {
+			if oversized {
+				skippedOversizedStdout = true
+				oversizedAfterLastMsg = true
+				return
+			}
+			if len(line) == 0 {
+				return
+			}
+			for _, ev := range p.Driver.ParseLine(line) {
+				recordEvent(ev)
+			}
+		})
+	}()
+
+	var stderrTail []string
+	go func() {
+		defer wg.Done()
+		streamLines(&activityReader{r: stderrR, lastActivityNs: &lastActivityNs}, 1024*1024, func(chunk []byte) {
+			_, _ = rawStderrFile.Write(chunk)
+		}, func(line []byte, oversized bool) {
+			text := string(line)
+			if oversized {
+				text += " ... [truncated oversized stderr line]"
+			}
+			stderrTail = append(stderrTail, text)
+			if len(stderrTail) > 10 {
+				stderrTail = stderrTail[len(stderrTail)-10:]
+			}
+		})
+	}()
+
+	pipesDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(pipesDone)
+	}()
+
+	waitErr := cmd.Wait()
+	close(doneCh)
+	<-watchdogDone
+	// Allow pipes to drain normally; if a stray child inherited stdio or outlived the leader, reap the PGID.
+	select {
+	case <-pipesDone:
+		if !ProcessGroupGone(pgid) {
+			KillProcessGroup(pgid)
+		}
+	case <-time.After(200 * time.Millisecond):
+		if !ProcessGroupGone(pgid) {
+			KillProcessGroup(pgid)
+		}
+		select {
+		case <-pipesDone:
+		case <-time.After(time.Second):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-pipesDone
+		}
+	}
+
+	finalMsg := strings.TrimSpace(lastMsg)
+	if oversizedAfterLastMsg {
+		// An oversized (>16 MiB) stdout line arrived after the last parsed message, so lastMsg may be stale.
+		finalMsg = ""
+	}
+	result := RunResult{
+		ExecStatus:             protocol.ExecCompleted,
+		HasExitCode:            true,
+		LastMessage:            finalMsg,
+		ErrorMessage:           TruncateSummary(lastErr),
+		SkippedOversizedStdout: skippedOversizedStdout,
+	}
+	if hasUsage {
+		u := totalUsage
+		result.Usage = &u
+	}
+	if result.LastMessage != "" {
+		_ = os.WriteFile(filepath.Join(p.ArtifactDir, "final_message.md"), []byte(result.LastMessage), 0o600)
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		result.HasExitCode = errors.As(waitErr, &exitErr)
+		if result.HasExitCode {
+			result.ExitCode = exitErr.ExitCode()
+		}
+	}
+	settledClean := turnCompleted.Load() && result.LastMessage != "" && !terminalErr
+	switch {
+	case ctx.Err() != nil:
+		result.ExecStatus = protocol.ExecStopped
+		result.ErrorMessage = "stopped"
+	case teardownKilled.Load():
+		if settledClean {
+			result.ExecStatus = protocol.ExecCompleted
+			result.ErrorMessage = "process terminated after teardown grace period following completed turn"
+		} else {
+			result.ExecStatus = protocol.ExecTimedOut
+			result.ErrorMessage = "worker exceeded teardown grace period without final message"
+		}
+	case timedOutKind != "":
+		if settledClean {
+			result.ExecStatus = protocol.ExecCompleted
+			result.ErrorMessage = fmt.Sprintf("completed turn preserved after %s timeout during exit teardown", timedOutKind)
+		} else {
+			result.ExecStatus = protocol.ExecTimedOut
+			result.ErrorMessage = fmt.Sprintf("worker exceeded %s timeout", timedOutKind)
+		}
+	case waitErr != nil:
+		result.ExecStatus = protocol.ExecCrashed
+		if result.ErrorMessage == "" {
+			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
+		}
+		if result.ErrorMessage == "" {
+			result.ErrorMessage = TruncateSummary(waitErr.Error())
+		}
+	case terminalErr:
+		result.ExecStatus = protocol.ExecCrashed
+		if result.ErrorMessage == "" {
+			result.ErrorMessage = "provider reported an error event"
+		}
+	}
+	return result
+}
+
+type activityReader struct {
+	r              io.Reader
+	lastActivityNs *atomic.Int64
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 && a.lastActivityNs != nil {
+		a.lastActivityNs.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// streamLines drains r until EOF so oversized lines never block a child's stdio pipe.
+// Raw chunks are forwarded verbatim; buffered line slices are capped at maxLineBytes.
+func streamLines(r io.Reader, maxLineBytes int, onRaw func([]byte), onLine func(line []byte, oversized bool)) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var buf []byte
+	oversized := false
+	flush := func() {
+		if len(buf) == 0 && !oversized {
+			return
+		}
+		line := bytes.TrimRight(buf, "\r\n")
+		onLine(append([]byte(nil), line...), oversized)
+		buf = buf[:0]
+		oversized = false
+	}
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			onRaw(frag)
+			if !oversized {
+				if len(buf)+len(frag) > maxLineBytes {
+					rem := maxLineBytes - len(buf)
+					if rem > 0 {
+						buf = append(buf, frag[:rem]...)
+					}
+					oversized = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err == nil {
+			flush()
+			continue
+		}
+		flush()
+		return
+	}
+}
+
+func buildWorkerEnv(taskID, dispatchID string, depth int, socketPath, dataDir string) []string {
+	var env []string
+	for _, kv := range workspace.SanitizeGitEnv(os.Environ()) {
+		if strings.HasPrefix(kv, "FORKEEP_DISPATCH_ID=") ||
+			strings.HasPrefix(kv, "FORKEEP_TASK_ID=") ||
+			strings.HasPrefix(kv, "FORKEEP_DEPTH=") ||
+			strings.HasPrefix(kv, "FORKEEP_SOCK=") ||
+			strings.HasPrefix(kv, "FORKEEP_HOME=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"FORKEEP_TASK_ID="+taskID,
+		"FORKEEP_DISPATCH_ID="+dispatchID,
+		"FORKEEP_DEPTH="+strconv.Itoa(depth),
+		"FORKEEP_SOCK="+socketPath,
+		"FORKEEP_HOME="+dataDir,
+	)
+}
+
+// KillProcess terminates a dispatch's process group (or PID fallback when PGID is absent)
+// and confirms both PID and PGID are gone.
+func KillProcess(pid, pgid int) bool {
+	if pgid > 0 {
+		return KillProcessGroup(pgid) && !IsProcessAlive(pid)
+	}
+	if pid <= 0 {
+		return true
+	}
+	return killTarget(pid, func() bool { return !IsProcessAlive(pid) })
+}
+
+func ProcessGone(pid, pgid int) bool {
+	return !IsProcessAlive(pid) && ProcessGroupGone(pgid)
+}
+
+// KillProcessGroup sends SIGTERM to -pgid, waits up to 5s, then escalates to SIGKILL.
+func KillProcessGroup(pgid int) bool {
+	if pgid <= 0 {
+		return true
+	}
+	return killTarget(-pgid, func() bool { return ProcessGroupGone(pgid) })
+}
+
+func killTarget(target int, gone func() bool) bool {
+	if err := syscall.Kill(target, syscall.SIGTERM); err != nil && errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if gone() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = syscall.Kill(target, syscall.SIGKILL)
+	time.Sleep(150 * time.Millisecond)
+	return gone()
+}
+
+func ProcessGroupGone(pgid int) bool {
+	return pgid <= 0 || errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
+}
+
+func IsProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func TruncateSummary(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= MaxSummaryBytes {
+		return s
+	}
+	cut := MaxSummaryBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n... [truncated at 4 KiB; see final_message_path or `forkeep logs` for full output]"
+}
+
+// ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
+func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
+	outcome := protocol.OutcomeDone
+	var question string
+	lines := strings.Split(strings.TrimSpace(msg), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(strings.Trim(line, "`* "))
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "OUTCOME:") {
+			val := strings.ToLower(strings.TrimSpace(trimmed[len("OUTCOME:"):]))
+			switch protocol.WorkOutcome(val) {
+			case protocol.OutcomeDone, protocol.OutcomeFindingsReported, protocol.OutcomeNeedsClarification, protocol.OutcomeBlocked:
+				outcome = protocol.WorkOutcome(val)
+				continue
+			}
+		}
+		if strings.HasPrefix(upper, "QUESTION:") {
+			q := strings.TrimSpace(trimmed[len("QUESTION:"):])
+			if q != "" {
+				question = q
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	summary := strings.TrimSpace(strings.Join(kept, "\n"))
+	if summary == "" && question != "" {
+		summary = question
+	}
+	return outcome, question, summary
+}

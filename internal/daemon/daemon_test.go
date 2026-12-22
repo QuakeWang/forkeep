@@ -1,0 +1,217 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+)
+
+func testPaths(t *testing.T, prefix string) (string, config.Paths) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir, config.Paths{
+		DataDir:       dir,
+		ConfigPath:    filepath.Join(dir, "config.json"),
+		DBPath:        filepath.Join(dir, "state.db"),
+		SocketPath:    filepath.Join(dir, "forkeep.sock"),
+		LockPath:      filepath.Join(dir, "daemon.lock"),
+		RunLockPath:   filepath.Join(dir, "daemon.run.lock"),
+		DaemonLog:     filepath.Join(dir, "daemon.log"),
+		DispatchesDir: filepath.Join(dir, "dispatches"),
+		WorktreesDir:  filepath.Join(dir, "worktrees"),
+	}
+}
+
+func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Client, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	errCh := make(chan error, 1)
+	go func() { errCh <- Serve(ctx, paths) }()
+	client := NewClient(paths)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := client.Health(ctx); err == nil {
+			return cancel, client, errCh
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("daemon failed to become healthy")
+	return nil, nil, nil
+}
+
+func TestDaemonServeHealthAndGracefulShutdown(t *testing.T) {
+	_, paths := testPaths(t, "sm-*")
+	_, client, errCh := startTestDaemon(t, paths)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if h, err := client.Health(ctx); err != nil || h.Status != "ok" {
+				t.Errorf("health failed: %+v err=%v", h, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := Serve(ctx, paths); err == nil {
+		t.Fatal("expected second concurrent Serve to be rejected by lifetime flock")
+	}
+	brief := filepath.Join(paths.DataDir, "brief.md")
+	if err := os.WriteFile(brief, []byte("test brief\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Shutdown(ctx, false); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	// Concurrent spawn during shutdown window must be refused by admission gate (or closed socket), never reach brief/agent validation.
+	var sp protocol.SpawnResponse
+	serr := client.do(ctx, "POST", "/v1/spawn", protocol.SpawnRequest{Agent: "codex", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: paths.DataDir}, &sp, false)
+	if serr == nil {
+		t.Fatalf("expected spawn rejected during shutdown window, got %+v", sp)
+	}
+	var eb *protocol.ErrorBody
+	if errors.As(serr, &eb) {
+		if eb.Code != "daemon_shutting_down" && eb.Code != "daemon_unavailable" {
+			t.Fatalf("expected shutdown/unavailable refusal, got error code %q (%s)", eb.Code, eb.Message)
+		}
+	} else if !errors.Is(serr, io.EOF) && !errors.Is(serr, net.ErrClosed) &&
+		!errors.Is(serr, syscall.ECONNREFUSED) && !errors.Is(serr, syscall.EPIPE) && !errors.Is(serr, syscall.ECONNRESET) &&
+		!errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected shutdown protocol error or closed-socket transport error, got %T: %v", serr, serr)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not exit after Shutdown")
+	}
+}
+
+func TestSocketRegularFileSafetyOnStartAndExit(t *testing.T) {
+	dir, paths := testPaths(t, "sm-sock-*")
+	regular := filepath.Join(dir, "precious.txt")
+	if err := os.WriteFile(regular, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badPaths := paths
+	badPaths.SocketPath = regular
+	if err := Serve(context.Background(), badPaths); err == nil || !strings.Contains(err.Error(), "non-socket") {
+		t.Fatalf("expected non-socket refusal, got %v", err)
+	}
+	if got, err := os.ReadFile(regular); err != nil || string(got) != "keep-me" {
+		t.Fatalf("regular file damaged: %q err=%v", got, err)
+	}
+
+	cancel, _, errCh := startTestDaemon(t, paths)
+	if err := os.Rename(paths.SocketPath, paths.SocketPath+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.SocketPath, []byte("replacement-keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Serve error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit")
+	}
+	if got, err := os.ReadFile(paths.SocketPath); err != nil || string(got) != "replacement-keep" {
+		t.Fatalf("replaced regular file deleted or modified: %q err=%v", got, err)
+	}
+}
+
+func TestShutdownBusyDuringSetupCmdAndForceRollback(t *testing.T) {
+	dir, paths := testPaths(t, "sm-setup-*")
+	repo := filepath.Join(dir, "repo")
+	_ = os.MkdirAll(repo, 0o755)
+	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "t@e.com"}, {"config", "user.name", "T"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repo, "f.txt"), []byte("v1\n"), 0o644)
+	for _, args := range [][]string{{"add", "f.txt"}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		_ = cmd.Run()
+	}
+	fakeBin := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(fakeBin, 0o755)
+	_ = os.WriteFile(filepath.Join(fakeBin, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+
+	brief := filepath.Join(dir, "brief.md")
+	_ = os.WriteFile(brief, []byte("hello\n"), 0o644)
+	marker := filepath.Join(dir, "setup-started")
+
+	_, client, errCh := startTestDaemon(t, paths)
+	spawnDone := make(chan error, 1)
+	go func() {
+		var resp protocol.SpawnResponse
+		spawnDone <- client.Call(context.Background(), "/v1/spawn", protocol.SpawnRequest{
+			Agent: "codex", Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree,
+			SetupCmd: "touch " + marker + " && sleep 15", SpecFile: brief, Cwd: repo,
+		}, &resp)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("setup-cmd never started")
+	}
+
+	ctx := context.Background()
+	var eb *protocol.ErrorBody
+	if err := client.Shutdown(ctx, false); !errors.As(err, &eb) || eb.Code != "daemon_busy" {
+		t.Fatalf("expected daemon_busy during setup-cmd, got %v", err)
+	}
+	if err := client.Shutdown(ctx, true); err != nil {
+		t.Fatalf("force shutdown failed: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Serve error after force shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not drain after force shutdown")
+	}
+	<-spawnDone
+
+	branches, _ := exec.Command("git", "-C", repo, "branch", "--list", "forkeep/*").CombinedOutput()
+	if strings.TrimSpace(string(branches)) != "" {
+		t.Fatalf("expected temp worktree branch rolled back on force shutdown, got %q", string(branches))
+	}
+}

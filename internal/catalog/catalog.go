@@ -1,0 +1,287 @@
+package catalog
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+)
+
+var knownEfforts = map[string]string{
+	"minimal":    "minimal",
+	"low":        "low",
+	"medium":     "medium",
+	"med":        "medium",
+	"high":       "high",
+	"xhigh":      "xhigh",
+	"extrahigh":  "xhigh",
+	"extra-high": "xhigh",
+	"extra high": "xhigh",
+	"max":        "max",
+	"ultra":      "ultra",
+}
+
+type cachedCatalog struct {
+	models    []protocol.ModelInfo
+	fetchedAt time.Time
+}
+
+type Resolver struct {
+	registry *driver.Registry
+	ttl      time.Duration
+	mu       sync.Mutex
+	cache    map[string]cachedCatalog
+}
+
+func NewResolver(reg *driver.Registry, cfg config.Config) *Resolver {
+	return &Resolver{registry: reg, ttl: time.Duration(cfg.ModelCacheTTLSec) * time.Second, cache: make(map[string]cachedCatalog)}
+}
+
+func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool) ([]protocol.ModelInfo, []string, error) {
+	var drivers []driver.Driver
+	if agentID != "" {
+		d, ok := r.registry.Get(agentID)
+		if !ok {
+			return nil, nil, &protocol.ErrorBody{
+				Code:      "unknown_agent",
+				Message:   fmt.Sprintf("Unknown agent %q.", agentID),
+				NextSteps: []string{"Use one of: " + strings.Join(r.registry.IDs(), ", ")},
+			}
+		}
+		drivers = []driver.Driver{d}
+	} else {
+		drivers = r.registry.All()
+	}
+
+	var all []protocol.ModelInfo
+	var warnings []string
+	for _, d := range drivers {
+		r.mu.Lock()
+		cached := r.cache[d.ID()]
+		r.mu.Unlock()
+		if !refresh && len(cached.models) > 0 && time.Since(cached.fetchedAt) < r.ttl {
+			all = append(all, cached.models...)
+			continue
+		}
+		models, err := d.ListModels(ctx)
+		if err != nil {
+			if len(cached.models) > 0 {
+				all = append(all, cached.models...)
+				warnings = append(warnings, fmt.Sprintf("%s live model refresh failed (%v); using cached catalog", d.ID(), err))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("%s model discovery unavailable: %v", d.ID(), err))
+			}
+			continue
+		}
+		if len(models) > 0 {
+			r.mu.Lock()
+			r.cache[d.ID()] = cachedCatalog{models: models, fetchedAt: time.Now()}
+			r.mu.Unlock()
+			all = append(all, models...)
+		}
+	}
+	return all, warnings, nil
+}
+
+func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
+	if strings.TrimSpace(rawModel) == "" {
+		return protocol.ResolvedModelInfo{AgentID: agentID, Effort: normalizeEffort(rawEffort)}, nil
+	}
+	models, _, err := r.ListModels(ctx, agentID, refresh)
+	if err != nil {
+		return protocol.ResolvedModelInfo{}, err
+	}
+	return ResolveModels(models, agentID, rawModel, rawEffort)
+}
+
+func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort string) (protocol.ResolvedModelInfo, error) {
+	query := strings.TrimSpace(rawModel)
+	effort := normalizeEffort(rawEffort)
+	if m, ok := exactMatch(models, query); ok {
+		return validateEffort(agentID, m, effort)
+	}
+
+	baseQuery, parsedEffort := splitTrailingEffort(query)
+	if effort == "" {
+		effort = parsedEffort
+	}
+	if effort != "" {
+		if m, ok := exactMatch(models, baseQuery+" "+effort); ok {
+			return validateEffort(agentID, m, effort)
+		}
+	}
+	if m, ok := exactMatch(models, baseQuery); ok {
+		return validateEffort(agentID, m, effort)
+	}
+	scored := scoreCandidates(models, baseQuery, effort)
+	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
+		return validateEffort(agentID, scored[0].model, effort)
+	}
+
+	// For alias-only static catalogs (claude/cursor), pass through opaque provider IDs like "claude-opus-4-5".
+	if agentID == "claude" || agentID == "cursor" {
+		return protocol.ResolvedModelInfo{
+			AgentID:     agentID,
+			ModelID:     baseQuery,
+			DisplayName: baseQuery,
+			Effort:      effort,
+		}, nil
+	}
+
+	code := "model_not_found"
+	msg := fmt.Sprintf("No %s model matched %q.", agentID, rawModel)
+	if len(scored) > 1 && scored[1].score >= 100 {
+		code = "model_ambiguous"
+		msg = fmt.Sprintf("Model query %q matched multiple %s models.", rawModel, agentID)
+	}
+	candidates := make([]protocol.ModelInfo, 0, 5)
+	for _, candidate := range scored[:min(len(scored), 5)] {
+		candidates = append(candidates, candidate.model)
+	}
+	hint := "--model <id>"
+	if effort != "" {
+		hint += " --effort " + effort
+	}
+	return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+		Code:    code,
+		Message: msg,
+		Data: map[string]any{
+			"agent":      agentID,
+			"query":      rawModel,
+			"candidates": candidates,
+		},
+		NextSteps: []string{
+			"Pick an exact model id from candidates and re-run with " + hint + ".",
+			fmt.Sprintf("Or run `forkeep models --agent %s --refresh --json` to inspect all live models.", agentID),
+		},
+	}
+}
+
+func validateEffort(agentID string, m protocol.ModelInfo, effort string) (protocol.ResolvedModelInfo, error) {
+	if effort == "" && len(m.SupportedEfforts) == 1 {
+		effort = m.SupportedEfforts[0]
+	}
+	if effort != "" && len(m.SupportedEfforts) > 0 {
+		idx := slices.IndexFunc(m.SupportedEfforts, func(e string) bool { return strings.EqualFold(e, effort) })
+		if idx < 0 {
+			return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+				Code:    "invalid_effort",
+				Message: fmt.Sprintf("Model %q (%s) does not support effort %q.", m.ID, agentID, effort),
+				Data: map[string]any{
+					"agent":             agentID,
+					"model":             m.ID,
+					"supported_efforts": m.SupportedEfforts,
+				},
+				NextSteps: []string{
+					fmt.Sprintf("Re-run with --model %s and --effort set to one of: %s.", m.ID, strings.Join(m.SupportedEfforts, ", ")),
+				},
+			}
+		}
+		effort = m.SupportedEfforts[idx]
+	}
+	return protocol.ResolvedModelInfo{
+		AgentID:     agentID,
+		ModelID:     m.ID,
+		DisplayName: m.DisplayName,
+		Effort:      effort,
+	}, nil
+}
+
+func exactMatch(models []protocol.ModelInfo, q string) (protocol.ModelInfo, bool) {
+	normQ := normalizeTokens(q)
+	if normQ == "" {
+		return protocol.ModelInfo{}, false
+	}
+	for _, m := range models {
+		if strings.EqualFold(m.ID, q) || normalizeTokens(m.ID) == normQ || normalizeTokens(m.DisplayName) == normQ {
+			return m, true
+		}
+	}
+	return protocol.ModelInfo{}, false
+}
+
+type scoredModel struct {
+	model protocol.ModelInfo
+	score int
+}
+
+func scoreCandidates(models []protocol.ModelInfo, baseQuery, effort string) []scoredModel {
+	qTokens := strings.Fields(normalizeTokens(baseQuery))
+	if len(qTokens) == 0 {
+		return nil
+	}
+	var out []scoredModel
+	for _, m := range models {
+		hay := normalizeTokens(m.ID + " " + m.DisplayName)
+		hTokens := strings.Fields(hay)
+		matched := 0
+		for _, qt := range qTokens {
+			if slices.Contains(hTokens, qt) {
+				matched++
+			}
+		}
+		score := (matched * 100) / len(qTokens)
+		if score == 100 && effort != "" {
+			if strings.HasSuffix(strings.ToLower(m.ID), "-"+effort) {
+				score += 20
+			} else if slices.Contains(m.SupportedEfforts, effort) {
+				score += 10
+			}
+		}
+		out = append(out, scoredModel{model: m, score: score})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].score > out[j].score
+	})
+	return out
+}
+
+func splitTrailingEffort(query string) (string, string) {
+	fields := strings.Fields(strings.TrimSpace(query))
+	if len(fields) < 2 {
+		return query, ""
+	}
+	// Check two-word "extra high" first.
+	if len(fields) >= 3 {
+		lastTwo := strings.ToLower(strings.Trim(fields[len(fields)-2]+" "+fields[len(fields)-1], "()[]"))
+		if lastTwo == "extra high" {
+			return strings.Join(fields[:len(fields)-2], " "), "xhigh"
+		}
+	}
+	last := strings.ToLower(strings.Trim(fields[len(fields)-1], "()[]"))
+	if eff, ok := knownEfforts[last]; ok {
+		return strings.Join(fields[:len(fields)-1], " "), eff
+	}
+	return query, ""
+}
+
+func normalizeEffort(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if eff, ok := knownEfforts[s]; ok {
+		return eff
+	}
+	return s
+}
+
+func normalizeTokens(s string) string {
+	var b strings.Builder
+	lastSpace := true
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}

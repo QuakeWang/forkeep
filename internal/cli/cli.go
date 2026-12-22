@@ -1,0 +1,881 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/daemon"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/skill"
+)
+
+const rootHelp = `forkeep - Fork local CLI coding agents, keep their sessions and workspaces under control.
+
+Usage:
+  forkeep <command> [options]
+
+Agent Discovery & Models:
+  guide [core]                      Print version-matched coordinator guide
+  models                            List or resolve available models & efforts
+  doctor                            Check daemon, storage, and installed agent CLIs
+
+Orchestration:
+  spawn                             Start a new Task and initial Dispatch asynchronously
+  send                              Resume a dormant Task session with follow-up input
+  retry                             Start a fresh session on an existing Task workspace
+  wait <id|name>...                 Wait by dispatch id, task id, or name (default 180s)
+  diff                              Show changed files and diff for a Task workspace
+  stop <disp_id>                    Stop dispatch and terminate its process group
+  close                             Close a dormant Task (optional safe worktree cleanup)
+
+Operator & Daemon:
+  ps                                List tasks, latest dispatches, and active status
+  logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
+                                    Page events or stdout, or follow live events
+  gc                                Safely reclaim clean expired worktrees
+  daemon <serve|status|stop|restart> Manage local background daemon
+  install-skill                     Install global SKILL.md discovery stub
+`
+
+type command struct {
+	*flag.FlagSet
+	args           []string
+	stdout, stderr io.Writer
+	asJSON         bool
+	client         *daemon.Client
+	encoder        *json.Encoder
+}
+
+func Run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		io.WriteString(stdout, rootHelp)
+		return 0
+	}
+	if args[0] == "-v" || args[0] == "--version" {
+		fmt.Fprintf(stdout, "forkeep %s\n", daemon.Version)
+		return 0
+	}
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	c := &command{
+		FlagSet: flag.NewFlagSet(args[0], flag.ContinueOnError),
+		args:    args[1:], client: daemon.NewClient(paths),
+		stdout: stdout, stderr: stderr, encoder: json.NewEncoder(stdout),
+	}
+	c.encoder.SetEscapeHTML(false)
+	c.SetOutput(io.Discard)
+	c.BoolVar(&c.asJSON, "json", false, "output JSON")
+	switch c.Name() {
+	case "guide":
+		return c.guide()
+	case "daemon":
+		return c.daemon(paths)
+	case "install-skill":
+		return c.installSkill()
+	case "doctor":
+		return runRPC(c, nil, c.printDoctor)
+	case "ps":
+		return c.ps()
+	case "models":
+		var req protocol.ModelsRequest
+		c.StringVar(&req.Agent, "agent", "", "agent id")
+		c.StringVar(&req.Query, "query", "", "resolve model query")
+		c.StringVar(&req.Effort, "effort", "", "explicit reasoning effort")
+		c.BoolVar(&req.Refresh, "refresh", false, "bypass cache and query live")
+		return runRPC(c, &req, c.printModels)
+	case "spawn":
+		return c.spawn()
+	case "send":
+		var req protocol.SendRequest
+		c.Var(&singleStringFlag{target: &req.TaskID}, "task", "task id or name")
+		c.StringVar(&req.BodyFile, "body-file", "", "path to follow-up message file")
+		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
+		c.BoolVar(&req.Interrupt, "interrupt", false, "stop active dispatch first and resume session")
+		c.BoolVar(&req.PromoteEdit, "promote-edit", false, "upgrade a readonly task to edit (workspace_write) in the same session")
+		c.BoolVar(&req.AllowSharedEdit, "allow-shared-edit", false, "allow concurrent in-place edits on disjoint modules/files")
+		c.dispatchFlags(&req.Model, &req.Effort, &req.WallTimeoutSec, &req.IdleTimeoutSec)
+		if err := c.parseNoPositional(); err != nil {
+			return c.parseError(err)
+		}
+		if err := resolveBriefPath(&req.BodyFile); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
+		}
+		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		return runRPC(c, &req, c.printDispatch)
+	case "retry":
+		var req protocol.RetryRequest
+		c.Var(&singleStringFlag{target: &req.TaskID}, "task", "task id or name")
+		c.StringVar(&req.SpecFile, "spec-file", "", "path to fresh retry brief file")
+		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
+		c.BoolVar(&req.Force, "force", false, "override soft retry circuit breaker")
+		c.StringVar(&req.Agent, "agent", "", "optional new agent id")
+		c.dispatchFlags(&req.Model, &req.Effort, &req.WallTimeoutSec, &req.IdleTimeoutSec)
+		if err := c.parseNoPositional(); err != nil {
+			return c.parseError(err)
+		}
+		if err := resolveBriefPath(&req.SpecFile); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
+		}
+		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		return runRPC(c, &req, c.printDispatch)
+	case "wait":
+		var req protocol.WaitRequest
+		c.IntVar(&req.BudgetSec, "budget-sec", 0, "soft wait budget in seconds")
+		c.BoolVar(&req.Any, "any", false, "return as soon as any dispatch settles")
+		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
+		req.DispatchIDs, err = c.parsePositionals()
+		if err != nil {
+			return c.parseError(err)
+		}
+		if err := resolveWaitCwd(req.DispatchIDs, &req.Cwd); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		return runRPC(c, req, c.printWait)
+	case "diff":
+		var req protocol.DiffRequest
+		c.BoolVar(&req.StatOnly, "stat", false, "diff stat only")
+		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
+		return runTaskIDRPC(c, &req.TaskID, &req.Cwd, &req, func(resp protocol.DiffResponse) {
+			fmt.Fprintf(stdout, "Task %s (%s)\n%s\n", resp.TaskID, resp.WorktreePath, resp.DiffStat)
+			if !req.StatOnly && resp.Patch != "" {
+				fmt.Fprintln(stdout, resp.Patch)
+			}
+		})
+	case "stop":
+		var req protocol.StopRequest
+		c.StringVar(&req.Reason, "reason", "", "stop reason")
+		return runIDRPC(c, "dispatch", &req.DispatchID, &req, func(resp protocol.StopResponse) {
+			fmt.Fprintf(stdout, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
+		})
+	case "close":
+		var req protocol.CloseRequest
+		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
+		c.BoolVar(&req.CleanupWorktree, "cleanup-worktree", false, "remove temporary worktree if clean")
+		c.BoolVar(&req.DiscardChanges, "discard-changes", false, "force remove even with unmerged changes")
+		return runTaskIDRPC(c, &req.TaskID, &req.Cwd, &req, func(resp protocol.CloseResponse) {
+			fmt.Fprintf(stdout, "Closed %s (worktree_removed=%v)\n", resp.TaskID, resp.WorktreeRemoved)
+		})
+	case "logs":
+		return c.logs()
+	case "gc":
+		var req protocol.GCRequest
+		c.BoolVar(&req.DryRun, "dry-run", false, "preview cleanup")
+		c.IntVar(&req.MaxAgeHr, "max-age-hours", 0, "override worktree TTL in hours")
+		return runRPC(c, &req, func(resp protocol.GCResponse) {
+			if len(resp.Items) == 0 {
+				fmt.Fprintln(stdout, "Nothing to reclaim.")
+			}
+			for _, it := range resp.Items {
+				fmt.Fprintf(stdout, "%-16s %-18s %s (%s)\n", it.Action, it.TaskID, it.WorktreePath, it.Reason)
+			}
+		})
+	default:
+		c.asJSON = hasJSONFlag(c.args)
+		return c.fail(&protocol.ErrorBody{
+			Code: "unknown_command", Message: fmt.Sprintf("Unknown command %q.", c.Name()),
+			NextSteps: []string{"Run `forkeep --help` or `forkeep guide`."},
+		})
+	}
+}
+
+// Commands with positional arguments or extra validation parse their flags first.
+func runRPC[Resp any](c *command, req any, printText func(Resp)) int {
+	if !c.Parsed() {
+		if err := c.parseNoPositional(); err != nil {
+			return c.parseError(err)
+		}
+	}
+	var resp Resp
+	path := "/v1/" + c.Name()
+	var err error
+	if req == nil {
+		err = c.client.Get(context.Background(), path, &resp)
+	} else {
+		err = c.client.Call(context.Background(), path, req, &resp)
+	}
+	if err != nil {
+		return c.fail(err)
+	}
+	if c.asJSON {
+		return c.success(resp)
+	}
+	printText(resp)
+	return 0
+}
+
+type singleStringFlag struct {
+	target *string
+	set    bool
+}
+
+func (f *singleStringFlag) String() string {
+	if f.target == nil {
+		return ""
+	}
+	return *f.target
+}
+
+func (f *singleStringFlag) Set(v string) error {
+	if f.set {
+		return errors.New("flag may only be specified once")
+	}
+	*f.target = v
+	f.set = true
+	return nil
+}
+
+func runIDRPC[Resp any](c *command, name string, id *string, req any, printText func(Resp)) int {
+	flagVal := &singleStringFlag{target: id}
+	c.Var(flagVal, name, name+" id")
+	if err := c.bindSingleTarget(name, flagVal); err != nil {
+		return c.parseError(err)
+	}
+	return runRPC(c, req, printText)
+}
+
+func runTaskIDRPC[Resp any](c *command, id, cwd *string, req any, printText func(Resp)) int {
+	flagVal := &singleStringFlag{target: id}
+	c.Var(flagVal, "task", "task id or name")
+	if err := c.bindSingleTarget("task", flagVal); err != nil {
+		return c.parseError(err)
+	}
+	if err := resolveTaskCwd(*id, cwd); err != nil {
+		return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+	}
+	return runRPC(c, req, printText)
+}
+
+func (c *command) bindSingleTarget(name string, flagVal *singleStringFlag) error {
+	pos, err := c.parsePositionals()
+	if err != nil {
+		return err
+	}
+	if flagVal.set {
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected positional arguments with --%s: %s", name, strings.Join(pos, " "))
+		}
+		return nil
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("%s accepts a single %s target, got %d: %s", c.Name(), name, len(pos), strings.Join(pos, " "))
+	}
+	if len(pos) == 1 {
+		*flagVal.target = pos[0]
+	}
+	return nil
+}
+
+func resolveTaskCwd(selector string, cwd *string) error {
+	return resolveWaitCwd([]string{selector}, cwd)
+}
+
+func resolveWaitCwd(selectors []string, cwd *string) error {
+	if strings.TrimSpace(*cwd) == "" {
+		needsCwd := false
+		for _, raw := range selectors {
+			sel := strings.TrimSpace(raw)
+			if sel != "" && !strings.HasPrefix(sel, "disp_") && !strings.HasPrefix(sel, "task_") {
+				needsCwd = true
+				break
+			}
+		}
+		if !needsCwd {
+			return nil
+		}
+	}
+	abs, err := filepath.Abs(*cwd)
+	if err != nil {
+		return err
+	}
+	*cwd = abs
+	return nil
+}
+
+func (c *command) parseNoPositional() error {
+	if err := c.Parse(c.args); err != nil {
+		c.asJSON = c.asJSON || hasJSONFlag(c.args)
+		return err
+	}
+	if c.NArg() > 0 {
+		c.asJSON = c.asJSON || hasJSONFlag(c.args)
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(c.Args(), " "))
+	}
+	return nil
+}
+
+func resolveBriefPath(p *string) error {
+	trimmed := strings.TrimSpace(*p)
+	if trimmed == "" || trimmed == "-" {
+		return nil
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return err
+	}
+	*p = abs
+	return nil
+}
+
+func (c *command) ps() int {
+	cwd := c.String("cwd", "", "filter tasks by repository containing directory")
+	openOnly := c.Bool("open", false, "show only non-closed tasks")
+	verbose := c.Bool("verbose", false, "include latest dispatch reports in JSON output")
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	path := "/v1/ps"
+	q := url.Values{}
+	if strings.TrimSpace(*cwd) != "" {
+		abs, err := filepath.Abs(*cwd)
+		if err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		q.Set("cwd", abs)
+	}
+	if *openOnly {
+		q.Set("open", "1")
+	}
+	if *verbose {
+		q.Set("verbose", "1")
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp protocol.PSResponse
+	if err := c.client.Get(context.Background(), path, &resp); err != nil {
+		return c.fail(err)
+	}
+	if c.asJSON {
+		return c.success(resp)
+	}
+	c.printPS(resp)
+	return 0
+}
+
+// Permit flags after positional IDs, as in forkeep wait disp_1 --json.
+func (c *command) parsePositionals() ([]string, error) {
+	var pos []string
+	for args := c.args; ; args = c.Args()[1:] {
+		if err := c.Parse(args); err != nil {
+			c.asJSON = c.asJSON || hasJSONFlag(c.args)
+			return nil, err
+		}
+		if c.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, c.Arg(0))
+	}
+}
+
+func (c *command) dispatchFlags(model, effort *string, wall, idle *int) {
+	c.StringVar(model, "model", "", "model id or human name")
+	c.StringVar(effort, "effort", "", "reasoning effort")
+	c.IntVar(wall, "wall-timeout", 0, "wall timeout seconds")
+	c.IntVar(idle, "idle-timeout", 0, "idle timeout seconds")
+}
+
+func (c *command) spawn() int {
+	var req protocol.SpawnRequest
+	c.StringVar(&req.Agent, "agent", "", "target agent id (codex, agy, claude, cursor)")
+	mode := c.String("mode", "", "readonly or edit (defaults to readonly for new tasks)")
+	worktree := c.String("worktree", "", "current or new")
+	c.StringVar(&req.Name, "name", "", "optional unique partner name within repo")
+	c.BoolVar(&req.Reuse, "reuse", false, "reuse dormant task with --name if it exists")
+	c.StringVar(&req.SetupCmd, "setup-cmd", "", "shell command to initialize a new worktree")
+	c.StringVar(&req.Title, "title", "", "short task title")
+	c.StringVar(&req.SpecFile, "spec-file", "", "path to task brief file")
+	c.StringVar(&req.Cwd, "cwd", "", "working directory (defaults to current directory)")
+	c.StringVar(&req.BaseRef, "base-ref", "", "base git ref for new worktree")
+	sandbox := c.String("sandbox", "", "sandbox policy override")
+	c.BoolVar(&req.AllowInPlaceNoGit, "allow-in-place-no-git", false, "allow edit outside git repo")
+	c.BoolVar(&req.AllowSharedEdit, "allow-shared-edit", false, "allow concurrent in-place edits on disjoint modules/files")
+	c.dispatchFlags(&req.Model, &req.Effort, &req.WallTimeoutSec, &req.IdleTimeoutSec)
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	if err := resolveBriefPath(&req.SpecFile); err != nil {
+		return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
+	}
+	req.Mode = protocol.TaskMode(*mode)
+	req.Sandbox = protocol.SandboxPolicy(*sandbox)
+	switch strings.ToLower(strings.TrimSpace(*worktree)) {
+	case "":
+	case "current":
+		req.Worktree = protocol.PlacementCurrent
+	case "new", "new_worktree":
+		req.Worktree = protocol.PlacementNewWorktree
+	default:
+		return c.invalid("--worktree must be current or new")
+	}
+	// Resolve against the caller's directory before crossing the daemon boundary.
+	cwd, err := filepath.Abs(req.Cwd)
+	if err != nil {
+		return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+	}
+	req.Cwd = cwd
+	if d, err := strconv.Atoi(os.Getenv("FORKEEP_DEPTH")); err == nil {
+		req.CallerDepth = &d
+	}
+	return runRPC(c, req, c.printDispatch)
+}
+
+func (c *command) logs() int {
+	var req protocol.LogsRequest
+	follow := c.Bool("f", false, "follow normalized events")
+	c.BoolVar(&req.Raw, "raw", false, "read raw stdout")
+	c.Int64Var(&req.Cursor, "cursor", 0, "line cursor")
+	c.IntVar(&req.Limit, "limit", 50, "max lines")
+	pos, err := c.parsePositionals()
+	if err != nil {
+		c.asJSON = c.asJSON || hasJSONFlag(c.args)
+		return c.parseError(err)
+	}
+	if len(pos) != 1 {
+		return c.invalid("Usage: forkeep logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]")
+	}
+	if *follow && req.Raw {
+		return c.invalid("-f streams normalized events and cannot be combined with --raw.")
+	}
+	var paginationSet bool
+	c.Visit(func(f *flag.Flag) {
+		if f.Name == "cursor" || f.Name == "limit" {
+			paginationSet = true
+		}
+	})
+	if *follow && paginationSet {
+		return c.invalid("-f streams all live events and cannot be combined with --cursor or --limit.")
+	}
+	req.DispatchID = pos[0]
+	if *follow {
+		if err := c.client.StreamLogs(context.Background(), req.DispatchID, c.printEvent); err != nil {
+			return c.fail(err)
+		}
+		return 0
+	}
+	return runRPC(c, req, func(resp protocol.LogsResponse) {
+		for _, line := range resp.RawLines {
+			fmt.Fprintln(c.stdout, line)
+		}
+		for _, ev := range resp.Events {
+			c.printEvent(ev)
+		}
+	})
+}
+
+func (c *command) printEvent(ev protocol.NormalizedEvent) {
+	if c.asJSON {
+		_ = c.encoder.Encode(ev)
+		return
+	}
+	text := ev.Text
+	if text == "" && ev.ProviderSessionID != "" {
+		text = "session=" + ev.ProviderSessionID
+	}
+	if text == "" && ev.Usage != nil {
+		text = formatUsage(ev.Usage)
+	}
+	fmt.Fprintf(c.stdout, "%s [#%d %-13s] %s\n", time.Unix(ev.Timestamp, 0).Format("15:04:05"), ev.Seq, ev.Kind, text)
+}
+
+func (c *command) printDispatch(resp protocol.SpawnResponse) {
+	namePart := ""
+	if resp.TaskName != "" {
+		namePart = " name=" + resp.TaskName
+	}
+	switch c.Name() {
+	case "spawn":
+		verb := "Spawned"
+		if resp.Reused {
+			verb = "Reused"
+		}
+		fmt.Fprintf(c.stdout, "%s task=%s%s dispatch=%s agent=%s model=%s effort=%s worktree=%s\n", verb, resp.TaskID, namePart, resp.DispatchID, resp.AgentID, resp.ResolvedModel, resp.ResolvedEffort, resp.WorktreePath)
+	case "send":
+		fmt.Fprintf(c.stdout, "Resumed task=%s%s dispatch=%s agent=%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID)
+	case "retry":
+		fmt.Fprintf(c.stdout, "Retried task=%s%s with fresh session dispatch=%s agent=%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID)
+	}
+}
+
+func (c *command) printDoctor(resp protocol.DoctorResponse) {
+	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\nDataDir: %s\nSocket: %s\n\nAgents:\n", resp.DaemonPID, resp.DataDir, resp.SocketPath)
+	for _, a := range resp.Agents {
+		if a.Installed {
+			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)\n", a.AgentID, a.Version, a.Binary)
+		} else {
+			fmt.Fprintf(c.stdout, "  %-8s MISSING  %s\n", a.AgentID, a.Note)
+		}
+	}
+}
+
+func (c *command) printModels(resp protocol.ModelsResponse) {
+	if resp.Resolved != nil {
+		fmt.Fprintf(c.stdout, "Resolved: agent=%s model=%s effort=%s (%s)\n",
+			resp.Resolved.AgentID, resp.Resolved.ModelID, resp.Resolved.Effort, resp.Resolved.DisplayName)
+		return
+	}
+	for _, m := range resp.Models {
+		eff := "-"
+		if len(m.SupportedEfforts) > 0 {
+			eff = strings.Join(m.SupportedEfforts, ",")
+		}
+		fmt.Fprintf(c.stdout, "%-8s %-28s %-28s efforts=[%s]\n", m.AgentID, m.ID, m.DisplayName, eff)
+	}
+	for _, w := range resp.Warnings {
+		fmt.Fprintf(c.stderr, "warning: %s\n", w)
+	}
+}
+
+func (c *command) printWait(resp protocol.WaitResponse) {
+	for _, d := range resp.Dispatches {
+		namePart := ""
+		if d.TaskName != "" {
+			namePart = " name=" + d.TaskName
+		}
+		fmt.Fprintf(c.stdout, "%s (task=%s%s agent=%s) exec=%s outcome=%s elapsed=%ds idle=%ds\n",
+			d.DispatchID, d.TaskID, namePart, d.AgentID, d.ExecStatus, d.WorkOutcome, d.ElapsedSec, d.LastActivityAgeSec)
+		if d.Report != nil && d.Report.Summary != "" {
+			fmt.Fprintf(c.stdout, "  summary: %s\n", d.Report.Summary)
+		}
+		if d.Report != nil && d.Report.FinalMessagePath != "" {
+			fmt.Fprintf(c.stdout, "  full_report: %s\n", d.Report.FinalMessagePath)
+		}
+		if d.Report != nil && d.Report.ChangedFilesTotal > len(d.Report.ChangedFiles) {
+			fmt.Fprintf(c.stdout, "  changed_files: %d (showing first %d; run `forkeep diff --task %s --stat`)\n",
+				d.Report.ChangedFilesTotal, len(d.Report.ChangedFiles), d.TaskID)
+		}
+		if d.Report != nil && d.Report.Question != "" {
+			fmt.Fprintf(c.stdout, "  question: %s\n", d.Report.Question)
+		}
+		if d.Report != nil && d.Report.Usage != nil {
+			fmt.Fprintf(c.stdout, "  usage: %s\n", formatUsage(d.Report.Usage))
+		}
+		if d.ResumeCommand != "" {
+			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
+		}
+	}
+}
+
+func formatUsage(u *protocol.TokenUsage) string {
+	if u.InputTokens > 0 && u.CachedInputTokens > 0 {
+		pct := float64(u.CachedInputTokens) * 100 / float64(u.InputTokens)
+		return fmt.Sprintf("in=%d cached=%d (%.1f%%) out=%d", u.InputTokens, u.CachedInputTokens, pct, u.OutputTokens)
+	}
+	return fmt.Sprintf("in=%d cached=%d out=%d", u.InputTokens, u.CachedInputTokens, u.OutputTokens)
+}
+
+func (c *command) printPS(resp protocol.PSResponse) {
+	fmt.Fprintf(c.stdout, "Daemon PID %d (uptime %ds)\n", resp.DaemonPID, resp.DaemonUptimeS)
+	if len(resp.Tasks) == 0 {
+		io.WriteString(c.stdout, "No tasks recorded.\n")
+		return
+	}
+	now := time.Now().Unix()
+	fmt.Fprintf(c.stdout, "%-18s %-14s %-9s %-7s %-18s %-10s %-16s %s\n", "TASK", "NAME", "STATUS", "AGENT", "LATEST_DISPATCH", "EXEC", "AGE", "TITLE")
+	for _, row := range resp.Tasks {
+		dispID, execSt, age := "-", "-", "-"
+		if d := row.LatestDispatch; d != nil {
+			dispID = d.ID
+			execSt = string(d.ExecStatus)
+			if d.ExecStatus == protocol.ExecRunning && d.StartedAt > 0 {
+				elapsed := max(0, now-d.StartedAt)
+				idle := max(0, now-d.LastActivityAt)
+				age = fmt.Sprintf("%ds (idle %ds)", elapsed, idle)
+			} else if d.StartedAt > 0 && d.EndedAt >= d.StartedAt {
+				age = fmt.Sprintf("%ds", d.EndedAt-d.StartedAt)
+			}
+		}
+		name := row.Task.Name
+		if name == "" {
+			name = "-"
+		}
+		fmt.Fprintf(c.stdout, "%-18s %-14s %-9s %-7s %-18s %-10s %-16s %s\n",
+			row.Task.ID, name, row.Task.Status, row.Task.SessionAgentID, dispID, execSt, age, row.Task.Title)
+	}
+}
+
+func (c *command) guide() int {
+	pos, err := c.parsePositionals()
+	if err != nil {
+		return c.parseError(err)
+	}
+	if len(pos) > 1 {
+		return c.invalid("unexpected positional arguments: " + strings.Join(pos[1:], " "))
+	}
+	topic := ""
+	if len(pos) > 0 {
+		topic = pos[0]
+	}
+	txt, err := skill.Guide(topic)
+	if err != nil {
+		return c.invalid(err.Error())
+	}
+	return c.output(map[string]string{"topic": topic, "guide": txt}, "%s", txt)
+}
+
+func (c *command) daemon(paths config.Paths) int {
+	args, ctx := c.args, context.Background()
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		io.WriteString(c.stdout, "Usage: forkeep daemon <serve|status|stop|restart> [--force] [--json]\n")
+		return 0
+	}
+	action := args[0]
+	force := c.Bool("force", false, "stop active dispatches before stopping or restarting daemon")
+	if err := c.Parse(args[1:]); err != nil {
+		c.asJSON = c.asJSON || hasJSONFlag(args[1:])
+		return c.parseError(err)
+	}
+	if c.NArg() > 0 {
+		c.asJSON = c.asJSON || hasJSONFlag(args[1:])
+		return c.invalid("unexpected positional arguments: " + strings.Join(c.Args(), " "))
+	}
+
+	switch action {
+	case "serve":
+		if err := daemon.Serve(ctx, paths); err != nil {
+			fmt.Fprintf(c.stderr, "daemon error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "status":
+		h, err := c.client.Health(ctx)
+		if err != nil {
+			return c.output(map[string]any{"running": false, "socket": paths.SocketPath}, "forkeepd: stopped (socket %s)\n", paths.SocketPath)
+		}
+		return c.output(map[string]any{"running": true, "health": h, "socket": paths.SocketPath}, "forkeepd: running (pid=%d, version=%s, uptime=%ds, active=%d)\n",
+			h.PID, h.Version, h.UptimeSec, h.Active)
+	case "stop":
+		wasRunning, err := c.stopDaemon(ctx, paths, *force)
+		if err != nil {
+			return c.fail(err)
+		}
+		if !wasRunning {
+			return c.output(map[string]any{"stopped": true, "note": "not running"}, "forkeepd is not running.\n")
+		}
+		return c.output(map[string]any{"stopped": true}, "forkeepd stopped.\n")
+	case "restart":
+		if _, err := c.stopDaemon(ctx, paths, *force); err != nil {
+			return c.fail(err)
+		}
+		if err := c.client.EnsureStarted(ctx); err != nil {
+			return c.fail(err)
+		}
+		h, _ := c.client.Health(ctx)
+		return c.output(h, "forkeepd restarted (pid=%d).\n", h.PID)
+	default:
+		return c.invalid("unknown daemon action: " + action)
+	}
+}
+
+func (c *command) stopDaemon(ctx context.Context, paths config.Paths, force bool) (bool, error) {
+	deadline := time.Now().Add(daemonStopWaitTimeout)
+	shutCtx, cancel := context.WithDeadline(ctx, deadline)
+	err := c.client.Shutdown(shutCtx, force)
+	cancel()
+	if err != nil {
+		var eb *protocol.ErrorBody
+		if errors.As(err, &eb) {
+			return false, eb
+		}
+		if runLockFree(paths.RunLockPath) {
+			return false, nil
+		}
+	}
+	if !c.waitDaemonStopped(ctx, paths, time.Until(deadline)) {
+		return false, daemonStopTimeoutErr(paths)
+	}
+	return true, nil
+}
+
+const daemonStopWaitTimeout = 26 * time.Second
+
+func daemonStopTimeoutErr(paths config.Paths) *protocol.ErrorBody {
+	return &protocol.ErrorBody{
+		Code:    "daemon_stop_timeout",
+		Message: fmt.Sprintf("Timed out waiting for forkeepd to exit after %s.", daemonStopWaitTimeout),
+		NextSteps: []string{
+			"Inspect " + paths.DaemonLog + " or run `forkeep daemon status`.",
+		},
+	}
+}
+
+func (c *command) waitDaemonStopped(ctx context.Context, paths config.Paths, timeout time.Duration) bool {
+	runLockPath := paths.RunLockPath
+	if runLockPath == "" {
+		runLockPath = filepath.Join(paths.DataDir, "daemon.run.lock")
+	}
+	deadline := time.Now().Add(timeout)
+	probeStopped := func() bool {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			rem = 200 * time.Millisecond
+		} else if rem > 2*time.Second {
+			rem = 2 * time.Second
+		}
+		pctx, cancel := context.WithTimeout(ctx, rem)
+		defer cancel()
+		_, err := c.client.Health(pctx)
+		return err != nil && runLockFree(runLockPath)
+	}
+	for time.Now().Before(deadline) {
+		if probeStopped() {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return probeStopped()
+}
+
+func runLockFree(path string) bool {
+	if path == "" {
+		return true
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return false
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return true
+}
+
+func (c *command) installSkill() int {
+	targetsRaw := c.String("target", "", "comma-separated targets: claude,codex,agy")
+	dryRun := c.Bool("dry-run", false, "preview files without writing")
+	force := c.Bool("force", false, "overwrite existing modified skill files")
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	targetFlagSet := false
+	c.Visit(func(f *flag.Flag) {
+		if f.Name == "target" {
+			targetFlagSet = true
+		}
+	})
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return c.fail(err)
+	}
+	var targets []string
+	if targetFlagSet {
+		if strings.TrimSpace(*targetsRaw) == "" {
+			return c.invalid("--target cannot be empty (supported: claude, codex, agy)")
+		}
+		targets = strings.Split(*targetsRaw, ",")
+	}
+	res, err := skill.InstallTargets(home, targets, *dryRun, *force)
+	if err != nil {
+		if errors.Is(err, skill.ErrInvalidTarget) {
+			return c.invalid(err.Error())
+		}
+		if errors.Is(err, skill.ErrNonRegularTarget) {
+			return c.fail(&protocol.ErrorBody{
+				Code:      "install_conflict",
+				Message:   err.Error(),
+				NextSteps: []string{"Inspect or remove the non-regular target path manually before re-running `forkeep install-skill`."},
+			})
+		}
+		if errors.Is(err, skill.ErrSkillConflict) {
+			retryCmd := "forkeep install-skill --force"
+			if targetFlagSet {
+				var clean []string
+				for _, t := range targets {
+					if s := strings.TrimSpace(t); s != "" {
+						clean = append(clean, s)
+					}
+				}
+				retryCmd = fmt.Sprintf("forkeep install-skill --target %s --force", strings.Join(clean, ","))
+			}
+			return c.fail(&protocol.ErrorBody{
+				Code:      "install_conflict",
+				Message:   err.Error(),
+				NextSteps: []string{fmt.Sprintf("Inspect existing SKILL.md files or re-run with `%s`.", retryCmd)},
+			})
+		}
+		return c.fail(err)
+	}
+	if c.asJSON {
+		return c.success(map[string]any{"dry_run": *dryRun, "installed": res})
+	}
+	for _, r := range res {
+		fmt.Fprintf(c.stdout, "[%s] %s -> %s\n", r.Action, r.Target, r.Path)
+	}
+	return 0
+}
+
+func (c *command) parseError(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintf(c.stdout, "Usage: forkeep %s [flags]\n", c.Name())
+		c.SetOutput(c.stdout)
+		c.PrintDefaults()
+		c.SetOutput(io.Discard)
+		return 0
+	}
+	return c.invalid(err.Error())
+}
+
+func hasJSONFlag(args []string) bool {
+	return slices.Contains(args, "--json") || slices.Contains(args, "-json")
+}
+
+func (c *command) output(result any, format string, args ...any) int {
+	if c.asJSON {
+		return c.success(result)
+	}
+	fmt.Fprintf(c.stdout, format, args...)
+	return 0
+}
+
+func (c *command) success(result any) int {
+	var rawBuf bytes.Buffer
+	rawEnc := json.NewEncoder(&rawBuf)
+	rawEnc.SetEscapeHTML(false)
+	_ = rawEnc.Encode(result)
+	c.encoder.SetIndent("", "  ")
+	_ = c.encoder.Encode(protocol.Envelope{OK: true, Result: bytes.TrimSpace(rawBuf.Bytes())})
+	return 0
+}
+
+func (c *command) invalid(message string) int {
+	return c.fail(&protocol.ErrorBody{Code: "invalid_argument", Message: message})
+}
+
+func (c *command) fail(err error) int {
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) {
+		body = &protocol.ErrorBody{Code: "error", Message: err.Error()}
+	}
+	if c.asJSON {
+		c.encoder.SetIndent("", "  ")
+		_ = c.encoder.Encode(protocol.Envelope{Error: body})
+		return 1
+	}
+	fmt.Fprintf(c.stderr, "Error [%s]: %s\n", body.Code, body.Message)
+	for _, step := range body.NextSteps {
+		fmt.Fprintf(c.stderr, "Next: %s\n", step)
+	}
+	return 1
+}

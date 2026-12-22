@@ -1,0 +1,1168 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/catalog"
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/supervisor"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+type activeProcess struct {
+	cancel         context.CancelFunc
+	lastActivityAt atomic.Int64
+	done           chan struct{}
+	pgid           int // Read only after done closes.
+	recentActions  []string
+	mu             sync.Mutex
+}
+
+type Engine struct {
+	store     *store.Store
+	registry  *driver.Registry
+	catalog   *catalog.Resolver
+	cfg       config.Config
+	paths     config.Paths
+	startedAt time.Time
+
+	lifecycle    sync.Mutex // Serialize workspace admission, stopping, and cleanup.
+	mu           sync.Mutex
+	lifeCtx      context.Context
+	initializing atomic.Int64
+	active       map[string]*activeProcess
+	orphans      map[string]struct{}
+	pendingNames map[string]struct{}
+	waiters      map[string][]chan struct{}
+	logSubs      map[string][]chan protocol.NormalizedEvent
+}
+
+func New(st *store.Store, reg *driver.Registry, cfg config.Config, paths config.Paths) *Engine {
+	return &Engine{
+		store:        st,
+		registry:     reg,
+		catalog:      catalog.NewResolver(reg, cfg),
+		cfg:          cfg,
+		paths:        paths,
+		startedAt:    time.Now(),
+		lifeCtx:      context.Background(),
+		active:       make(map[string]*activeProcess),
+		orphans:      make(map[string]struct{}),
+		pendingNames: make(map[string]struct{}),
+		waiters:      make(map[string][]chan struct{}),
+		logSubs:      make(map[string][]chan protocol.NormalizedEvent),
+	}
+}
+
+func (e *Engine) UptimeSec() int64 {
+	return int64(time.Since(e.startedAt).Seconds())
+}
+
+func (e *Engine) ActiveCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.active) + len(e.orphans)
+}
+
+func (e *Engine) BusyCount() int {
+	return e.ActiveCount() + int(e.initializing.Load())
+}
+
+func (e *Engine) lifetimeCtx() context.Context {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.lifeCtx != nil {
+		return e.lifeCtx
+	}
+	return context.Background()
+}
+
+// ReconcileOnStartup settles dead dispatches immediately and watches any surviving orphan PIDs/PGIDs until exit.
+func (e *Engine) ReconcileOnStartup(ctx context.Context) error {
+	e.mu.Lock()
+	e.lifeCtx = ctx
+	e.mu.Unlock()
+	running, err := e.store.ListRunningDispatches(ctx)
+	if err != nil {
+		return err
+	}
+	var settledDead, releasedDead, watchingOrphans int
+	watched := make(map[string]struct{}, len(running))
+	for _, d := range running {
+		if supervisor.ProcessGone(d.PID, d.PGID) {
+			if _, err := e.store.SettleDispatch(
+				ctx,
+				d.ID,
+				protocol.ExecCrashed,
+				nil,
+				nil,
+				"process not found during daemon startup reconciliation",
+				"",
+				"",
+			); err != nil {
+				return err
+			}
+			settledDead++
+			continue
+		}
+		watched[d.ID] = struct{}{}
+		watchingOrphans++
+		e.watchOrphanDispatch(ctx, d)
+	}
+	// Also reconcile tasks left running after an unconfirmed stop before daemon restart.
+	runningTasks, err := e.store.ListRunningTasks(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range runningTasks {
+		if t.ActiveDispatchID == "" {
+			continue
+		}
+		if _, ok := watched[t.ActiveDispatchID]; ok {
+			continue
+		}
+		d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID)
+		if derr != nil || d.ExecStatus == protocol.ExecRunning {
+			continue
+		}
+		if supervisor.ProcessGone(d.PID, d.PGID) {
+			if err := e.store.ReleaseTaskDispatch(ctx, t.ID, d.ID); err != nil {
+				return err
+			}
+			releasedDead++
+		} else {
+			watchingOrphans++
+			e.watchOrphanDispatch(ctx, d)
+		}
+	}
+	if settledDead > 0 || releasedDead > 0 || watchingOrphans > 0 {
+		fmt.Fprintf(os.Stderr, "%s [engine] startup_reconcile settled_dead=%d released_dead=%d watching_orphans=%d\n",
+			time.Now().UTC().Format(time.RFC3339), settledDead, releasedDead, watchingOrphans)
+	}
+	return nil
+}
+
+func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
+	e.mu.Lock()
+	if _, exists := e.orphans[d.ID]; exists {
+		e.mu.Unlock()
+		return
+	}
+	e.orphans[d.ID] = struct{}{}
+	e.mu.Unlock()
+
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.orphans, d.ID)
+			e.mu.Unlock()
+			e.notifyWaiters(d.ID)
+		}()
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if !supervisor.ProcessGone(d.PID, d.PGID) {
+					continue
+				}
+				// Re-read authoritative status so a concurrent Stop that flipped
+				// the dispatch to 'stopped' still releases the task lease cleanly.
+				readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cur, err := e.store.GetDispatch(readCtx, d.ID)
+				readCancel()
+				if err != nil {
+					if errors.Is(err, store.ErrNotFound) {
+						return
+					}
+					continue
+				}
+				if cur.ExecStatus == protocol.ExecRunning {
+					var head, dirty string
+					snapCtx, snapCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					if task, terr := e.store.GetTask(snapCtx, cur.TaskID); terr == nil {
+						snap := workspace.Snapshot(snapCtx, task.WorktreePath)
+						head, dirty = snap.HeadSHA, snap.DirtyHash
+					}
+					snapCancel()
+					settleCtx, settleCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					settled, serr := e.store.SettleDispatch(
+						settleCtx,
+						cur.ID,
+						protocol.ExecCrashed,
+						nil,
+						nil,
+						"orphaned process exited after daemon restart",
+						head,
+						dirty,
+					)
+					settleCancel()
+					if serr != nil {
+						continue
+					}
+					if settled {
+						return
+					}
+				}
+				if rerr := e.releaseTaskDispatch(cur.TaskID, cur.ID); rerr != nil {
+					continue
+				}
+				return
+			}
+		}
+	}()
+}
+
+// StopAllActive terminates and settles all running dispatches concurrently before a forced daemon shutdown.
+func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+
+	running, err := e.store.ListRunningDispatches(ctx)
+	if err != nil {
+		return err
+	}
+	type stopTarget struct {
+		dispatch protocol.Dispatch
+		ap       *activeProcess
+	}
+	targets := make([]stopTarget, 0, len(running))
+	seen := make(map[string]struct{}, len(running))
+	for _, d := range running {
+		stoppedDisp, _, serr := e.store.StopDispatch(ctx, d.ID, reason)
+		if serr != nil {
+			continue
+		}
+		seen[d.ID] = struct{}{}
+		e.mu.Lock()
+		ap := e.active[d.ID]
+		e.mu.Unlock()
+		targets = append(targets, stopTarget{dispatch: stoppedDisp, ap: ap})
+	}
+	// Also include tasks left running after an earlier unconfirmed stop.
+	if runningTasks, terr := e.store.ListRunningTasks(ctx); terr == nil {
+		for _, t := range runningTasks {
+			if t.ActiveDispatchID == "" {
+				continue
+			}
+			if _, ok := seen[t.ActiveDispatchID]; ok {
+				continue
+			}
+			if d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID); derr == nil {
+				e.mu.Lock()
+				ap := e.active[d.ID]
+				e.mu.Unlock()
+				targets = append(targets, stopTarget{dispatch: d, ap: ap})
+			}
+		}
+	}
+
+	confirmed := make([]bool, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, t stopTarget) {
+			defer wg.Done()
+			confirmed[idx] = terminateDispatch(t.ap, t.dispatch.PID, t.dispatch.PGID)
+		}(i, tgt)
+	}
+	wg.Wait()
+
+	for i, tgt := range targets {
+		if confirmed[i] {
+			_ = e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID)
+		}
+		e.notifyWaiters(tgt.dispatch.ID)
+	}
+	return nil
+}
+
+func (e *Engine) releaseTaskDispatch(taskID, dispatchID string) error {
+	releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return e.store.ReleaseTaskDispatch(releaseCtx, taskID, dispatchID)
+}
+
+func (e *Engine) reserveName(repoRoot, name string) bool {
+	key := repoRoot + "\x00" + name
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, exists := e.pendingNames[key]; exists {
+		return false
+	}
+	e.pendingNames[key] = struct{}{}
+	return true
+}
+
+func (e *Engine) releaseName(repoRoot, name string) {
+	key := repoRoot + "\x00" + name
+	e.mu.Lock()
+	delete(e.pendingNames, key)
+	e.mu.Unlock()
+}
+
+func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort string) (driver.Driver, protocol.Dispatch, error) {
+	drv, ok := e.registry.Get(agent)
+	if !ok {
+		return nil, protocol.Dispatch{}, &protocol.ErrorBody{
+			Code:      "unknown_agent",
+			Message:   fmt.Sprintf("Unknown agent %q.", agent),
+			NextSteps: []string{"Use one of: " + strings.Join(e.registry.IDs(), ", ")},
+		}
+	}
+	if _, err := exec.LookPath(drv.BinaryName()); err != nil {
+		return nil, protocol.Dispatch{}, &protocol.ErrorBody{
+			Code:      "agent_not_installed",
+			Message:   fmt.Sprintf("Agent %q binary (%s) is not installed or not in PATH.", drv.ID(), drv.BinaryName()),
+			NextSteps: []string{fmt.Sprintf("Install %s or run `forkeep doctor --json` to see available agents.", drv.BinaryName())},
+		}
+	}
+
+	resolved, err := e.catalog.Resolve(ctx, drv.ID(), model, effort, false)
+	if err != nil {
+		return nil, protocol.Dispatch{}, err
+	}
+	id := newID("disp")
+	return drv, protocol.Dispatch{
+		ID: id, AgentID: drv.ID(), ResolvedModel: resolved.ModelID, ResolvedEffort: resolved.Effort,
+		ExecStatus: protocol.ExecRunning, WorkOutcome: protocol.OutcomeUnreported,
+		ArtifactDir: filepath.Join(e.paths.DispatchesDir, id),
+	}, nil
+}
+
+func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol.SpawnResponse, error) {
+	depth := 0
+	if req.CallerDepth != nil {
+		depth = *req.CallerDepth + 1
+	}
+	if depth > e.cfg.MaxDepth || (req.CallerDepth != nil && depth <= 0) {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:      "depth_limit_exceeded",
+			Message:   fmt.Sprintf("Worker nesting limit (%d) exceeded (attempted depth %d).", e.cfg.MaxDepth, depth),
+			NextSteps: []string{"Complete the task directly instead of spawning a sub-worker."},
+		}
+	}
+	briefBytes, err := readBriefFile(req.SpecFile, "--spec-file")
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	name, err := validateTaskName(req.Name)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if req.Reuse && name == "" {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--reuse requires --name"}
+	}
+
+	mode := req.Mode
+	if mode == "" {
+		mode = protocol.ModeReadonly
+	}
+	sandbox, err := e.resolveSandbox(mode, req.Sandbox)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+
+	placement := req.Worktree
+	if mode != protocol.ModeEdit && mode != protocol.ModeReadonly {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--mode must be readonly or edit"}
+	}
+	if placement != "" && placement != protocol.PlacementCurrent && placement != protocol.PlacementNewWorktree {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--worktree must be current or new_worktree"}
+	}
+	if mode == protocol.ModeReadonly {
+		placement = protocol.PlacementCurrent
+	} else if placement == "" {
+		placement = protocol.PlacementNewWorktree
+	}
+
+	cwd := req.Cwd
+	if cwd == "" {
+		cwd = "."
+	}
+	cwd, err = workspace.CanonicalPath(cwd)
+	if err != nil {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()}
+	}
+	if st, serr := os.Stat(cwd); serr != nil || !st.IsDir() {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_cwd",
+			Message: fmt.Sprintf("Working directory %s does not exist or is not a directory.", cwd),
+		}
+	}
+	repoInfo, err := workspace.InspectRepo(ctx, cwd)
+	if err != nil {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_cwd",
+			Message: err.Error(),
+		}
+	}
+
+	// Named partner lookup & --reuse handling before creating any new worktree.
+	if name != "" {
+		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
+		if ferr == nil {
+			if !req.Reuse {
+				return protocol.SpawnResponse{}, nameExistsError(name, existing.ID)
+			}
+			return e.reuseTask(ctx, existing, req, cwd)
+		}
+		if !errors.Is(ferr, store.ErrNotFound) {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: ferr.Error()}
+		}
+		// Reserve (repo_root, name) in memory so concurrent spawns cannot double-create worktrees or double-run setup-cmd.
+		if !e.reserveName(repoInfo.RepoRoot, name) {
+			code := "task_name_exists"
+			if req.Reuse {
+				code = "task_already_running"
+			}
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{
+				Code:      code,
+				Message:   fmt.Sprintf("Task %q is currently being initialized by another spawn.", name),
+				NextSteps: []string{"Run `forkeep ps --cwd . --open --json` to inspect the task once initialization finishes."},
+			}
+		}
+		defer e.releaseName(repoInfo.RepoRoot, name)
+		// Re-check after reservation in case a concurrent creator finished just before we acquired it.
+		existing, ferr = e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
+		if ferr == nil {
+			if !req.Reuse {
+				return protocol.SpawnResponse{}, nameExistsError(name, existing.ID)
+			}
+			return e.reuseTask(ctx, existing, req, cwd)
+		}
+		if !errors.Is(ferr, store.ErrNotFound) {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: ferr.Error()}
+		}
+	}
+
+	if strings.TrimSpace(req.SetupCmd) != "" && (mode != protocol.ModeEdit || placement != protocol.PlacementNewWorktree) {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "--setup-cmd only applies when creating a new worktree (--mode edit --worktree new).",
+		}
+	}
+	if req.AllowSharedEdit && (mode != protocol.ModeEdit || placement != protocol.PlacementCurrent) {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "--allow-shared-edit only applies to in-place edit tasks (--mode edit --worktree current).",
+		}
+	}
+	if mode == protocol.ModeEdit && placement == protocol.PlacementNewWorktree && !repoInfo.IsGit {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:      "not_a_git_repo",
+			Message:   "Cannot create an isolated git worktree outside a git repository.",
+			NextSteps: []string{"Pass --mode readonly, or pass --worktree current --allow-in-place-no-git for non-git folders."},
+		}
+	}
+	if mode == protocol.ModeEdit && !repoInfo.IsGit && !req.AllowInPlaceNoGit {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:      "non_git_edit_requires_opt_in",
+			Message:   "Editing outside a git repository requires explicit --allow-in-place-no-git.",
+			NextSteps: []string{"Re-run with --allow-in-place-no-git or use --mode readonly."},
+		}
+	}
+
+	e.initializing.Add(1)
+	defer e.initializing.Add(-1)
+
+	drv, disp, err := e.prepareDispatch(ctx, req.Agent, req.Model, req.Effort)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	taskID := newID("task")
+	worktreePath := cwd
+	if placement == protocol.PlacementCurrent && repoInfo.IsGit {
+		worktreePath = repoInfo.RepoRoot
+	}
+	var branchName, baseCommit string
+	var warnings []string
+
+	if placement == protocol.PlacementNewWorktree && mode == protocol.ModeEdit {
+		wt, werr := workspace.CreateWorktree(ctx, repoInfo.RepoRoot, e.paths.WorktreesDir, taskID, req.BaseRef, req.SetupCmd)
+		if werr != nil {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{
+				Code:    "worktree_create_failed",
+				Message: werr.Error(),
+			}
+		}
+		worktreePath = wt.WorktreePath
+		branchName = wt.BranchName
+		baseCommit = wt.BaseCommit
+		warnings = append(warnings, wt.Warnings...)
+		if ctx.Err() != nil {
+			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
+			return protocol.SpawnResponse{}, ctx.Err()
+		}
+	} else if repoInfo.IsGit {
+		baseCommit = repoInfo.HeadSHA
+		if baseCommit == "" {
+			baseCommit = workspace.EmptyTreeSHA(ctx, repoInfo.RepoRoot)
+		}
+	}
+
+	now := time.Now().Unix()
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = firstLineTitle(string(briefBytes))
+	}
+
+	task := protocol.Task{
+		ID: taskID, Name: name, RepoRoot: repoInfo.RepoRoot, Title: title, Mode: mode, Placement: placement,
+		WorktreePath: worktreePath, BranchName: branchName, BaseCommit: baseCommit,
+		Status: protocol.TaskRunning, ActiveDispatchID: disp.ID, SessionAgentID: drv.ID(), CreatedAt: now, UpdatedAt: now,
+	}
+	var initialNotice string
+	if req.AllowSharedEdit {
+		initialNotice = sharedWorkspaceNotice
+		warnings = append(warnings, sharedWorkspaceWarning)
+	}
+	disp.Kind, disp.SeqNo, disp.Depth, disp.SandboxPolicy = protocol.DispatchInitial, 1, depth, sandbox
+	e.lifecycle.Lock()
+	resp, err := e.startDispatchLocked(ctx, drv, task, disp, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
+	if req.Reuse && isErrorCode(err, "task_name_exists") {
+		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
+		e.lifecycle.Unlock()
+		if ferr == nil {
+			return e.reuseTask(ctx, existing, req, cwd)
+		}
+		return protocol.SpawnResponse{}, err
+	}
+	e.lifecycle.Unlock()
+	return resp, err
+}
+
+func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req protocol.SpawnRequest, cwd string) (protocol.SpawnResponse, error) {
+	var existingSandbox protocol.SandboxPolicy
+	if prev, perr := e.store.LatestDispatch(ctx, existing.ID); perr == nil {
+		existingSandbox = prev.SandboxPolicy
+	}
+	if err := validateReuseCompat(existing, existingSandbox, req); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	kind := protocol.DispatchFollowup
+	if existing.ProviderSessionID == "" {
+		kind = protocol.DispatchRetry
+	}
+	resp, err := e.continueTask(ctx, kind, protocol.RetryRequest{
+		TaskID: existing.ID, SpecFile: req.SpecFile, Cwd: cwd,
+		Agent: existing.SessionAgentID, Model: req.Model, Effort: req.Effort,
+		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
+	}, false, false, req.AllowSharedEdit, &req)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	resp.Reused = true
+	return resp, nil
+}
+
+func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.SpawnResponse, error) {
+	return e.continueTask(ctx, protocol.DispatchFollowup, protocol.RetryRequest{
+		TaskID: req.TaskID, SpecFile: req.BodyFile, Cwd: req.Cwd, Model: req.Model, Effort: req.Effort,
+		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
+	}, req.Interrupt, req.PromoteEdit, req.AllowSharedEdit, nil)
+}
+
+func (e *Engine) Retry(ctx context.Context, req protocol.RetryRequest) (protocol.SpawnResponse, error) {
+	return e.continueTask(ctx, protocol.DispatchRetry, req, false, false, false, nil)
+}
+
+const retryBreakerThreshold = 3
+
+func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
+	flagName := "--spec-file"
+	if kind == protocol.DispatchFollowup && reuseReq == nil {
+		flagName = "--body-file"
+	}
+	body, err := readBriefFile(req.SpecFile, flagName)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	task, err := e.resolveTask(ctx, req.TaskID, req.Cwd)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if task.Status == protocol.TaskClosed {
+		return protocol.SpawnResponse{}, validateTaskRunnable(task)
+	}
+	if task.Status == protocol.TaskRunning && !interrupt {
+		return protocol.SpawnResponse{}, validateTaskRunnable(task)
+	}
+	if kind == protocol.DispatchFollowup && task.ProviderSessionID == "" {
+		return protocol.SpawnResponse{}, noResumableSessionErr(task)
+	}
+	if kind == protocol.DispatchRetry && !req.Force {
+		if berr := e.checkRetryBreaker(ctx, task); berr != nil {
+			return protocol.SpawnResponse{}, berr
+		}
+	}
+
+	agent := req.Agent
+	if agent == "" {
+		agent = task.SessionAgentID
+	}
+	model, effort := req.Model, req.Effort
+	if prev, perr := e.store.LatestDispatch(ctx, task.ID); perr == nil && strings.EqualFold(agent, prev.AgentID) {
+		if model == "" {
+			model = prev.ResolvedModel
+			if effort == "" {
+				effort = prev.ResolvedEffort
+			}
+		}
+	}
+	expectedActiveID := task.ActiveDispatchID
+	expectedSessionID := task.ProviderSessionID
+	// Resolve binary & model outside lifecycle.Lock so network catalog probes never block other operations.
+	drv, disp, err := e.prepareDispatch(ctx, agent, model, effort)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+
+	task, err = e.store.GetTask(ctx, task.ID)
+	if err != nil {
+		return protocol.SpawnResponse{}, notFoundErr("task", task.ID)
+	}
+	if task.Status == protocol.TaskClosed {
+		return protocol.SpawnResponse{}, validateTaskRunnable(task)
+	}
+
+	previous, err := e.store.LatestDispatch(ctx, task.ID)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if reuseReq != nil {
+		if err := validateReuseCompat(task, previous.SandboxPolicy, *reuseReq); err != nil {
+			return protocol.SpawnResponse{}, err
+		}
+		if task.ProviderSessionID != "" {
+			kind = protocol.DispatchFollowup
+		} else {
+			kind = protocol.DispatchRetry
+		}
+	}
+	if kind == protocol.DispatchRetry && !req.Force {
+		if berr := e.checkRetryBreaker(ctx, task); berr != nil {
+			return protocol.SpawnResponse{}, berr
+		}
+	}
+	if kind == protocol.DispatchFollowup && task.SessionAgentID != drv.ID() {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:      "session_agent_changed",
+			Message:   fmt.Sprintf("Task %s switched agent from %q to %q concurrently; refusing cross-driver resume.", task.ID, drv.ID(), task.SessionAgentID),
+			NextSteps: []string{fmt.Sprintf("Re-run `forkeep send --task %s --body-file <file> --json`.", task.ID)},
+		}
+	}
+
+	if kind == protocol.DispatchFollowup && expectedSessionID != "" && task.ProviderSessionID != expectedSessionID {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:      "session_changed",
+			Message:   fmt.Sprintf("Task %s session changed concurrently before send; refusing stale follow-up.", task.ID),
+			NextSteps: []string{fmt.Sprintf("Inspect current state with `forkeep ps --json` before retrying `forkeep send --task %s`.", task.ID)},
+		}
+	}
+
+	// Refuse before stopping an active process if there is no session ID to resume,
+	// or if --promote-edit / --allow-shared-edit options are invalid for this task.
+	if kind == protocol.DispatchFollowup && task.ProviderSessionID == "" {
+		return protocol.SpawnResponse{}, noResumableSessionErr(task)
+	}
+	if st, serr := os.Stat(task.WorktreePath); serr != nil || !st.IsDir() {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_cwd",
+			Message: fmt.Sprintf("Task workspace %s is missing or no longer a directory.", task.WorktreePath),
+		}
+	}
+	targetMode := task.Mode
+	if promoteEdit && task.Mode == protocol.ModeReadonly {
+		targetMode = protocol.ModeEdit
+	}
+	if targetMode == protocol.ModeEdit && ((promoteEdit && task.Mode == protocol.ModeReadonly) || task.BaseCommit != "") {
+		info, ierr := workspace.InspectRepo(ctx, task.WorktreePath)
+		if ierr != nil {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: ierr.Error()}
+		}
+		sameRepo := info.IsGit
+		if sameRepo && task.BaseCommit != "" {
+			wantRoot := task.WorktreePath
+			if task.Placement == protocol.PlacementCurrent {
+				wantRoot = task.RepoRoot
+			}
+			sameRepo = workspace.PathWithin(wantRoot, info.RepoRoot) && workspace.PathWithin(info.RepoRoot, wantRoot)
+		}
+		if !sameRepo {
+			msg := fmt.Sprintf("Workspace %s is no longer the original git repository; refusing in-place edit.", task.WorktreePath)
+			if promoteEdit && task.Mode == protocol.ModeReadonly {
+				msg = "Promoting a readonly task to edit requires a git repository."
+			}
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{
+				Code:      "non_git_edit_requires_opt_in",
+				Message:   msg,
+				NextSteps: []string{"Spawn a new task with `--mode edit --worktree current --allow-in-place-no-git` for non-git folders."},
+			}
+		}
+	}
+	if allowSharedEdit && (targetMode != protocol.ModeEdit || task.Placement != protocol.PlacementCurrent) {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "--allow-shared-edit only applies to in-place edit tasks (--mode edit --worktree current).",
+		}
+	}
+	// Pre-check write lease before stopping an active dispatch so a conflicting writer
+	// never causes --interrupt to kill the running task without a replacement.
+	if task.Status == protocol.TaskRunning && interrupt && targetMode == protocol.ModeEdit && !allowSharedEdit {
+		if other, lerr := e.findActiveEditOtherThan(ctx, task.ID, task.WorktreePath); lerr != nil {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: lerr.Error()}
+		} else if other != nil {
+			return protocol.SpawnResponse{}, workspaceBusyError(task.WorktreePath, other)
+		}
+	}
+
+	interrupted := false
+	if task.Status == protocol.TaskRunning {
+		if !interrupt {
+			return protocol.SpawnResponse{}, validateTaskRunnable(task)
+		}
+		if task.ActiveDispatchID != expectedActiveID {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{
+				Code:      "active_dispatch_changed",
+				Message:   fmt.Sprintf("Task %s active dispatch changed from %q to %q before interrupt.", task.ID, expectedActiveID, task.ActiveDispatchID),
+				NextSteps: []string{fmt.Sprintf("Inspect current state with `forkeep ps --json` before retrying interrupt on %s.", task.ID)},
+			}
+		}
+		stopRes, serr := e.stopLocked(ctx, task.ActiveDispatchID, "interrupted_by_send")
+		if serr != nil {
+			return protocol.SpawnResponse{}, serr
+		}
+		if !stopRes.Confirmed {
+			return protocol.SpawnResponse{}, &protocol.ErrorBody{
+				Code:    "interrupt_stop_unconfirmed",
+				Message: fmt.Sprintf("Previous dispatch %s could not confirm process exit; refusing to resume session.", stopRes.DispatchID),
+				NextSteps: []string{
+					fmt.Sprintf("Verify the process exited with `forkeep ps --json` before retrying `forkeep send --task %s`.", task.ID),
+				},
+			}
+		}
+		task, err = e.store.GetTask(ctx, task.ID)
+		if err != nil {
+			return protocol.SpawnResponse{}, err
+		}
+		interrupted = true
+	}
+
+	promoted := false
+	requestedSandbox := previous.SandboxPolicy
+	if promoteEdit && task.Mode == protocol.ModeReadonly {
+		task.Mode = protocol.ModeEdit
+		requestedSandbox = protocol.SandboxWorkspaceWrite
+		promoted = true
+	}
+
+	sandbox, err := e.resolveSandbox(task.Mode, requestedSandbox)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	disp.Depth, disp.Kind, disp.SandboxPolicy = previous.Depth, kind, sandbox
+	var delta string
+	var warnings []string
+	if kind == protocol.DispatchFollowup {
+		disp.ProviderSessionID = task.ProviderSessionID
+		if interrupted {
+			disp.DeltaInjected = true
+			delta = "[Forkeep Interrupt Notice]\nYour previous turn was interrupted mid-flight by the coordinator. Check current workspace state (`git status` / `git diff`) before editing so you account for any partial changes.\n"
+			warnings = append(warnings, "interrupted_previous_dispatch")
+		} else {
+			disp.DeltaInjected, delta = workspace.ComputeDelta(ctx, task.WorktreePath, task.LastHeadSHA, task.LastDirtyHash)
+			if disp.DeltaInjected {
+				warnings = append(warnings, "external_delta_injected: workspace changed since previous turn; worker was notified to re-read files")
+			}
+		}
+	}
+	if promoted {
+		disp.DeltaInjected = true
+		delta = "[Forkeep Mode Promotion]\nThis task has been promoted from readonly to edit (workspace_write). You may now modify files in this workspace as instructed below.\n\n" + delta
+		warnings = append(warnings, "promoted_to_edit: task mode upgraded from readonly to edit (workspace_write)")
+	}
+	if allowSharedEdit {
+		disp.DeltaInjected = true
+		delta = sharedWorkspaceNotice + "\n" + delta
+		warnings = append(warnings, sharedWorkspaceWarning)
+	}
+	return e.startDispatchLocked(ctx, drv, task, disp, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
+}
+
+func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, body, delta string, warnings []string, wallSec, idleSec int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
+	disp.TaskID = task.ID
+	disp.StartedAt = time.Now().Unix()
+	disp.LastActivityAt = disp.StartedAt
+	acquireLease := task.Mode == protocol.ModeEdit && !allowSharedEdit
+	var err error
+	if disp.Kind == protocol.DispatchInitial {
+		err = e.store.CreateTaskAndDispatch(ctx, task, disp, acquireLease)
+		if err != nil && task.BranchName != "" {
+			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
+		}
+	} else {
+		_, err = e.store.StartFollowupOrRetryDispatch(ctx, task.ID, disp, disp.Kind == protocol.DispatchRetry, acquireLease, promoteToEdit)
+	}
+	if errors.Is(err, store.ErrLeaseBusy) {
+		holder, _ := e.store.FindActiveEditTask(ctx, task.WorktreePath)
+		return protocol.SpawnResponse{}, workspaceBusyError(task.WorktreePath, holder)
+	}
+	if errors.Is(err, store.ErrNameExists) {
+		existing, _ := e.store.FindOpenTaskByName(ctx, task.RepoRoot, task.Name)
+		return protocol.SpawnResponse{}, nameExistsError(task.Name, existing.ID)
+	}
+	if err != nil {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
+	}
+	prompt := supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
+	e.launchBackground(drv, task, disp, prompt, wallSec, idleSec)
+	return protocol.SpawnResponse{
+		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID, ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort,
+		SandboxPolicy: disp.SandboxPolicy, WorktreePath: task.WorktreePath, BranchName: task.BranchName, ExecStatus: disp.ExecStatus, Warnings: warnings,
+		NextSteps: []string{fmt.Sprintf("Run `forkeep wait %s --json` to await completion.", disp.ID)},
+	}, nil
+}
+
+func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, prompt string, wallSec, idleSec int) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	ap := &activeProcess{cancel: cancel, done: make(chan struct{})}
+	ap.lastActivityAt.Store(disp.StartedAt)
+	e.mu.Lock()
+	e.active[disp.ID] = ap
+	e.mu.Unlock()
+
+	if wallSec <= 0 {
+		wallSec = e.cfg.WallTimeoutSec
+	}
+	if idleSec <= 0 {
+		idleSec = e.cfg.IdleTimeoutSec
+	}
+
+	go func() {
+		defer func() {
+			cancel()
+			e.mu.Lock()
+			delete(e.active, disp.ID)
+			e.mu.Unlock()
+			e.notifyWaiters(disp.ID)
+		}()
+
+		res := supervisor.Run(runCtx, supervisor.RunParams{
+			TaskID:      task.ID,
+			DispatchID:  disp.ID,
+			Depth:       disp.Depth,
+			SocketPath:  e.paths.SocketPath,
+			DataDir:     e.paths.DataDir,
+			ArtifactDir: disp.ArtifactDir,
+			WorkDir:     task.WorktreePath,
+			Driver:      drv,
+			LaunchSpec: driver.LaunchSpec{
+				WorkDir:         task.WorktreePath,
+				Prompt:          prompt,
+				Model:           disp.ResolvedModel,
+				Effort:          disp.ResolvedEffort,
+				Sandbox:         disp.SandboxPolicy,
+				ResumeSessionID: disp.ProviderSessionID,
+			},
+			WallTimeout: time.Duration(wallSec) * time.Second,
+			IdleTimeout: time.Duration(idleSec) * time.Second,
+			OnStarted: func(pid, pgid int) {
+				ap.pgid = pgid
+				_ = e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid)
+			},
+			OnSessionBound: func(sessionID string) {
+				_ = e.store.BindDispatchSession(context.Background(), disp.ID, task.ID, sessionID)
+			},
+			OnEvent: func(ev protocol.NormalizedEvent) {
+				ap.lastActivityAt.Store(ev.Timestamp)
+				if ev.Kind == protocol.EventToolCall && ev.Text != "" {
+					ap.mu.Lock()
+					ap.recentActions = append(ap.recentActions, ev.Text)
+					if len(ap.recentActions) > 5 {
+						ap.recentActions = ap.recentActions[len(ap.recentActions)-5:]
+					}
+					ap.mu.Unlock()
+				}
+				e.publishLogEvent(disp.ID, ev)
+			},
+		})
+
+		close(ap.done)
+		if runCtx.Err() != nil {
+			return
+		}
+
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer bgCancel()
+
+		snap := workspace.Snapshot(bgCtx, task.WorktreePath)
+		var diffRes workspace.DiffResult
+		// Readonly workers cannot mutate the repo; skipping workspace.Diff avoids
+		// attaching unrelated pre-existing dirty files to their report.
+		if task.Mode != protocol.ModeReadonly {
+			diffRes, _ = workspace.Diff(bgCtx, task.WorktreePath, task.BaseCommit, true)
+		}
+		changedFiles, changedTotal, diffStat := capReportDiff(diffRes, task.ID)
+
+		var report *protocol.WorkerReport
+		if res.ExecStatus == protocol.ExecCompleted {
+			outcome, question, summary := supervisor.ParseWorkerFooter(res.LastMessage)
+			if res.LastMessage == "" {
+				outcome = protocol.OutcomeUnreported
+				if res.SkippedOversizedStdout {
+					summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
+				} else {
+					summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+				}
+			} else if summary == "" {
+				summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+			}
+			report = &protocol.WorkerReport{
+				Outcome:           outcome,
+				Summary:           summary,
+				Question:          question,
+				ChangedFiles:      changedFiles,
+				ChangedFilesTotal: changedTotal,
+				DiffStat:          diffStat,
+				Usage:             res.Usage,
+			}
+		} else if len(changedFiles) > 0 || res.LastMessage != "" || res.Usage != nil {
+			report = &protocol.WorkerReport{
+				Outcome:           protocol.OutcomeUnreported,
+				Summary:           res.LastMessage,
+				ChangedFiles:      changedFiles,
+				ChangedFilesTotal: changedTotal,
+				DiffStat:          diffStat,
+				Usage:             res.Usage,
+			}
+		}
+		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
+			report.Summary = supervisor.TruncateSummary(report.Summary)
+			path := filepath.Join(disp.ArtifactDir, "final_message.md")
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(res.LastMessage)) {
+				report.FinalMessagePath = path
+			}
+		}
+
+		var exitCodePtr *int
+		if res.HasExitCode {
+			exitCodePtr = &res.ExitCode
+		}
+		_, err := e.store.SettleDispatch(
+			context.Background(),
+			disp.ID,
+			res.ExecStatus,
+			report,
+			exitCodePtr,
+			res.ErrorMessage,
+			snap.HeadSHA,
+			snap.DirtyHash,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "settle dispatch %s: %v\n", disp.ID, err)
+		}
+	}()
+}
+
+func (e *Engine) Stop(ctx context.Context, req protocol.StopRequest) (protocol.StopResponse, error) {
+	reason := req.Reason
+	if reason == "" {
+		reason = "stopped_by_operator"
+	}
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	return e.stopLocked(ctx, req.DispatchID, reason)
+}
+
+func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (protocol.StopResponse, error) {
+	d, stopped, err := e.store.StopDispatch(ctx, dispatchID, reason)
+	if errors.Is(err, store.ErrNotFound) {
+		return protocol.StopResponse{}, notFoundErr("dispatch", dispatchID)
+	}
+	if err != nil {
+		return protocol.StopResponse{}, err
+	}
+	if !stopped {
+		confirmed := supervisor.ProcessGone(d.PID, d.PGID)
+		if confirmed {
+			if rerr := e.releaseTaskDispatch(d.TaskID, d.ID); rerr != nil {
+				return protocol.StopResponse{}, rerr
+			}
+		} else {
+			e.watchOrphanDispatch(e.lifetimeCtx(), d)
+		}
+		return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
+	}
+
+	e.mu.Lock()
+	ap := e.active[d.ID]
+	e.mu.Unlock()
+
+	// The supervisor owns termination, including cancellation during startup.
+	confirmed := terminateDispatch(ap, d.PID, d.PGID)
+	if confirmed {
+		if rerr := e.releaseTaskDispatch(d.TaskID, d.ID); rerr != nil {
+			return protocol.StopResponse{}, rerr
+		}
+	} else {
+		e.watchOrphanDispatch(e.lifetimeCtx(), d)
+	}
+	e.notifyWaiters(d.ID)
+	return protocol.StopResponse{
+		DispatchID: d.ID,
+		TaskID:     d.TaskID,
+		ExecStatus: d.ExecStatus,
+		Confirmed:  confirmed,
+	}, nil
+}
+
+func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (protocol.CloseResponse, error) {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	task, err := e.resolveTask(ctx, req.TaskID, req.Cwd)
+	if err != nil {
+		return protocol.CloseResponse{}, err
+	}
+	if task.Status == protocol.TaskRunning {
+		return protocol.CloseResponse{}, &protocol.ErrorBody{
+			Code:      "task_still_running",
+			Message:   fmt.Sprintf("Task %s has active dispatch %s.", task.ID, task.ActiveDispatchID),
+			NextSteps: []string{fmt.Sprintf("Stop or wait for %s before closing.", task.ActiveDispatchID)},
+		}
+	}
+	removed := false
+	note := ""
+	if req.CleanupWorktree && task.Placement == protocol.PlacementNewWorktree {
+		if active, aerr := e.findRunningTaskInPath(ctx, task.ID, task.WorktreePath); aerr != nil {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{Code: "store_error", Message: aerr.Error()}
+		} else if active != nil {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{
+				Code:      "worktree_in_use",
+				Message:   fmt.Sprintf("Refusing to remove worktree %s: in use by running task %s (dispatch %s).", task.WorktreePath, active.ID, active.ActiveDispatchID),
+				NextSteps: []string{fmt.Sprintf("Wait for or stop %s before cleaning up %s.", active.ActiveDispatchID, task.ID)},
+			}
+		}
+		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BaseCommit)
+		if !safe && !req.DiscardChanges {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{
+				Code:      "worktree_has_unmerged_changes",
+				Message:   fmt.Sprintf("Refusing to remove worktree %s: %s.", task.WorktreePath, reason),
+				NextSteps: []string{"Merge or inspect changes with `forkeep diff --task " + task.ID + "`, or pass --discard-changes to force removal."},
+			}
+		}
+		if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, req.DiscardChanges); err != nil {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{Code: "worktree_remove_failed", Message: err.Error()}
+		}
+		removed = true
+	} else if req.CleanupWorktree && task.Placement == protocol.PlacementCurrent {
+		note = "placement is current; main workspace is never deleted"
+	}
+	if err := e.store.UpdateTaskStatus(ctx, task.ID, protocol.TaskClosed); err != nil {
+		return protocol.CloseResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
+	}
+	return protocol.CloseResponse{
+		TaskID:          task.ID,
+		Status:          protocol.TaskClosed,
+		WorktreeRemoved: removed,
+		Note:            note,
+	}, nil
+}
+
+const (
+	sharedWorkspaceNotice  = "[Forkeep Shared Workspace Notice]\nMultiple edit workers are intentionally sharing this checkout on disjoint modules/files. Modify ONLY files strictly within your assigned scope and never run destructive workspace-wide commands (`git reset`, `git checkout .`, `git clean`).\n"
+	sharedWorkspaceWarning = "shared_workspace_edit: concurrent edit allowed; keep modifications strictly within assigned files"
+)
+
+func terminateDispatch(ap *activeProcess, pid, pgid int) bool {
+	if ap != nil {
+		ap.cancel()
+		select {
+		case <-ap.done:
+			return supervisor.ProcessGone(pid, ap.pgid)
+		case <-time.After(6 * time.Second):
+			return false
+		}
+	}
+	return supervisor.KillProcess(pid, pgid)
+}
+
+func (e *Engine) activeSnapshot(dispatchID string) (int64, []string, bool) {
+	e.mu.Lock()
+	ap := e.active[dispatchID]
+	e.mu.Unlock()
+	if ap == nil {
+		return 0, nil, false
+	}
+	ap.mu.Lock()
+	recent := append([]string(nil), ap.recentActions...)
+	ap.mu.Unlock()
+	return ap.lastActivityAt.Load(), recent, true
+}
+
+func removeSub[T comparable](m map[string][]T, key string, target T) {
+	list := m[key]
+	for i, item := range list {
+		if item == target {
+			if len(list) == 1 {
+				delete(m, key)
+			} else {
+				m[key] = append(list[:i], list[i+1:]...)
+			}
+			return
+		}
+	}
+}
+
+func (e *Engine) SubscribeLogs(dispatchID string) (<-chan protocol.NormalizedEvent, func()) {
+	ch := make(chan protocol.NormalizedEvent, 64)
+	e.mu.Lock()
+	e.logSubs[dispatchID] = append(e.logSubs[dispatchID], ch)
+	e.mu.Unlock()
+	return ch, func() {
+		e.mu.Lock()
+		removeSub(e.logSubs, dispatchID, ch)
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) publishLogEvent(dispatchID string, ev protocol.NormalizedEvent) {
+	e.mu.Lock()
+	subs := append([]chan protocol.NormalizedEvent(nil), e.logSubs[dispatchID]...)
+	e.mu.Unlock()
+	for _, ch := range subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (e *Engine) notifyWaiters(dispatchID string) {
+	e.mu.Lock()
+	ws := append([]chan struct{}(nil), e.waiters[dispatchID]...)
+	e.mu.Unlock()
+	for _, ch := range ws {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}

@@ -1,0 +1,236 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/daemon"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/skill"
+)
+
+func TestCLISubcommandHelpAndInstallSkillProtection(t *testing.T) {
+	// Every subcommand --help / -h must print usage to stdout and exit 0.
+	for _, args := range [][]string{
+		{"spawn", "--help"},
+		{"wait", "-h"},
+		{"send", "--help"},
+		{"diff", "--help"},
+		{"install-skill", "--help"},
+		{"daemon", "--help"},
+		{"daemon", "stop", "--help"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "Usage:") {
+			t.Fatalf("args=%v exit=%d stdout=%q stderr=%q", args, code, stdout.String(), stderr.String())
+		}
+	}
+
+	// install-skill: validate targets upfront, detect unchanged/conflict, refuse overwrite without --force, reject symlink.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	var stdout, stderr bytes.Buffer
+	for _, bad := range [][]string{
+		{"install-skill", "--target", "claude,invalid", "--json"},
+		{"install-skill", "--target", "", "--json"},
+		{"install-skill", "--target", "   ", "--json"},
+	} {
+		stdout.Reset()
+		if code := Run(bad, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), `"invalid_argument"`) {
+			t.Fatalf("expected invalid_argument for %v: exit=%d out=%s", bad, code, stdout.String())
+		}
+	}
+	claudePath := filepath.Join(home, ".claude", "skills", "forkeep", "SKILL.md")
+	if _, err := os.Stat(claudePath); !os.IsNotExist(err) {
+		t.Fatalf("invalid/empty target list must not partially write any target: %v", err)
+	}
+
+	// Fresh install + idempotent re-run -> unchanged.
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "claude,codex", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("fresh install failed: exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "claude,codex", "--json"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"unchanged"`) {
+		t.Fatalf("repeat install should report unchanged: exit=%d out=%s", code, stdout.String())
+	}
+
+	// Two customized skills: single-target conflict next_steps must preserve --target and never widen blast radius.
+	codexPath := filepath.Join(home, ".codex", "skills", "forkeep", "SKILL.md")
+	if err := os.WriteFile(claudePath, []byte("# user claude edits\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexPath, []byte("# user codex edits\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "codex", "--json"}, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stdout.String(), `"install_conflict"`) ||
+		!strings.Contains(stdout.String(), "forkeep install-skill --target codex --force") {
+		t.Fatalf("single-target conflict must preserve --target in next_steps: exit=%d out=%s", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "codex", "--force", "--json"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"overwritten"`) {
+		t.Fatalf("scoped --force failed: exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if got, _ := os.ReadFile(claudePath); string(got) != "# user claude edits\n" {
+		t.Fatalf("scoped --target codex --force clobbered claude SKILL.md: %q", string(got))
+	}
+
+	// Custom user edit with multi-target: dry-run reports conflict; real run refuses without writing other targets; --force overwrites.
+	agyPath := filepath.Join(home, ".gemini", "config", "skills", "forkeep", "SKILL.md")
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "agy,claude", "--dry-run", "--json"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"conflict"`) {
+		t.Fatalf("dry-run should surface conflict: exit=%d out=%s", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "agy,claude", "--json"}, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), `"install_conflict"`) {
+		t.Fatalf("expected install_conflict without --force: exit=%d out=%s", code, stdout.String())
+	}
+	if _, err := os.Stat(agyPath); !os.IsNotExist(err) {
+		t.Fatalf("conflict on second target must not write first target: %v", err)
+	}
+	if got, _ := os.ReadFile(claudePath); string(got) != "# user claude edits\n" {
+		t.Fatalf("modified SKILL.md was clobbered: %q", string(got))
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "agy,claude", "--force", "--json"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"overwritten"`) {
+		t.Fatalf("expected --force overwrite to succeed: exit=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	if got, _ := os.ReadFile(claudePath); string(got) != skill.StubSkillMD {
+		t.Fatalf("expected forced overwrite to write StubSkillMD")
+	}
+
+	// Symlink destination must be refused even with --force and must NOT suggest --force.
+	linkTarget := filepath.Join(home, "outside.txt")
+	_ = os.WriteFile(linkTarget, []byte("keep"), 0o644)
+	_ = os.Remove(agyPath)
+	if err := os.Symlink(linkTarget, agyPath); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if code := Run([]string{"install-skill", "--target", "agy", "--force", "--json"}, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stdout.String(), `"install_conflict"`) || strings.Contains(stdout.String(), "--force") {
+		t.Fatalf("expected symlink refusal without --force hint: exit=%d out=%s", code, stdout.String())
+	}
+	if got, _ := os.ReadFile(linkTarget); string(got) != "keep" {
+		t.Fatalf("symlink target was modified: %q", string(got))
+	}
+
+	// Positive CLI path/cwd helpers: relative brief -> absolute; ID-only wait skips cwd while named wait resolves cwd.
+	rel := "brief.md"
+	if err := resolveBriefPath(&rel); err != nil || !filepath.IsAbs(rel) {
+		t.Fatalf("resolveBriefPath failed: %q err=%v", rel, err)
+	}
+	cwdID := ""
+	if err := resolveWaitCwd([]string{"disp_1", "task_2"}, &cwdID); err != nil || cwdID != "" {
+		t.Fatalf("ID-only wait should leave cwd empty: %q err=%v", cwdID, err)
+	}
+	cwdName := ""
+	if err := resolveWaitCwd([]string{"disp_1", "coder"}, &cwdName); err != nil || !filepath.IsAbs(cwdName) {
+		t.Fatalf("named wait should resolve cwd to abs path: %q err=%v", cwdName, err)
+	}
+}
+
+func TestCLIRejectsConflictingFlagsAndUnexpectedPositionals(t *testing.T) {
+	for _, args := range [][]string{
+		{"logs", "disp", "--raw", "-f", "--json"},
+		{"logs", "disp", "-f", "--cursor", "5", "--json"},
+		{"logs", "disp", "-f", "--limit", "10", "--json"},
+		{"gc", "coder", "--dry-run", "--json"},
+		{"install-skill", "codex", "--dry-run", "--json"},
+		{"ps", "--unknown-flag", "--json"},
+		{"spawn", "extra", "--agent", "codex", "--json"},
+		{"stop", "disp_1", "disp_2", "--json"},
+		{"stop", "--dispatch", "disp_1", "--dispatch", "disp_2", "--json"},
+		{"close", "task_1", "task_2", "--cleanup-worktree", "--discard-changes", "--json"},
+		{"close", "extra", "--task", "task_1", "--cleanup-worktree", "--json"},
+		{"close", "--task=", "task_1", "--cleanup-worktree", "--json"},
+		{"close", "--task", "task_1", "--task", "task_2", "--cleanup-worktree", "--json"},
+		{"diff", "task_1", "task_2", "--stat", "--json"},
+		{"guide", "core", "extra", "--json"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr)
+		var env protocol.Envelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil || code != 1 || stderr.Len() != 0 ||
+			env.Error == nil || env.Error.Code != "invalid_argument" {
+			t.Fatalf("args=%v exit=%d stdout=%s stderr=%s", args, code, &stdout, &stderr)
+		}
+	}
+}
+
+func TestRunLockFreeReflectsActiveFlock(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "daemon.run.lock")
+	if !runLockFree(lockPath) {
+		t.Fatalf("expected missing run lock file to report free")
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if runLockFree(lockPath) {
+		t.Fatalf("expected held flock to report busy")
+	}
+	paths := config.Paths{DataDir: filepath.Dir(lockPath), SocketPath: filepath.Join(filepath.Dir(lockPath), "missing.sock"), RunLockPath: lockPath}
+	c := &command{client: daemon.NewClient(paths)}
+	if c.waitDaemonStopped(context.Background(), paths, 120*time.Millisecond) {
+		t.Fatalf("expected waitDaemonStopped to return false while run lock remains held")
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	if !runLockFree(lockPath) || !c.waitDaemonStopped(context.Background(), paths, 200*time.Millisecond) {
+		t.Fatalf("expected run lock free and daemon stopped once flock is released")
+	}
+
+	// Unresponsive Unix socket must not cause waitDaemonStopped to hang past timeout.
+	sockDir, err := os.MkdirTemp("/tmp", "sm-hang-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "hang.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+	hangLock := filepath.Join(sockDir, "daemon.run.lock")
+	hf, err := os.OpenFile(hangLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hf.Close()
+	_ = syscall.Flock(int(hf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	hangPaths := config.Paths{DataDir: sockDir, SocketPath: sockPath, RunLockPath: hangLock}
+	hc := &command{client: daemon.NewClient(hangPaths)}
+	start := time.Now()
+	if hc.waitDaemonStopped(context.Background(), hangPaths, 250*time.Millisecond) {
+		t.Fatalf("expected waitDaemonStopped to return false on hung socket + held lock")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waitDaemonStopped hung past deadline: %v", elapsed)
+	}
+}

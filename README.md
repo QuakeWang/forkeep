@@ -1,2 +1,94 @@
 # forkeep
-Let your coding agent delegate to another — Codex, Agy, Claude Code, Cursor — each in an isolated Git worktree with a persistent session. They work in the background; you review diffs, steer, or take over anytime.
+
+Fork local CLI coding agents, keep their sessions and workspaces under control.
+
+Forkeep is a lightweight, headless Go daemon and CLI for coordinating local `codex`, `agy`, `claude`, and `cursor` CLI workers over a Unix domain socket. A task owns a workspace and a resumable provider session; each turn creates a dispatch with its own process group, structured status, diff inspection, and logs.
+
+## Scope & non-goals
+
+Forkeep focuses on **CLI-first, single-machine, agent-to-agent delegation**:
+
+- **In scope**: asynchronous `spawn` / `wait` / `send` / `diff` / `logs` / `close` orchestration, persistent per-repo partner sessions (`--name` + `--reuse`) with workspace delta notices, Git worktree isolation (`--worktree new`), bounded reports for LLM coordinators, and version-matched skill installation (`install-skill`).
+- **Non-goals**: no desktop GUI, no interactive PTY terminal multiplexer, no cross-host SSH/WSL routing, no pre-warmed worktree pool, and no Windows support.
+
+## Prerequisites
+
+- **Platform**: macOS or Linux (Unix domain sockets, POSIX process groups, and `flock`; Windows is not supported).
+- **Toolchain**: Go `1.22.2+` (pure Go build, no CGO), Git, and at least one authenticated agent CLI in `PATH`.
+- **Provider status**: `codex` (CLI `v0.147.0+`, using `--approve-for-me`) and `agy` are end-to-end verified; `claude` and `cursor` (`agent`) drivers are experimental. Sandbox modes (`readonly`, `workspace_write`, `full_access`) are enforced by each provider CLI; `--worktree new` isolates Git checkouts while `--setup-cmd` runs locally via `sh -c` (pass only trusted commands).
+
+## Install and inspect
+
+Build from source (or install with `go install github.com/QuakeWang/forkeep/cmd/forkeep@latest` once tagged):
+
+```bash
+go build -o ./bin/forkeep ./cmd/forkeep
+export PATH="$PWD/bin:$PATH"
+forkeep guide
+forkeep doctor
+forkeep models --agent codex --json
+forkeep install-skill --dry-run
+```
+
+The daemon starts on demand over a local Unix socket. Model discovery caches results in memory for one hour by default. Use `--refresh` to query the provider again. A failed refresh returns the cached catalog with a warning when available.
+
+## Run a task
+
+Write a brief with the goal, scope, and verification steps to a file. Use absolute paths for brief files. Save the returned task and dispatch IDs as `task_id` and `dispatch_id` below.
+
+```bash
+forkeep spawn --agent codex --name coder --reuse --mode edit --worktree new --spec-file /tmp/brief.md --json
+forkeep wait "$dispatch_id" --json
+forkeep diff --task coder
+forkeep send --task coder --body-file /tmp/fix.md --json
+```
+
+- The default is a read-only worker in the current Git repository root (or current directory outside Git). Edit tasks default to a new Git worktree from `HEAD`. Use `--base-ref` to choose a different base and `--setup-cmd "<cmd>"` to initialize a newly created worktree (failed setup rolls back the worktree and branch). Uncommitted changes stay in the original checkout.
+- Use `--name <partner>` for stable per-repository partner addressing (`coder`, `reviewer`). Pass `--reuse` to resume an existing dormant partner session or create it if absent; `wait`, `send`, `retry`, `diff`, and `close` accept either `task_id` or partner `name` (pass `--cwd <dir>` when addressing a name from outside its repository).
+- Use `--mode edit --worktree current` for in-place edits. Only one edit task can run at a given workspace path by default; pass `--allow-shared-edit` only when deliberately partitioning disjoint modules/files (e.g., frontend + backend) across parallel workers on the same checkout. In-place edits outside Git also require `--allow-in-place-no-git`.
+- `wait` accepts dispatch IDs, task IDs, or partner names (`forkeep wait coder reviewer --any --json`). Pass `--any` to return as soon as any dispatch settles while parallel workers keep running. Its soft budget defaults to 180 seconds (pass `--budget-sec 600` for deep tasks). If `all_settled` is false, call it again. The worker continues until completion, a stop, or its wall or idle timeout.
+- Check both `exec_status` and `work_outcome`. Workers end their response with an `OUTCOME:` line. Responses over 4 KiB are automatically archived in full to `final_message.md` (`final_message_path`), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` records the full count; use `forkeep diff --task <id|name> --stat` for the complete list). For `needs_clarification`, answer the `QUESTION:` using `send`. Use `send --task <id|name> --interrupt --body-file <file>` to atomically stop an in-flight turn and steer the same session, or `--promote-edit` to upgrade a `readonly` git task to `edit` (`workspace_write`) while reusing the same session. A resumed worker receives a notice if the workspace changed, was interrupted, or was promoted.
+- `ps --json` is compact by default (omitting embedded `report` payloads while including live `recent_actions` for running workers); pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report. `wait` and `ps --json` include `resume_command` (for open tasks with an existing workspace and bound session) so a human can jump straight into the native interactive CLI when needed.
+- `retry` starts a fresh session in the same workspace while preserving the task's sandbox policy. After 3 consecutive infrastructure failures, `retry` halts with `retry_circuit_open` until logs are inspected and `--force` is passed explicitly. Both `send` and `retry` return a new dispatch ID.
+
+## Inspect logs
+
+```bash
+forkeep logs "$dispatch_id" --cursor 0 --limit 50 --json
+forkeep logs "$dispatch_id" --raw
+forkeep logs "$dispatch_id" -f --json
+```
+
+A page contains normalized events or, with `--raw`, stdout lines. Use `result.next_cursor` while `result.has_more` is true. The default page size is 50, with a maximum of 200. Following with `-f` replays normalized events and streams new ones until the dispatch settles. In follow mode `--json` emits one event per line. Other JSON responses use an `ok` envelope with `result` or `error`.
+
+## Recovery and cleanup
+
+```bash
+forkeep ps --cwd . --open
+forkeep stop "$dispatch_id"
+forkeep retry --task coder --spec-file /tmp/retry.md --json
+forkeep close --task coder --cleanup-worktree
+forkeep gc --dry-run
+forkeep daemon status
+```
+
+Stop targets a dispatch's process group. Check `confirmed` before reusing the workspace. Wait for the last dispatch to settle before closing. Closing is permanent. Cleanup refuses dirty worktrees and unmerged commits by default. Review `gc --dry-run` before running `gc`.
+
+## Local state
+
+`FORKEEP_HOME` defaults to `~/.forkeep`. It contains `config.json` (optional), `state.db`, `worktrees/`, and `dispatches/<dispatch_id>/` with the prompt, stdout, stderr, and normalized events. Use `FORKEEP_SOCK` to override the socket path.
+
+Worker nesting starts at depth zero. The CLI reads `FORKEEP_DEPTH` from the worker environment for nested spawns. Default settings are shown below.
+
+```json
+{
+  "max_depth": 2,
+  "wall_timeout_sec": 2400,
+  "idle_timeout_sec": 300,
+  "default_wait_budget_sec": 180,
+  "daemon_idle_shutdown_sec": 1800,
+  "worktree_ttl_hours": 24,
+  "model_cache_ttl_sec": 3600,
+  "allow_full_access": false
+}
+```

@@ -1,0 +1,444 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/catalog"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+// Wait blocks up to BudgetSec until all requested dispatches (or task selectors) reach terminal states.
+func (e *Engine) Wait(ctx context.Context, req protocol.WaitRequest) (protocol.WaitResponse, error) {
+	if len(req.DispatchIDs) == 0 {
+		return protocol.WaitResponse{}, &protocol.ErrorBody{
+			Code:    "invalid_argument",
+			Message: "At least one dispatch id, task id, or task name is required.",
+		}
+	}
+	dispatchIDs, err := e.resolveWaitTargets(ctx, req.DispatchIDs, req.Cwd)
+	if err != nil {
+		return protocol.WaitResponse{}, err
+	}
+	budget := req.BudgetSec
+	if budget <= 0 {
+		budget = e.cfg.DefaultWaitBudgetSec
+	}
+	deadline := time.NewTimer(time.Duration(budget) * time.Second)
+	defer deadline.Stop()
+
+	// Subscribe before inspecting current state to avoid lost wakeups.
+	notifyCh := make(chan struct{}, len(dispatchIDs)+1)
+	e.mu.Lock()
+	for _, id := range dispatchIDs {
+		e.waiters[id] = append(e.waiters[id], notifyCh)
+	}
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		for _, id := range dispatchIDs {
+			removeSub(e.waiters, id, notifyCh)
+		}
+		e.mu.Unlock()
+	}()
+
+	for {
+		resp, anySettled, err := e.buildWaitResponse(ctx, dispatchIDs, req.Any)
+		if err != nil {
+			return protocol.WaitResponse{}, err
+		}
+		if resp.AllSettled || (req.Any && anySettled) {
+			return resp, nil
+		}
+		select {
+		case <-ctx.Done():
+			return resp, nil
+		case <-deadline.C:
+			resp, _, err = e.buildWaitResponse(ctx, dispatchIDs, req.Any)
+			return resp, err
+		case <-notifyCh:
+		}
+	}
+}
+
+func (e *Engine) resolveWaitTargets(ctx context.Context, rawSelectors []string, cwd string) ([]string, error) {
+	resolved := make([]string, 0, len(rawSelectors))
+	seen := make(map[string]struct{}, len(rawSelectors))
+	for _, raw := range rawSelectors {
+		sel := strings.TrimSpace(raw)
+		if sel == "" {
+			return nil, &protocol.ErrorBody{Code: "invalid_argument", Message: "Empty dispatch or task selector."}
+		}
+		dispID := sel
+		if !strings.HasPrefix(sel, "disp_") {
+			task, err := e.resolveTask(ctx, sel, cwd)
+			if err != nil {
+				return nil, err
+			}
+			if task.ActiveDispatchID != "" {
+				dispID = task.ActiveDispatchID
+			} else {
+				d, err := e.store.LatestDispatch(ctx, task.ID)
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, notFoundErr("dispatch", sel)
+				}
+				if err != nil {
+					return nil, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
+				}
+				dispID = d.ID
+			}
+		}
+		if _, dup := seen[dispID]; dup {
+			continue
+		}
+		seen[dispID] = struct{}{}
+		resolved = append(resolved, dispID)
+	}
+	return resolved, nil
+}
+
+const maxReportChangedFiles = 30
+
+func capReportDiff(res workspace.DiffResult, ref string) ([]string, int, string) {
+	files := res.ChangedFiles
+	total := 0
+	if len(files) > maxReportChangedFiles {
+		total = len(files)
+		files = append([]string(nil), files[:maxReportChangedFiles]...)
+	}
+	return files, total, capDiffStat(res.DiffStat, ref, maxReportChangedFiles)
+}
+
+func capDiffStat(stat, ref string, maxLines int) string {
+	if stat == "" {
+		return ""
+	}
+	lines := strings.Split(stat, "\n")
+	if len(lines) <= maxLines+1 {
+		return stat
+	}
+	omitted := len(lines) - maxLines
+	out := append([]string(nil), lines[:maxLines]...)
+	hint := "forkeep diff --task " + ref + " --stat"
+	if ref == "" {
+		hint = "forkeep diff --task <id|name> --stat"
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if strings.Contains(last, "file changed") || strings.Contains(last, "files changed") {
+		omitted--
+		out = append(out, fmt.Sprintf("... (%d more diff_stat lines omitted; run `%s`)", omitted, hint), lines[len(lines)-1])
+	} else {
+		out = append(out, fmt.Sprintf("... (%d more diff_stat lines omitted; run `%s`)", omitted, hint))
+	}
+	return strings.Join(out, "\n")
+}
+
+func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bool) (protocol.WaitResponse, bool, error) {
+	now := time.Now().Unix()
+	allSettled := true
+	anySettled := false
+	items := make([]protocol.WaitDispatchItem, 0, len(ids))
+	var runningIDs []string
+
+	for _, id := range ids {
+		d, err := e.store.GetDispatch(ctx, id)
+		if err != nil {
+			return protocol.WaitResponse{}, false, notFoundErr("dispatch", id)
+		}
+		task, _ := e.store.GetTask(ctx, d.TaskID)
+		elapsed := now - d.StartedAt
+		if d.EndedAt > 0 {
+			elapsed = d.EndedAt - d.StartedAt
+		}
+		var recent []string
+		if d.ExecStatus == protocol.ExecRunning {
+			if lastAct, act, ok := e.activeSnapshot(d.ID); ok {
+				d.LastActivityAt = lastAct
+				recent = act
+			}
+		}
+
+		if d.ExecStatus.IsTerminal() {
+			anySettled = true
+		} else {
+			allSettled = false
+			runningIDs = append(runningIDs, d.ID)
+		}
+		items = append(items, protocol.WaitDispatchItem{
+			DispatchID:         d.ID,
+			TaskID:             d.TaskID,
+			TaskName:           task.Name,
+			AgentID:            d.AgentID,
+			ResolvedModel:      d.ResolvedModel,
+			ResolvedEffort:     d.ResolvedEffort,
+			ExecStatus:         d.ExecStatus,
+			WorkOutcome:        d.WorkOutcome,
+			ElapsedSec:         max(0, elapsed),
+			LastActivityAgeSec: max(0, now-d.LastActivityAt),
+			TurnCount:          d.SeqNo,
+			WorktreePath:       task.WorktreePath,
+			BranchName:         task.BranchName,
+			ArtifactDir:        d.ArtifactDir,
+			ResumeCommand:      e.resumeHint(task, d.AgentID, d.ProviderSessionID),
+			ExitCode:           d.ExitCode,
+			ErrorMessage:       d.ErrorMessage,
+			RecentActions:      recent,
+			Report:             d.Report,
+		})
+	}
+
+	var nextSteps []string
+	for _, it := range items {
+		if !it.ExecStatus.IsTerminal() {
+			continue
+		}
+		tk, terr := e.store.GetTask(ctx, it.TaskID)
+		latestDisp, lerr := e.store.LatestDispatch(ctx, it.TaskID)
+		isCurrentDormant := terr == nil && tk.Status == protocol.TaskDormant && lerr == nil && latestDisp.ID == it.DispatchID
+		// Always emit immutable task IDs in machine-generated commands so cross-repo runs never hit another repo's same-named task.
+		ref := it.TaskID
+		if it.WorkOutcome == protocol.OutcomeNeedsClarification {
+			if isCurrentDormant {
+				nextSteps = append(nextSteps, fmt.Sprintf("Task %s needs clarification. Write your answer to a file and run `forkeep send --task %s --body-file <file> --json`.", ref, ref))
+			}
+		} else if it.ExecStatus.IsInfraFailure() {
+			var parts []string
+			parts = append(parts, fmt.Sprintf("Dispatch %s ended with %s.", it.DispatchID, it.ExecStatus))
+			if it.ArtifactDir != "" {
+				fmPath := filepath.Join(it.ArtifactDir, "final_message.md")
+				if st, serr := os.Stat(fmPath); serr == nil && st.Mode().IsRegular() && st.Size() > 0 {
+					parts = append(parts, fmt.Sprintf("Read partial/final output at %s.", fmPath))
+				}
+			}
+			canResume := isCurrentDormant && it.ResumeCommand != ""
+			if canResume && it.ExecStatus == protocol.ExecTimedOut {
+				parts = append(parts, fmt.Sprintf("Session is preserved; resume in place with `forkeep send --task %s --body-file <file> --wall-timeout 3600 --json` (or inspect `forkeep logs %s --json`).", ref, it.DispatchID))
+			} else if canResume {
+				parts = append(parts, fmt.Sprintf("Inspect `forkeep logs %s --json`, then resume with `forkeep send --task %s --body-file <file> --json` or start fresh with `forkeep retry --task %s --spec-file <file> --json`.", it.DispatchID, ref, ref))
+			} else if isCurrentDormant {
+				parts = append(parts, fmt.Sprintf("Inspect with `forkeep logs %s --json` before deciding to retry (`forkeep retry --task %s --spec-file <file> --json`).", it.DispatchID, ref))
+			} else {
+				parts = append(parts, fmt.Sprintf("Inspect historical output with `forkeep logs %s --json`.", it.DispatchID))
+			}
+			nextSteps = append(nextSteps, strings.Join(parts, " "))
+		}
+	}
+	if !allSettled {
+		waitCmd := "forkeep wait"
+		if anyMode {
+			waitCmd += " --any"
+		}
+		nextSteps = append(nextSteps, fmt.Sprintf("Dispatches still running (%s). Call `%s %s --json` to continue waiting.",
+			strings.Join(runningIDs, ", "), waitCmd, strings.Join(runningIDs, " ")))
+	}
+	return protocol.WaitResponse{
+		AllSettled: allSettled,
+		Dispatches: items,
+		NextSteps:  nextSteps,
+	}, anySettled, nil
+}
+
+func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
+	d, err := e.store.GetDispatch(ctx, req.DispatchID)
+	if errors.Is(err, store.ErrNotFound) {
+		return protocol.LogsResponse{}, notFoundErr("dispatch", req.DispatchID)
+	}
+	if err != nil {
+		return protocol.LogsResponse{}, err
+	}
+	if req.Limit <= 0 || req.Limit > 200 {
+		req.Limit = 50
+	}
+	name := "events.ndjson"
+	if req.Raw {
+		name = "raw.stdout.log"
+	}
+	lines, next, more, err := readPagedLines(filepath.Join(d.ArtifactDir, name), max(0, req.Cursor), req.Limit)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return protocol.LogsResponse{}, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
+	}
+	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: next, HasMore: more}
+	if req.Raw {
+		resp.RawLines = lines
+	} else {
+		for _, line := range lines {
+			var ev protocol.NormalizedEvent
+			if json.Unmarshal([]byte(line), &ev) == nil {
+				resp.Events = append(resp.Events, ev)
+			}
+		}
+	}
+	return resp, nil
+}
+
+func (e *Engine) Diff(ctx context.Context, req protocol.DiffRequest) (protocol.DiffResponse, error) {
+	task, err := e.resolveTask(ctx, req.TaskID, req.Cwd)
+	if err != nil {
+		return protocol.DiffResponse{}, err
+	}
+	res, err := workspace.Diff(ctx, task.WorktreePath, task.BaseCommit, req.StatOnly)
+	if err != nil {
+		code := "diff_failed"
+		if errors.Is(err, workspace.ErrNotGitRepo) {
+			code = "not_a_git_repo"
+		}
+		return protocol.DiffResponse{}, &protocol.ErrorBody{Code: code, Message: err.Error()}
+	}
+	return protocol.DiffResponse{
+		TaskID:       task.ID,
+		WorktreePath: task.WorktreePath,
+		BranchName:   task.BranchName,
+		BaseCommit:   task.BaseCommit,
+		ChangedFiles: res.ChangedFiles,
+		DiffStat:     res.DiffStat,
+		Patch:        res.Patch,
+		Truncated:    res.Truncated,
+	}, nil
+}
+
+func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool) (protocol.PSResponse, error) {
+	repoRoot := ""
+	if strings.TrimSpace(cwd) != "" {
+		info, err := workspace.InspectRepo(ctx, cwd)
+		if err != nil {
+			return protocol.PSResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()}
+		}
+		repoRoot = info.RepoRoot
+	}
+	tasks, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, 50)
+	if err != nil {
+		return protocol.PSResponse{}, err
+	}
+	for i := range tasks {
+		t := tasks[i].Task
+		d := tasks[i].LatestDispatch
+		if d != nil {
+			if d.ExecStatus == protocol.ExecRunning {
+				if lastAct, act, ok := e.activeSnapshot(d.ID); ok {
+					d.LastActivityAt = lastAct
+					if len(act) > 0 {
+						tasks[i].RecentActions = act
+					}
+				}
+			}
+			if !verbose {
+				d.Report = nil
+			}
+		}
+		sessID := t.ProviderSessionID
+		if sessID == "" && d != nil {
+			sessID = d.ProviderSessionID
+		}
+		tasks[i].ResumeCommand = e.resumeHint(t, t.SessionAgentID, sessID)
+	}
+	return protocol.PSResponse{
+		DaemonPID:     os.Getpid(),
+		DaemonUptimeS: e.UptimeSec(),
+		Tasks:         tasks,
+	}, nil
+}
+
+func (e *Engine) Models(ctx context.Context, req protocol.ModelsRequest) (protocol.ModelsResponse, error) {
+	models, warnings, err := e.catalog.ListModels(ctx, req.Agent, req.Refresh)
+	if err != nil {
+		return protocol.ModelsResponse{}, err
+	}
+	resp := protocol.ModelsResponse{Models: models, Warnings: warnings}
+	if req.Query != "" {
+		agent := req.Agent
+		if agent == "" {
+			return protocol.ModelsResponse{}, &protocol.ErrorBody{
+				Code:    "invalid_argument",
+				Message: "--query requires --agent.",
+			}
+		}
+		res, err := catalog.ResolveModels(models, agent, req.Query, req.Effort)
+		if err != nil {
+			return protocol.ModelsResponse{}, err
+		}
+		resp.Resolved = &res
+	}
+	return resp, nil
+}
+
+func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
+	drivers := e.registry.All()
+	agents := make([]protocol.HealthReport, 0, len(drivers))
+	for _, d := range drivers {
+		agents = append(agents, d.ProbeHealth(ctx))
+	}
+	return protocol.DoctorResponse{
+		DaemonRunning: true,
+		DaemonPID:     os.Getpid(),
+		DataDir:       e.paths.DataDir,
+		DBPath:        e.paths.DBPath,
+		SocketPath:    e.paths.SocketPath,
+		Agents:        agents,
+	}
+}
+
+func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCResponse, error) {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	maxHr := req.MaxAgeHr
+	if maxHr <= 0 {
+		maxHr = e.cfg.WorktreeTTLHours
+	}
+	cutoff := time.Now().Add(-time.Duration(maxHr) * time.Hour).Unix()
+	tasks, err := e.store.ListGCTargetTasks(ctx, cutoff)
+	if err != nil {
+		return protocol.GCResponse{}, err
+	}
+	var items []protocol.GCItem
+	for _, t := range tasks {
+		if t.Status == protocol.TaskClosed {
+			if _, statErr := os.Stat(t.WorktreePath); errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+		}
+		active, aerr := e.findRunningTaskInPath(ctx, t.ID, t.WorktreePath)
+		if aerr != nil {
+			items = append(items, protocol.GCItem{
+				TaskID:       t.ID,
+				WorktreePath: t.WorktreePath,
+				Action:       "retained_active",
+				Reason:       fmt.Sprintf("unable to verify active tasks: %v", aerr),
+			})
+			continue
+		}
+		if active != nil {
+			items = append(items, protocol.GCItem{
+				TaskID:       t.ID,
+				WorktreePath: t.WorktreePath,
+				Action:       "retained_active",
+				Reason:       fmt.Sprintf("in use by running task %s", active.ID),
+			})
+			continue
+		}
+		safe, reason := workspace.CanSafeRemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BaseCommit)
+		item := protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath, Reason: reason}
+		switch {
+		case !safe:
+			item.Action = "retained_dirty"
+		case req.DryRun:
+			item.Action = "would_remove"
+		default:
+			if err := workspace.RemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, false); err != nil {
+				item.Action, item.Reason = "retained_dirty", err.Error()
+			} else {
+				_ = e.store.UpdateTaskStatus(ctx, t.ID, protocol.TaskClosed)
+				item.Action = "removed"
+			}
+		}
+		items = append(items, item)
+	}
+	return protocol.GCResponse{Items: items}, nil
+}

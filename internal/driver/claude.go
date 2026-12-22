@@ -1,0 +1,135 @@
+package driver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/protocol"
+)
+
+type ClaudeDriver struct{}
+
+func (ClaudeDriver) ID() string         { return "claude" }
+func (ClaudeDriver) BinaryName() string { return "claude" }
+
+func (d ClaudeDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
+	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
+}
+
+func (ClaudeDriver) ResumeHint(sessionID, workDir string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return formatResumeHint(workDir, "claude -r "+shellQuote(sessionID))
+}
+
+func (ClaudeDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
+	if spec.ResumeSessionID != "" {
+		args = append(args, "-r", spec.ResumeSessionID)
+	}
+	if spec.Model != "" {
+		args = append(args, "--model", spec.Model)
+	}
+	if spec.Effort != "" {
+		args = append(args, "--effort", spec.Effort)
+	}
+	switch spec.Sandbox {
+	case protocol.SandboxReadonly:
+		args = append(args, "--permission-mode", "plan")
+	case protocol.SandboxWorkspaceWrite:
+		args = append(args, "--permission-mode", "acceptEdits")
+	case protocol.SandboxFullAccess:
+		args = append(args, "--dangerously-skip-permissions")
+	default:
+		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
+	}
+	return CommandSpec{Binary: "claude", Args: args, Stdin: spec.Prompt}, nil
+}
+
+func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	var raw map[string]any
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	var events []protocol.NormalizedEvent
+	if sid, _ := raw["session_id"].(string); sid != "" {
+		evType, _ := raw["type"].(string)
+		if evType == "system" || evType == "result" {
+			events = append(events, protocol.NormalizedEvent{
+				Timestamp:         now,
+				Kind:              protocol.EventSessionBound,
+				ProviderSessionID: sid,
+			})
+		}
+	}
+	evType, _ := raw["type"].(string)
+	switch evType {
+	case "assistant":
+		msg, _ := raw["message"].(map[string]any)
+		content, _ := msg["content"].([]any)
+		for _, item := range content {
+			blk, _ := item.(map[string]any)
+			if blk == nil {
+				continue
+			}
+			switch blk["type"] {
+			case "tool_use":
+				if name, _ := blk["name"].(string); name != "" {
+					events = append(events, protocol.NormalizedEvent{
+						Timestamp: now,
+						Kind:      protocol.EventToolCall,
+						Text:      name,
+					})
+				}
+			case "text":
+				if txt, _ := blk["text"].(string); strings.TrimSpace(txt) != "" {
+					events = append(events, protocol.NormalizedEvent{
+						Timestamp: now,
+						Kind:      protocol.EventMessage,
+						Text:      txt,
+					})
+				}
+			}
+		}
+	case "result":
+		isErr, _ := raw["is_error"].(bool)
+		resText, _ := raw["result"].(string)
+		if isErr {
+			events = append(events, protocol.NormalizedEvent{
+				Timestamp: now,
+				Kind:      protocol.EventError,
+				Text:      resText,
+				Raw:       append([]byte(nil), line...),
+			})
+		} else if strings.TrimSpace(resText) != "" {
+			events = append(events, protocol.NormalizedEvent{
+				Timestamp:     now,
+				Kind:          protocol.EventMessage,
+				Text:          resText,
+				TurnCompleted: true,
+				Raw:           append([]byte(nil), line...),
+			})
+		} else {
+			events = append(events, protocol.NormalizedEvent{
+				Timestamp:     now,
+				Kind:          protocol.EventTurnCompleted,
+				TurnCompleted: true,
+			})
+		}
+	}
+	return events
+}
+
+func (d ClaudeDriver) ListModels(_ context.Context) ([]protocol.ModelInfo, error) {
+	efforts := []string{"low", "medium", "high", "max"}
+	return []protocol.ModelInfo{
+		{AgentID: d.ID(), ID: "opus", DisplayName: "Claude Opus (alias)", SupportedEfforts: efforts},
+		{AgentID: d.ID(), ID: "sonnet", DisplayName: "Claude Sonnet (alias)", SupportedEfforts: efforts, IsDefault: true},
+		{AgentID: d.ID(), ID: "haiku", DisplayName: "Claude Haiku (alias)", SupportedEfforts: efforts},
+	}, nil
+}

@@ -1,0 +1,641 @@
+package daemon
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/engine"
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+const Version = "0.1.0"
+
+// Serve runs the local single-writer Unix socket daemon until signaled or idle timeout elapses.
+func Serve(ctx context.Context, paths config.Paths) error {
+	if err := config.EnsureDirs(paths); err != nil {
+		return err
+	}
+	// Hold a non-blocking exclusive lifetime lock so two daemons can never run concurrently or reconcile a live DB.
+	runLockPath := paths.RunLockPath
+	if runLockPath == "" {
+		runLockPath = filepath.Join(paths.DataDir, "daemon.run.lock")
+	}
+	runLockFile, err := os.OpenFile(runLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open daemon run lock: %w", err)
+	}
+	if err := syscall.Flock(int(runLockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = runLockFile.Close()
+		return fmt.Errorf("another forkeep daemon already holds %s: %w", runLockPath, err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(runLockFile.Fd()), syscall.LOCK_UN)
+		_ = runLockFile.Close()
+	}()
+
+	cfg, err := config.Load(paths)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer st.Close()
+
+	reg := driver.NewRegistry(
+		driver.CodexDriver{},
+		driver.AgyDriver{},
+		driver.ClaudeDriver{},
+		driver.CursorDriver{},
+	)
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	eng := engine.New(st, reg, cfg, paths)
+	if err := eng.ReconcileOnStartup(serveCtx); err != nil {
+		return fmt.Errorf("reconcile startup: %w", err)
+	}
+
+	// Remove stale socket only if no live daemon is listening.
+	if err := removeStaleSocket(paths.SocketPath); err != nil {
+		return err
+	}
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", paths.SocketPath, err)
+	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	_ = os.Chmod(paths.SocketPath, 0o600)
+	sockInfo, _ := os.Lstat(paths.SocketPath)
+	defer func() {
+		_ = ln.Close()
+		if sockInfo != nil {
+			if curInfo, err := os.Lstat(paths.SocketPath); err == nil && os.SameFile(sockInfo, curInfo) {
+				_ = os.Remove(paths.SocketPath)
+			}
+		}
+	}()
+
+	var (
+		lastReqUnix    atomic.Int64
+		inFlight       atomic.Int64
+		admitMu        sync.Mutex
+		admitInFlight  atomic.Int64
+		shuttingDown   atomic.Bool
+		forceShutdown  atomic.Bool
+		shutdownReason atomic.Value
+	)
+	lastReqUnix.Store(time.Now().Unix())
+	shutdownCh := make(chan struct{})
+	var shutdownOnce atomic.Bool
+	triggerShutdown := func(reason string) {
+		if shutdownOnce.CompareAndSwap(false, true) {
+			if reason != "" {
+				shutdownReason.Store(reason)
+			}
+			close(shutdownCh)
+		}
+	}
+
+	mux := http.NewServeMux()
+	touch := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			inFlight.Add(1)
+			lastReqUnix.Store(time.Now().Unix())
+			defer func() {
+				lastReqUnix.Store(time.Now().Unix())
+				inFlight.Add(-1)
+			}()
+			next(w, r)
+		}
+	}
+	admit := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			admitMu.Lock()
+			if shuttingDown.Load() {
+				admitMu.Unlock()
+				writeErr(w, &protocol.ErrorBody{
+					Code:    "daemon_shutting_down",
+					Message: "Daemon is shutting down; retry once the daemon has stopped or restarted.",
+				})
+				return
+			}
+			admitInFlight.Add(1)
+			admitMu.Unlock()
+			defer admitInFlight.Add(-1)
+			next(w, r)
+		}
+	}
+
+	mux.HandleFunc("/v1/health", touch(func(w http.ResponseWriter, r *http.Request) {
+		writeOK(w, protocol.HealthCheckResponse{
+			Status:    "ok",
+			PID:       os.Getpid(),
+			Version:   Version,
+			UptimeSec: eng.UptimeSec(),
+			Active:    eng.ActiveCount(),
+		})
+	}))
+	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {
+		force := r.URL.Query().Get("force") == "1"
+		admitMu.Lock()
+		// Check admitInFlight before BusyCount: admitted handlers register in Engine before decrementing admitInFlight.
+		busy := int(admitInFlight.Load())
+		if busy == 0 {
+			busy = eng.BusyCount()
+		}
+		if busy > 0 && !force {
+			admitMu.Unlock()
+			writeErr(w, &protocol.ErrorBody{
+				Code:    "daemon_busy",
+				Message: fmt.Sprintf("Refusing to stop daemon with %d active or initializing dispatch(es).", busy),
+				NextSteps: []string{
+					"Wait for running tasks (`forkeep ps --json`), stop them, or pass `--force` to stop active dispatches before shutdown.",
+				},
+			})
+			return
+		}
+		reason := "rpc"
+		if force {
+			forceShutdown.Store(true)
+			reason = "rpc_force"
+		}
+		shuttingDown.Store(true)
+		admitMu.Unlock()
+		w.Header().Set("Connection", "close")
+		writeOK(w, map[string]any{"shutting_down": true, "pid": os.Getpid()})
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			triggerShutdown(reason)
+		}()
+	}))
+	mux.HandleFunc("/v1/spawn", touch(admit(handleJSON(eng.Spawn))))
+	mux.HandleFunc("/v1/send", touch(admit(handleJSON(eng.Send))))
+	mux.HandleFunc("/v1/retry", touch(admit(handleJSON(eng.Retry))))
+	mux.HandleFunc("/v1/wait", touch(handleJSON(eng.Wait)))
+	mux.HandleFunc("/v1/diff", touch(handleJSON(eng.Diff)))
+	mux.HandleFunc("/v1/stop", touch(handleJSON(eng.Stop)))
+	mux.HandleFunc("/v1/close", touch(handleJSON(eng.CloseTask)))
+	mux.HandleFunc("/v1/ps", touch(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		res, err := eng.PS(r.Context(), q.Get("cwd"), q.Get("open") == "1", q.Get("verbose") == "1")
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeOK(w, res)
+	}))
+	mux.HandleFunc("/v1/models", touch(handleJSON(eng.Models)))
+	mux.HandleFunc("/v1/doctor", touch(func(w http.ResponseWriter, r *http.Request) {
+		writeOK(w, eng.Doctor(r.Context()))
+	}))
+	mux.HandleFunc("/v1/gc", touch(handleJSON(eng.GC)))
+	mux.HandleFunc("POST /v1/logs", touch(handleJSON(eng.Logs)))
+	mux.HandleFunc("GET /v1/logs", touch(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("dispatch"))
+		if id == "" {
+			writeErr(w, &protocol.ErrorBody{Code: "invalid_argument", Message: "missing dispatch query param"})
+			return
+		}
+		follow := r.URL.Query().Get("follow") == "1"
+		sub, unsub := eng.SubscribeLogs(id)
+		defer unsub()
+
+		// Subscribe before replay. Resume from disk on gaps or a full subscriber buffer.
+		req := protocol.LogsRequest{DispatchID: id, Limit: 200}
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		flusher := http.NewResponseController(w)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			page, err := eng.Logs(r.Context(), req)
+			if err != nil {
+				if req.Cursor == 0 {
+					writeErr(w, err)
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			for _, ev := range page.Events {
+				if enc.Encode(ev) != nil {
+					return
+				}
+			}
+			if flusher.Flush() != nil {
+				return
+			}
+			req.Cursor = page.NextCursor
+			if page.HasMore {
+				continue
+			}
+			if !follow || page.ExecStatus.IsTerminal() {
+				return
+			}
+		live:
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-tick.C:
+					break live
+				case ev := <-sub:
+					if ev.Seq <= req.Cursor {
+						continue
+					}
+					if ev.Seq != req.Cursor+1 {
+						break live
+					}
+					if enc.Encode(ev) != nil || flusher.Flush() != nil {
+						return
+					}
+					req.Cursor = ev.Seq
+				}
+			}
+		}
+	}))
+
+	srv := &http.Server{
+		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return serveCtx },
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	// Idle auto-shutdown watcher.
+	if cfg.DaemonIdleShutdownSec > 0 {
+		go func() {
+			t := time.NewTicker(15 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-shutdownCh:
+					return
+				case <-t.C:
+					admitMu.Lock()
+					idleReady := !shuttingDown.Load() && inFlight.Load() == 0 && admitInFlight.Load() == 0 && eng.BusyCount() == 0 &&
+						time.Now().Unix()-lastReqUnix.Load() >= int64(cfg.DaemonIdleShutdownSec)
+					if idleReady {
+						shuttingDown.Store(true)
+					}
+					admitMu.Unlock()
+					if idleReady {
+						triggerShutdown("idle")
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		var reason string
+		select {
+		case <-ctx.Done():
+			reason = "context"
+		case sig := <-sigCh:
+			reason = "signal:" + sig.String()
+		case <-shutdownCh:
+			if r, ok := shutdownReason.Load().(string); ok && r != "" {
+				reason = r
+			} else {
+				reason = "shutdown"
+			}
+		}
+		fmt.Fprintf(os.Stderr, "%s [daemon] stopping pid=%d reason=%s uptime=%ds active=%d\n",
+			time.Now().UTC().Format(time.RFC3339), os.Getpid(), reason, eng.UptimeSec(), eng.ActiveCount())
+		admitMu.Lock()
+		shuttingDown.Store(true)
+		admitMu.Unlock()
+		cancelServe()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		if forceShutdown.Load() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = eng.StopAllActive(stopCtx, "daemon_shutdown")
+			stopCancel()
+		}
+	}()
+
+	fmt.Fprintf(os.Stderr, "%s [daemon] started pid=%d version=%s socket=%s wall_timeout=%ds idle_timeout=%ds daemon_idle=%ds\n",
+		time.Now().UTC().Format(time.RFC3339), os.Getpid(), Version, paths.SocketPath, cfg.WallTimeoutSec, cfg.IdleTimeoutSec, cfg.DaemonIdleShutdownSec)
+	err = srv.Serve(ln)
+	triggerShutdown("serve_exit")
+	<-shutdownDone
+	fmt.Fprintf(os.Stderr, "%s [daemon] stopped pid=%d uptime=%ds\n",
+		time.Now().UTC().Format(time.RFC3339), os.Getpid(), eng.UptimeSec())
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func removeStaleSocket(sockPath string) error {
+	fi, err := os.Lstat(sockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to overwrite non-socket path %s (mode %s)", sockPath, fi.Mode())
+	}
+	conn, err := net.DialTimeout("unix", sockPath, 300*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("daemon already listening on %s", sockPath)
+	}
+	return os.Remove(sockPath)
+}
+
+func handleJSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req Req
+		if r.Body != nil {
+			dec := json.NewDecoder(r.Body)
+			if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+				return
+			}
+		}
+		res, err := fn(r.Context(), req)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeOK(w, res)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK) // Structured protocol envelope carries ok=true/false cleanly.
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func writeOK(w http.ResponseWriter, res any) {
+	var rawBuf bytes.Buffer
+	rawEnc := json.NewEncoder(&rawBuf)
+	rawEnc.SetEscapeHTML(false)
+	_ = rawEnc.Encode(res)
+	writeJSON(w, protocol.Envelope{OK: true, Result: bytes.TrimSpace(rawBuf.Bytes())})
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) {
+		body = &protocol.ErrorBody{Code: "internal_error", Message: err.Error()}
+	}
+	writeJSON(w, protocol.Envelope{OK: false, Error: body})
+}
+
+// Client talks to forkeepd over Unix socket with automatic flock-protected lazy start.
+type Client struct {
+	paths config.Paths
+	http  *http.Client
+}
+
+func NewClient(paths config.Paths) *Client {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", paths.SocketPath)
+		},
+	}
+	return &Client{
+		paths: paths,
+		http:  &http.Client{Transport: tr},
+	}
+}
+
+func (c *Client) Health(ctx context.Context) (protocol.HealthCheckResponse, error) {
+	var out protocol.HealthCheckResponse
+	err := c.do(ctx, http.MethodGet, "/v1/health", nil, &out, false)
+	return out, err
+}
+
+func (c *Client) EnsureStarted(ctx context.Context) error {
+	_, err := c.Health(ctx)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		return &protocol.ErrorBody{
+			Code:    "sandbox_access_denied",
+			Message: fmt.Sprintf("Permission denied dialing %s (sandbox blocked Unix socket access).", c.paths.SocketPath),
+			NextSteps: []string{
+				"Do not spawn another daemon; re-run with host socket access or return results directly in your final message.",
+			},
+		}
+	}
+	if err := config.EnsureDirs(c.paths); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(c.paths.LockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open daemon lock: %w", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("flock daemon lock: %w", err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	// Double-check after acquiring lock in case another CLI started it concurrently.
+	if _, err := c.Health(ctx); err == nil {
+		return nil
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	logFile, err := os.OpenFile(c.paths.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+
+	cmd := exec.Command(exe, "daemon", "serve")
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = append(workspace.SanitizeGitEnv(os.Environ()),
+		"FORKEEP_HOME="+c.paths.DataDir,
+		"FORKEEP_SOCK="+c.paths.SocketPath,
+	)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start daemon: %w", err)
+	}
+	_ = cmd.Process.Release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := c.Health(ctx); err == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("daemon failed to become healthy within 5s (see %s)", c.paths.DaemonLog)
+}
+
+func (c *Client) Call(ctx context.Context, path string, req any, out any) error {
+	return c.do(ctx, http.MethodPost, path, req, out, true)
+}
+
+func (c *Client) Get(ctx context.Context, path string, out any) error {
+	return c.do(ctx, http.MethodGet, path, nil, out, true)
+}
+
+func (c *Client) Shutdown(ctx context.Context, force bool) error {
+	var out map[string]any
+	path := "/v1/shutdown"
+	if force {
+		path += "?force=1"
+	}
+	return c.do(ctx, http.MethodPost, path, nil, &out, false)
+}
+
+func (c *Client) StreamLogs(ctx context.Context, dispatchID string, onEvent func(protocol.NormalizedEvent)) error {
+	if err := c.EnsureStarted(ctx); err != nil {
+		return err
+	}
+	u := "http://unix/v1/logs?dispatch=" + url.QueryEscape(dispatchID) + "&follow=1"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	if resp.Header.Get("Content-Type") == "application/json" {
+		var env protocol.Envelope
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			return err
+		}
+		if env.Error != nil {
+			return env.Error
+		}
+		return errors.New("expected log stream")
+	}
+	r := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var ev protocol.NormalizedEvent
+				if uerr := json.Unmarshal(trimmed, &ev); uerr != nil {
+					return uerr
+				}
+				onEvent(ev)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, reqBody any, out any, autoStart bool) error {
+	if autoStart {
+		if err := c.EnsureStarted(ctx); err != nil {
+			var eb *protocol.ErrorBody
+			if errors.As(err, &eb) {
+				return eb
+			}
+			return &protocol.ErrorBody{
+				Code:    "daemon_unavailable",
+				Message: err.Error(),
+				NextSteps: []string{
+					"Inspect " + c.paths.DaemonLog + " or run `forkeep daemon status`.",
+				},
+			}
+		}
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, method, "http://unix"+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	var env protocol.Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		return fmt.Errorf("decode daemon response: %w", err)
+	}
+	if !env.OK {
+		if env.Error != nil {
+			return env.Error
+		}
+		return errors.New("daemon returned error")
+	}
+	if out != nil && len(env.Result) > 0 {
+		if err := json.Unmarshal(env.Result, out); err != nil {
+			return fmt.Errorf("decode result: %w", err)
+		}
+	}
+	return nil
+}

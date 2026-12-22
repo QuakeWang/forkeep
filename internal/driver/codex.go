@@ -1,0 +1,369 @@
+package driver
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/QuakeWang/forkeep/internal/protocol"
+)
+
+type CodexDriver struct{}
+
+func (CodexDriver) ID() string         { return "codex" }
+func (CodexDriver) BinaryName() string { return "codex" }
+
+func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
+	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
+}
+
+func (CodexDriver) ResumeHint(sessionID, workDir string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return formatResumeHint(workDir, "codex resume "+shellQuote(sessionID))
+}
+
+func (CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	if spec.ResumeSessionID != "" {
+		args := []string{"exec", "resume", "--json", "--skip-git-repo-check"}
+		if spec.Model != "" {
+			args = append(args, "-m", spec.Model)
+		}
+		if spec.Effort != "" {
+			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+		}
+		switch spec.Sandbox {
+		case protocol.SandboxReadonly:
+			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
+		case protocol.SandboxWorkspaceWrite:
+			args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
+		case protocol.SandboxFullAccess:
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		default:
+			return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
+		}
+		args = append(args, spec.ResumeSessionID, "-")
+		return CommandSpec{Binary: "codex", Args: args, Stdin: spec.Prompt}, nil
+	}
+
+	args := []string{"exec", "--json", "--skip-git-repo-check"}
+	if spec.WorkDir != "" {
+		args = append(args, "-C", spec.WorkDir)
+	}
+	if spec.Model != "" {
+		args = append(args, "-m", spec.Model)
+	}
+	if spec.Effort != "" {
+		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+	}
+	switch spec.Sandbox {
+	case protocol.SandboxReadonly:
+		args = append(args, "-s", "read-only")
+	case protocol.SandboxWorkspaceWrite:
+		// --approve-for-me already selects workspace-write sandbox and conflicts with -s.
+		args = append(args, "--approve-for-me")
+	case protocol.SandboxFullAccess:
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	default:
+		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
+	}
+	args = append(args, "-")
+	return CommandSpec{Binary: "codex", Args: args, Stdin: spec.Prompt}, nil
+}
+
+func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	var raw map[string]any
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	evType, _ := raw["type"].(string)
+	switch evType {
+	case "thread.started":
+		if tid, _ := raw["thread_id"].(string); tid != "" {
+			return []protocol.NormalizedEvent{{
+				Timestamp:         now,
+				Kind:              protocol.EventSessionBound,
+				ProviderSessionID: tid,
+				Raw:               append([]byte(nil), line...),
+			}}
+		}
+	case "item.completed", "item.started":
+		item, _ := raw["item"].(map[string]any)
+		if item == nil {
+			return nil
+		}
+		itemType, _ := item["type"].(string)
+		switch itemType {
+		case "agent_message":
+			if evType == "item.completed" {
+				if text, _ := item["text"].(string); strings.TrimSpace(text) != "" {
+					return []protocol.NormalizedEvent{{
+						Timestamp: now,
+						Kind:      protocol.EventMessage,
+						Text:      text,
+						Raw:       append([]byte(nil), line...),
+					}}
+				}
+			}
+		case "reasoning":
+			if text, _ := item["text"].(string); strings.TrimSpace(text) != "" {
+				return []protocol.NormalizedEvent{{
+					Timestamp: now,
+					Kind:      protocol.EventThought,
+					Text:      text,
+				}}
+			}
+		case "command_execution":
+			if cmdStr, _ := item["command"].(string); evType == "item.started" && cmdStr != "" {
+				return []protocol.NormalizedEvent{{
+					Timestamp: now,
+					Kind:      protocol.EventToolCall,
+					Text:      "bash: " + cmdStr,
+				}}
+			}
+		case "file_change":
+			if evType == "item.completed" {
+				return []protocol.NormalizedEvent{{
+					Timestamp: now,
+					Kind:      protocol.EventToolCall,
+					Text:      formatCodexFileChanges(item),
+				}}
+			}
+		}
+	case "turn.completed":
+		u := parseCodexUsage(raw["usage"])
+		kind := protocol.EventTurnCompleted
+		if u != nil {
+			kind = protocol.EventUsage
+		}
+		return []protocol.NormalizedEvent{{
+			Timestamp:     now,
+			Kind:          kind,
+			Usage:         u,
+			TurnCompleted: true,
+		}}
+	case "turn.failed", "error":
+		msg, _ := raw["message"].(string)
+		if msg == "" {
+			if errObj, _ := raw["error"].(map[string]any); errObj != nil {
+				msg, _ = errObj["message"].(string)
+			}
+		}
+		if msg == "" {
+			msg = string(line)
+		}
+		return []protocol.NormalizedEvent{{
+			Timestamp: now,
+			Kind:      protocol.EventError,
+			Text:      msg,
+			Raw:       append([]byte(nil), line...),
+		}}
+	}
+	return nil
+}
+
+func formatCodexFileChanges(item map[string]any) string {
+	changes, _ := item["changes"].([]any)
+	var names []string
+	for _, entry := range changes {
+		m, _ := entry.(map[string]any)
+		p, _ := m["path"].(string)
+		if p == "" {
+			continue
+		}
+		names = append(names, filepath.Base(p))
+	}
+	if len(names) == 0 {
+		return "file_change"
+	}
+	const maxShown = 3
+	if len(names) > maxShown {
+		return fmt.Sprintf("file_change: %s (+%d more)", strings.Join(names[:maxShown], ", "), len(names)-maxShown)
+	}
+	return "file_change: " + strings.Join(names, ", ")
+}
+
+func parseCodexUsage(v any) *protocol.TokenUsage {
+	m, _ := v.(map[string]any)
+	if m == nil {
+		return nil
+	}
+	toInt64 := func(key string) int64 {
+		f, _ := m[key].(float64)
+		if f <= 0 {
+			return 0
+		}
+		return int64(f)
+	}
+	u := &protocol.TokenUsage{
+		InputTokens:       toInt64("input_tokens"),
+		CachedInputTokens: toInt64("cached_input_tokens"),
+		OutputTokens:      toInt64("output_tokens"),
+	}
+	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 {
+		return nil
+	}
+	return u
+}
+
+// ListModels queries live models and supported reasoning efforts via `codex app-server` JSON-RPC.
+func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error) {
+	path, err := exec.LookPath(d.BinaryName())
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, path, "app-server")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	writeMsg := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(b, '\n'))
+		return err
+	}
+
+	if err := writeMsg(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"clientInfo": map[string]any{"name": "forkeep", "version": "0.1.0"},
+		},
+	}); err != nil {
+		return nil, err
+	}
+
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var models []protocol.ModelInfo
+	nextReqID := 2
+	var pendingCursor string
+
+	sendModelList := func(cursor string) error {
+		params := map[string]any{"limit": 100, "includeHidden": false}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		return writeMsg(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      nextReqID,
+			"method":  "model/list",
+			"params":  params,
+		})
+	}
+
+	for sc.Scan() {
+		var msg struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &msg); err != nil || msg.ID == 0 {
+			continue
+		}
+		if msg.Error != nil {
+			return nil, errors.New(msg.Error.Message)
+		}
+		if msg.ID == 1 {
+			if err := writeMsg(map[string]any{"jsonrpc": "2.0", "method": "initialized", "params": map[string]any{}}); err != nil {
+				return nil, err
+			}
+			if err := sendModelList(""); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if msg.ID == nextReqID {
+			var page struct {
+				Data []struct {
+					ID                        string `json:"id"`
+					Model                     string `json:"model"`
+					DisplayName               string `json:"displayName"`
+					Hidden                    bool   `json:"hidden"`
+					IsDefault                 bool   `json:"isDefault"`
+					DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
+					SupportedReasoningEfforts []struct {
+						ReasoningEffort string `json:"reasoningEffort"`
+					} `json:"supportedReasoningEfforts"`
+				} `json:"data"`
+				NextCursor string `json:"nextCursor"`
+			}
+			if err := json.Unmarshal(msg.Result, &page); err != nil {
+				return nil, err
+			}
+			for _, row := range page.Data {
+				if row.Hidden {
+					continue
+				}
+				id := row.Model
+				if id == "" {
+					id = row.ID
+				}
+				if id == "" {
+					continue
+				}
+				label := row.DisplayName
+				if label == "" {
+					label = id
+				}
+				efforts := make([]string, 0, len(row.SupportedReasoningEfforts))
+				for _, e := range row.SupportedReasoningEfforts {
+					if e.ReasoningEffort != "" {
+						efforts = append(efforts, strings.ToLower(e.ReasoningEffort))
+					}
+				}
+				models = append(models, protocol.ModelInfo{
+					AgentID:          d.ID(),
+					ID:               id,
+					DisplayName:      label,
+					SupportedEfforts: efforts,
+					DefaultEffort:    strings.ToLower(row.DefaultReasoningEffort),
+					IsDefault:        row.IsDefault,
+				})
+			}
+			pendingCursor = page.NextCursor
+			if pendingCursor == "" || nextReqID >= 10 {
+				return models, nil
+			}
+			nextReqID++
+			if err := sendModelList(pendingCursor); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(models) > 0 {
+		return models, nil
+	}
+	return nil, errors.New("codex app-server exited before returning model/list")
+}

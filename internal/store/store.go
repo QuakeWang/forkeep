@@ -1,0 +1,471 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/workspace"
+)
+
+var (
+	ErrNotFound   = errors.New("not found")
+	ErrLeaseBusy  = errors.New("workspace lease busy")
+	ErrNameExists = errors.New("task name already exists")
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS tasks (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL DEFAULT '',
+	repo_root TEXT NOT NULL,
+	title TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	placement TEXT NOT NULL,
+	worktree_path TEXT NOT NULL,
+	branch_name TEXT NOT NULL DEFAULT '',
+	base_commit TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	active_dispatch_id TEXT NOT NULL DEFAULT '',
+	session_agent_id TEXT NOT NULL DEFAULT '',
+	provider_session_id TEXT NOT NULL DEFAULT '',
+	last_head_sha TEXT NOT NULL DEFAULT '',
+	last_dirty_hash TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	seq_no INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	depth INTEGER NOT NULL DEFAULT 0,
+	agent_id TEXT NOT NULL,
+	resolved_model TEXT NOT NULL DEFAULT '',
+	resolved_effort TEXT NOT NULL DEFAULT '',
+	sandbox_policy TEXT NOT NULL,
+	provider_session_id TEXT NOT NULL DEFAULT '',
+	pid INTEGER NOT NULL DEFAULT 0,
+	pgid INTEGER NOT NULL DEFAULT 0,
+	exec_status TEXT NOT NULL,
+	work_outcome TEXT NOT NULL DEFAULT 'unreported',
+	delta_injected INTEGER NOT NULL DEFAULT 0,
+	artifact_dir TEXT NOT NULL,
+	report_json TEXT NOT NULL DEFAULT '',
+	exit_code INTEGER,
+	error_message TEXT NOT NULL DEFAULT '',
+	last_activity_at INTEGER NOT NULL,
+	started_at INTEGER NOT NULL,
+	ended_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id, seq_no);
+CREATE INDEX IF NOT EXISTS idx_tasks_worktree_status ON tasks(worktree_path, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_repo_name ON tasks(repo_root, name) WHERE name != '' AND status != 'closed';
+`
+
+func Open(dbPath string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+const taskColumns = `id, name, repo_root, title, mode, placement, worktree_path, branch_name, base_commit,
+	status, active_dispatch_id, session_agent_id, provider_session_id, last_head_sha, last_dirty_hash, created_at, updated_at`
+const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, sandbox_policy,
+	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, report_json, exit_code,
+	error_message, last_activity_at, started_at, ended_at`
+
+type scanner interface{ Scan(...any) error }
+
+func scanTask(row scanner) (protocol.Task, error) {
+	var t protocol.Task
+	err := row.Scan(&t.ID, &t.Name, &t.RepoRoot, &t.Title, &t.Mode, &t.Placement, &t.WorktreePath, &t.BranchName, &t.BaseCommit,
+		&t.Status, &t.ActiveDispatchID, &t.SessionAgentID, &t.ProviderSessionID, &t.LastHeadSHA, &t.LastDirtyHash, &t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return t, err
+}
+
+func scanDispatch(row scanner) (protocol.Dispatch, error) {
+	var d protocol.Dispatch
+	var report string
+	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.SandboxPolicy,
+		&d.ProviderSessionID, &d.PID, &d.PGID, &d.ExecStatus, &d.WorkOutcome, &d.DeltaInjected, &d.ArtifactDir, &report, &d.ExitCode,
+		&d.ErrorMessage, &d.LastActivityAt, &d.StartedAt, &d.EndedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	if err == nil && report != "" {
+		err = json.Unmarshal([]byte(report), &d.Report)
+	}
+	return d, err
+}
+
+func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
+	return scanTask(s.db.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id))
+}
+
+func (s *Store) FindOpenTaskByName(ctx context.Context, repoRoot, name string) (protocol.Task, error) {
+	return scanTask(s.db.QueryRowContext(ctx,
+		"SELECT "+taskColumns+" FROM tasks WHERE repo_root = ? AND name = ? AND status != 'closed' LIMIT 1",
+		repoRoot, name))
+}
+
+func (s *Store) FindOpenTasksByName(ctx context.Context, name string) ([]protocol.Task, error) {
+	return s.listTasks(ctx, "WHERE name = ? AND status != 'closed' ORDER BY updated_at DESC", name)
+}
+
+func (s *Store) GetDispatch(ctx context.Context, id string) (protocol.Dispatch, error) {
+	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE id = ?", id))
+}
+
+func (s *Store) FindActiveEditTask(ctx context.Context, worktreePath string) (*protocol.Task, error) {
+	tasks, err := s.listTasks(ctx, "WHERE mode = 'edit' AND status = 'running'")
+	if err != nil {
+		return nil, err
+	}
+	for i := range tasks {
+		if workspace.PathsOverlap(tasks[i].WorktreePath, worktreePath) {
+			return &tasks[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func checkLease(ctx context.Context, tx *sql.Tx, path string) error {
+	rows, err := tx.QueryContext(ctx, "SELECT worktree_path FROM tasks WHERE mode = 'edit' AND status = 'running'")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var existing string
+		if err := rows.Scan(&existing); err != nil {
+			return err
+		}
+		if workspace.PathsOverlap(existing, path) {
+			return ErrLeaseBusy
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) CreateTaskAndDispatch(ctx context.Context, t protocol.Task, d protocol.Dispatch, acquireLease bool) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if acquireLease {
+			if err := checkLease(ctx, tx, t.WorktreePath); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO tasks("+taskColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+			t.ID, t.Name, t.RepoRoot, t.Title, t.Mode, t.Placement, t.WorktreePath, t.BranchName, t.BaseCommit,
+			t.Status, t.ActiveDispatchID, t.SessionAgentID, t.ProviderSessionID, t.LastHeadSHA, t.LastDirtyHash, t.CreatedAt, t.UpdatedAt)
+		if err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") && t.Name != "" {
+				return ErrNameExists
+			}
+			return err
+		}
+		return insertDispatchTx(ctx, tx, d)
+	})
+}
+
+func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string, d protocol.Dispatch, clearSession, acquireLease, promoteToEdit bool) (protocol.Task, error) {
+	var updated protocol.Task
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		t, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", taskID))
+		if err != nil {
+			return err
+		}
+		if promoteToEdit && t.Mode == protocol.ModeReadonly {
+			t.Mode = protocol.ModeEdit
+		}
+		if acquireLease {
+			if err := checkLease(ctx, tx, t.WorktreePath); err != nil {
+				return err
+			}
+		}
+		if t.Status != protocol.TaskDormant {
+			return fmt.Errorf("task %s is %s", taskID, t.Status)
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq_no), 0) + 1 FROM dispatches WHERE task_id = ?", taskID).Scan(&d.SeqNo); err != nil {
+			return err
+		}
+		if err := insertDispatchTx(ctx, tx, d); err != nil {
+			return err
+		}
+		if clearSession {
+			t.ProviderSessionID = ""
+		}
+		t.Status, t.ActiveDispatchID, t.SessionAgentID, t.UpdatedAt = protocol.TaskRunning, d.ID, d.AgentID, d.StartedAt
+		_, err = tx.ExecContext(ctx, `UPDATE tasks SET mode = ?, status = ?, active_dispatch_id = ?, session_agent_id = ?, provider_session_id = ?, updated_at = ?
+			WHERE id = ?`, t.Mode, t.Status, t.ActiveDispatchID, t.SessionAgentID, t.ProviderSessionID, t.UpdatedAt, t.ID)
+		updated = t
+		return err
+	})
+	return updated, err
+}
+
+func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.SandboxPolicy,
+		d.ProviderSessionID, d.PID, d.PGID, d.ExecStatus, d.WorkOutcome, d.DeltaInjected, d.ArtifactDir, "", d.ExitCode,
+		d.ErrorMessage, d.LastActivityAt, d.StartedAt, d.EndedAt)
+	return err
+}
+
+func (s *Store) UpdateDispatchProcess(ctx context.Context, id string, pid, pgid int) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE dispatches SET pid = ?, pgid = ? WHERE id = ? AND exec_status = 'running'", pid, pgid, id)
+	return err
+}
+
+func (s *Store) BindDispatchSession(ctx context.Context, dispatchID, taskID, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "UPDATE dispatches SET provider_session_id = ? WHERE id = ? AND task_id = ? AND exec_status = 'running'", sessionID, dispatchID, taskID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE tasks SET provider_session_id = ?, updated_at = ? WHERE id = ? AND active_dispatch_id = ?", sessionID, time.Now().Unix(), taskID, dispatchID)
+		return err
+	})
+}
+
+func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string) (bool, error) {
+	outcome := protocol.OutcomeUnreported
+	var reportJSON string
+	if report != nil {
+		b, err := json.Marshal(report)
+		if err != nil {
+			return false, err
+		}
+		reportJSON, outcome = string(b), report.Outcome
+	}
+	var settled bool
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().Unix()
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = ?, work_outcome = ?, report_json = ?, exit_code = ?, error_message = ?, ended_at = ?, last_activity_at = ?
+			WHERE id = ? AND exec_status = 'running'`, status, outcome, reportJSON, exitCode, errMsg, now, now, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE tasks SET status = 'dormant', active_dispatch_id = '', updated_at = ?,
+			last_head_sha = COALESCE(NULLIF(?, ''), last_head_sha), last_dirty_hash = COALESCE(NULLIF(?, ''), last_dirty_hash)
+			WHERE id = (SELECT task_id FROM dispatches WHERE id = ?) AND active_dispatch_id = ?`, now, headSHA, dirtyHash, id, id)
+		settled = true
+		return err
+	})
+	return settled && err == nil, err
+}
+
+// Only the caller that wins the transition may signal the process group.
+// Task lease release happens separately via ReleaseTaskDispatch once process exit is confirmed.
+func (s *Store) StopDispatch(ctx context.Context, id, reason string) (protocol.Dispatch, bool, error) {
+	var d protocol.Dispatch
+	var stopped bool
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().Unix()
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = 'stopped', error_message = ?, ended_at = ?, last_activity_at = ?
+			WHERE id = ? AND exec_status = 'running'`, reason, now, now, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		d, err = scanDispatch(tx.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE id = ?", id))
+		if err != nil || n == 0 {
+			return err
+		}
+		stopped = true
+		return nil
+	})
+	return d, stopped && err == nil, err
+}
+
+func (s *Store) ReleaseTaskDispatch(ctx context.Context, taskID, dispatchID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = 'dormant', active_dispatch_id = '', updated_at = ?
+		WHERE id = ? AND active_dispatch_id = ?`, time.Now().Unix(), taskID, dispatchID)
+	return err
+}
+
+func (s *Store) ListRunningTasks(ctx context.Context) ([]protocol.Task, error) {
+	return s.listTasks(ctx, "WHERE status = 'running'")
+}
+
+func (s *Store) UpdateTaskStatus(ctx context.Context, id string, status protocol.TaskStatus) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", status, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) ListRunningDispatches(ctx context.Context) ([]protocol.Dispatch, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE exec_status = 'running'")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.Dispatch
+	for rows.Next() {
+		d, err := scanDispatch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listTasks(ctx context.Context, suffix string, args ...any) ([]protocol.Task, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks "+suffix, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LatestDispatch(ctx context.Context, taskID string) (protocol.Dispatch, error) {
+	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", taskID))
+}
+
+func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]protocol.ExecStatus, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT exec_status FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.ExecStatus
+	for rows.Next() {
+		var st protocol.ExecStatus
+		if err := rows.Scan(&st); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string, openOnly bool, limit int) ([]protocol.PSTaskSummary, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var (
+		clauses []string
+		args    []any
+	)
+	if repoRoot != "" {
+		clauses = append(clauses, "repo_root = ?")
+		args = append(args, repoRoot)
+	}
+	if openOnly {
+		clauses = append(clauses, "status != 'closed'")
+	}
+	suffix := "ORDER BY updated_at DESC LIMIT ?"
+	if len(clauses) > 0 {
+		suffix = "WHERE " + strings.Join(clauses, " AND ") + " " + suffix
+	}
+	args = append(args, limit)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks "+suffix, args...)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []protocol.Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	out := make([]protocol.PSTaskSummary, 0, len(tasks))
+	for _, t := range tasks {
+		d, err := scanDispatch(tx.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", t.ID))
+		if errors.Is(err, ErrNotFound) {
+			out = append(out, protocol.PSTaskSummary{Task: t})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, protocol.PSTaskSummary{Task: t, LatestDispatch: &d})
+	}
+	return out, nil
+}
+
+func (s *Store) ListGCTargetTasks(ctx context.Context, olderThanUnix int64) ([]protocol.Task, error) {
+	return s.listTasks(ctx, "WHERE placement = 'new_worktree' AND status IN ('dormant', 'closed') AND updated_at <= ? ORDER BY updated_at ASC", olderThanUnix)
+}
