@@ -113,3 +113,119 @@ func TestDriversSandboxTurnCompletedAndResumeQuoting(t *testing.T) {
 		t.Fatalf("expected empty ResumeHint without session, got %q", got)
 	}
 }
+
+func hasFlagValue(args []string, flag, val string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == val {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAgyCommandSandboxFlags(t *testing.T) {
+	d := AgyDriver{}
+
+	const wantReadonlySettings = `{"permissions":{"allow":["read_file(*)"]}}`
+	ro, err := d.BuildCommand(LaunchSpec{Prompt: "inspect", Sandbox: protocol.SandboxReadonly})
+	if err != nil {
+		t.Fatalf("readonly BuildCommand: %v", err)
+	}
+	if !hasFlagValue(ro.Args, "--mode", "plan") || !slices.Contains(ro.Args, "--sandbox") ||
+		!hasFlagValue(ro.Args, "--settings", wantReadonlySettings) {
+		t.Fatalf("unexpected agy readonly args: %v", ro.Args)
+	}
+
+	const wantWorkspaceWriteSettings = `{"toolPermission":"proceed-in-sandbox"}`
+	ww, err := d.BuildCommand(LaunchSpec{Prompt: "edit", Sandbox: protocol.SandboxWorkspaceWrite})
+	if err != nil {
+		t.Fatalf("workspace_write BuildCommand: %v", err)
+	}
+	if !hasFlagValue(ww.Args, "--mode", "accept-edits") || !slices.Contains(ww.Args, "--sandbox") ||
+		!hasFlagValue(ww.Args, "--settings", wantWorkspaceWriteSettings) ||
+		hasFlagValue(ww.Args, "--mode", "auto") || slices.Contains(ww.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("unexpected agy workspace_write args: %v", ww.Args)
+	}
+
+	fa, err := d.BuildCommand(LaunchSpec{Prompt: "all", Sandbox: protocol.SandboxFullAccess})
+	if err != nil {
+		t.Fatalf("full_access BuildCommand: %v", err)
+	}
+	if !slices.Contains(fa.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("unexpected agy full_access args: %v", fa.Args)
+	}
+}
+
+func TestAgyDeniedActionsParsing(t *testing.T) {
+	d := AgyDriver{}
+
+	// Empty response + denied_actions emits EventError instead of silent EventTurnCompleted.
+	evs := d.ParseLine([]byte(`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}`))
+	if len(evs) != 2 || evs[0].Kind != protocol.EventSessionBound || evs[0].ProviderSessionID != "c1" ||
+		evs[1].Kind != protocol.EventError || evs[1].TurnCompleted ||
+		evs[1].Text != "agy headless permission denied: read_file (ReadFile)" {
+		t.Fatalf("unexpected single denied_actions events: %+v", evs)
+	}
+
+	// Whitespace-only response + multiple/duplicate denied_actions deduplicates while preserving order.
+	evsMulti := d.ParseLine([]byte(`{"event":"result","result":{"status":"SUCCESS","response":"  \n","denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"command","display_name":"Bash"},{"action":"command","display_name":"Bash"}]}}`))
+	if len(evsMulti) != 1 || evsMulti[0].Kind != protocol.EventError || evsMulti[0].TurnCompleted ||
+		evsMulti[0].Text != "agy headless permission denied: read_file (ReadFile), command (Bash)" {
+		t.Fatalf("unexpected multi denied_actions events: %+v", evsMulti)
+	}
+
+	// Partial/fallback denied_actions shapes still emit clear EventError text.
+	for _, tc := range []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "action_only",
+			line: `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}`,
+			want: "agy headless permission denied: read_file",
+		},
+		{
+			name: "display_only",
+			line: `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"display_name":"Bash"}]}}`,
+			want: "agy headless permission denied: Bash",
+		},
+		{
+			name: "same_action_and_display",
+			line: `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"Bash","display_name":"Bash"}]}}`,
+			want: "agy headless permission denied: Bash",
+		},
+		{
+			name: "empty_entry",
+			line: `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{}]}}`,
+			want: "agy headless permission denied (unknown action)",
+		},
+		{
+			name: "error_status_fallback",
+			line: `{"event":"result","result":{"status":"ERROR","response":"","denied_actions":[{"action":"write_file","display_name":"Edit"}]}}`,
+			want: "agy headless permission denied: write_file (Edit)",
+		},
+	} {
+		got := d.ParseLine([]byte(tc.line))
+		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].Text != tc.want {
+			t.Errorf("%s: got %+v, want EventError %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Non-empty response with denied_actions preserves the final message.
+	evsResp := d.ParseLine([]byte(`{"event":"result","result":{"status":"SUCCESS","response":"Recovered answer","denied_actions":[{"action":"command","display_name":"Bash"}]}}`))
+	if len(evsResp) != 1 || evsResp[0].Kind != protocol.EventMessage || !evsResp[0].TurnCompleted || evsResp[0].Text != "Recovered answer" {
+		t.Fatalf("expected non-empty response preserved despite denied_actions, got %+v", evsResp)
+	}
+
+	// Empty response without denied_actions still emits EventTurnCompleted.
+	for _, line := range []string{
+		`{"event":"result","result":{"status":"SUCCESS","response":""}}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[]}}`,
+	} {
+		got := d.ParseLine([]byte(line))
+		if len(got) != 1 || got[0].Kind != protocol.EventTurnCompleted || !got[0].TurnCompleted {
+			t.Fatalf("expected EventTurnCompleted for %s, got %+v", line, got)
+		}
+	}
+}
