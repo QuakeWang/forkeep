@@ -87,6 +87,8 @@ func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: "All checks passed.\nOUTCOME: done"}}
 	case "TURN_DONE":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventTurnCompleted, TurnCompleted: true}}
+	case "ERR_EMPTY":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventError}}
 	}
 	return nil
 }
@@ -157,5 +159,124 @@ func TestRunOversizedFinalLineInvalidatesStaleProgressMessage(t *testing.T) {
 	})
 	if resB.ExecStatus != protocol.ExecCompleted || !resB.SkippedOversizedStdout || !strings.Contains(resB.LastMessage, "All checks passed.") {
 		t.Fatalf("expected valid final message after earlier oversized line preserved, got %+v", resB)
+	}
+}
+
+type stubAgyDriver struct {
+	driver.AgyDriver
+	script string
+}
+
+func (d stubAgyDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}}, nil
+}
+
+func TestRunSurfacesStderrOnEmptyExitZero(t *testing.T) {
+	// Case A: Empty stdout + non-empty stderr on exit 0 surfaces stderr in ErrorMessage.
+	resA := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_a",
+		DispatchID:  "disp_stderr_a",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo "jetski: permission denied" >&2; echo "check settings.json" >&2; exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resA.ExecStatus != protocol.ExecCompleted || !resA.HasExitCode || resA.ExitCode != 0 ||
+		resA.LastMessage != "" || resA.ErrorMessage != "jetski: permission denied\ncheck settings.json" {
+		t.Fatalf("expected stderr surfaced on empty exit-0 run, got %+v", resA)
+	}
+
+	// Case B: Oversized UTF-8 stderr on empty exit-0 run is truncated cleanly.
+	resB := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_b",
+		DispatchID:  "disp_stderr_b",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `python3 -c 'import sys; sys.stderr.write("错"*2000 + "\n")'; exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resB.ExecStatus != protocol.ExecCompleted || resB.LastMessage != "" ||
+		!utf8.ValidString(resB.ErrorMessage) || !strings.Contains(resB.ErrorMessage, "truncated at 4 KiB") {
+		t.Fatalf("expected valid UTF-8 truncated stderr on empty exit-0 run, got %+v", resB)
+	}
+
+	// Case C: Benign stderr is ignored when final message is present.
+	resC := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_c",
+		DispatchID:  "disp_stderr_c",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo "benign warning" >&2; echo MSG; echo TURN_DONE; exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resC.ExecStatus != protocol.ExecCompleted || resC.ErrorMessage != "" || !strings.Contains(resC.LastMessage, "All checks passed.") {
+		t.Fatalf("expected benign stderr ignored when LastMessage is present, got %+v", resC)
+	}
+
+	// Case D: Whitespace-only stderr on empty exit-0 run keeps ErrorMessage empty.
+	resD := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_d",
+		DispatchID:  "disp_stderr_d",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `printf "   \n\t\n" >&2; exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resD.ExecStatus != protocol.ExecCompleted || resD.ErrorMessage != "" {
+		t.Fatalf("expected blank stderr ignored, got %+v", resD)
+	}
+
+	// Case E: Empty EventError on exit 0 falls back to stderr before generic fallback.
+	resE := Run(context.Background(), RunParams{
+		TaskID:      "task_stderr_e",
+		DispatchID:  "disp_stderr_e",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo ERR_EMPTY; echo "stderr root cause" >&2; exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resE.ExecStatus != protocol.ExecCrashed || resE.ErrorMessage != "stderr root cause" {
+		t.Fatalf("expected empty EventError to fall back to stderr, got %+v", resE)
+	}
+}
+
+func TestRunAgyDeniedActionsSettlesAsCrashed(t *testing.T) {
+	var boundSession string
+	res := Run(context.Background(), RunParams{
+		TaskID:      "task_agy_denied",
+		DispatchID:  "disp_agy_denied",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubAgyDriver{
+			script: `printf '%s\n' '{"event":"init","conversation_id":"conv-denied"}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-denied","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
+printf '%s\n' 'jetski: no output produced — a tool required the "read_file" permission' >&2
+exit 0`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+		OnSessionBound: func(sessionID string) {
+			boundSession = sessionID
+		},
+	})
+	if res.ExecStatus != protocol.ExecCrashed || !res.HasExitCode || res.ExitCode != 0 || res.LastMessage != "" ||
+		boundSession != "conv-denied" ||
+		!strings.Contains(res.ErrorMessage, "read_file") || !strings.Contains(res.ErrorMessage, "ReadFile") {
+		t.Fatalf("expected agy denied_actions run to settle as ExecCrashed with action names, bound=%q res=%+v", boundSession, res)
 	}
 }
