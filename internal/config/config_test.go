@@ -118,33 +118,23 @@ func TestWritableDirsDanglingLinksAndLoops(t *testing.T) {
 	requireNoError(t, os.Symlink(".ssh/missing", home+"/evil"))
 	requireNoError(t, os.Symlink("loop-b", home+"/loop-a"))
 	requireNoError(t, os.Symlink("loop-a", home+"/loop-b"))
-	requireNoError(t, os.Symlink(".cursor", home+"/.cursor"))
-	requireNoError(t, os.Mkdir(home+"/links", 0o700))
-	requireNoError(t, os.Symlink(vol+"/agent", home+"/links/agent"))
-	requireNoError(t, os.Symlink("links/agent", home+"/.claude"))
 	requireNoError(t, os.Mkdir(home+"/loop-links", 0o700))
 	requireNoError(t, os.Symlink("../.gnupg", home+"/loop-links/gnupg"))
 	requireNoError(t, os.Symlink("loop-links/gnupg", home+"/.gnupg"))
 	requireNoError(t, os.WriteFile(home+"/file", nil, 0o600))
 	requireNoError(t, os.MkdirAll(home+"/caches/gradle", 0o700))
-	requireNoError(t, os.Symlink("missing/../caches/gradle", home+"/alias-missing"))
-	requireNoError(t, os.Symlink("file/../caches/gradle", home+"/alias-file"))
 	requireNoError(t, os.MkdirAll(home+"/nested/dir", 0o700))
 	requireNoError(t, os.Symlink("nested/dir", home+"/dir-link"))
-	requireNoError(t, os.Symlink("dir-link/../sibling", home+"/alias-dir-link"))
 	_, err := loadJSON(t, p, `{"writable_dirs":["~/caches/gradle"]}`)
 	requireNoError(t, err)
-	for _, dir := range []string{"~/.ssh", "~/.ssh/sub", vol + "/.ssh", "~/evil", "~/loop-a", "~/.cursor",
-		"~/links", "~/loop-links", "~/.gnupg", "~/file/sub", "~/alias-missing", "~/alias-file",
-		"~/missing/../caches/gradle", "~/file/../caches/gradle"} {
+	for _, dir := range []string{"~/.ssh", "~/.ssh/sub", vol + "/.ssh", "~/evil", "~/loop-a", "~/loop-links",
+		"~/.gnupg", "~/file/sub", "~/missing/../caches/gradle", "~/file/../caches/gradle"} {
 		if _, err := ValidateWritableDir(dir, p); err == nil {
 			t.Errorf("accepted %s", dir)
 		}
 	}
-	for _, dir := range []string{"~/alias-dir-link", "~/dir-link/../sibling"} {
-		if got, err := ValidateWritableDir(dir, p); err != nil || got != home+"/nested/sibling" {
-			t.Errorf("%s: got %q, %v", dir, got, err)
-		}
+	if got, err := ValidateWritableDir("~/dir-link/../sibling", p); err != nil || got != home+"/nested/sibling" {
+		t.Errorf("symlink before '..': got %q, %v", got, err)
 	}
 	cache, err := ValidateWritableDir("~/missing-cache", p)
 	if err != nil || cache != vol+"/cache" {

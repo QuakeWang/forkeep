@@ -695,7 +695,13 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	}
 	_, wantSandbox, err := e.continuationPolicy(task.Mode, prev.SandboxPolicy, promoteEdit)
 	if err != nil {
-		return protocol.SpawnResponse{}, err
+		// A concurrent --promote-edit may have committed between reading task and prev.
+		if fresh, gerr := e.store.GetTask(ctx, task.ID); gerr == nil {
+			_, wantSandbox, err = e.continuationPolicy(fresh.Mode, prev.SandboxPolicy, promoteEdit)
+		}
+		if err != nil {
+			return protocol.SpawnResponse{}, err
+		}
 	}
 	resumeID := ""
 	if kind == protocol.DispatchFollowup {
