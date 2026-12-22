@@ -181,11 +181,12 @@ type ModelInfo struct {
 }
 
 type HealthReport struct {
-	AgentID   string `json:"agent_id"`
-	Installed bool   `json:"installed"`
-	Binary    string `json:"binary,omitempty"`
-	Version   string `json:"version,omitempty"`
-	Note      string `json:"note,omitempty"`
+	AgentID    string `json:"agent_id"`
+	Installed  bool   `json:"installed"`
+	Binary     string `json:"binary,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Note       string `json:"note,omitempty"`
+	DisableMCP *bool  `json:"disable_mcp,omitempty"`
 }
 
 // RPC Requests and Responses
@@ -379,13 +380,20 @@ type ModelsResponse struct {
 	Warnings []string           `json:"warnings,omitempty"`
 }
 
+type WritableDirReport struct {
+	Path   string `json:"path"`
+	Status string `json:"status"` // "ok" | "missing" | "invalid"
+	Note   string `json:"note,omitempty"`
+}
+
 type DoctorResponse struct {
-	DaemonRunning bool           `json:"daemon_running"`
-	DaemonPID     int            `json:"daemon_pid,omitempty"`
-	DataDir       string         `json:"data_dir"`
-	DBPath        string         `json:"db_path"`
-	SocketPath    string         `json:"socket_path"`
-	Agents        []HealthReport `json:"agents"`
+	DaemonRunning bool                `json:"daemon_running"`
+	DaemonPID     int                 `json:"daemon_pid,omitempty"`
+	DataDir       string              `json:"data_dir"`
+	DBPath        string              `json:"db_path"`
+	SocketPath    string              `json:"socket_path"`
+	Agents        []HealthReport      `json:"agents"`
+	WritableDirs  []WritableDirReport `json:"writable_dirs,omitempty"`
 }
 
 type GCRequest struct {

@@ -344,6 +344,37 @@ func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort strin
 	}, nil
 }
 
+func (e *Engine) runtimeWritableDirs(drv driver.Driver, sandbox protocol.SandboxPolicy) ([]string, error) {
+	if sandbox != protocol.SandboxWorkspaceWrite || !driver.SupportsWritableDirs(drv) || len(e.cfg.WritableDirs) == 0 {
+		return nil, nil
+	}
+	dirs, err := config.FilterRuntimeWritableDirs(e.cfg.WritableDirs, e.paths)
+	if err != nil {
+		return nil, &protocol.ErrorBody{
+			Code: "invalid_writable_dir", Message: err.Error(),
+			NextSteps: []string{"Inspect writable_dirs in ~/.forkeep/config.json and run `forkeep doctor`."},
+		}
+	}
+	return dirs, nil
+}
+
+func (e *Engine) prepareLaunchSpec(ctx context.Context, drv driver.Driver, workDir string, sandbox protocol.SandboxPolicy, resumeSessionID string) (driver.LaunchSpec, error) {
+	spec := driver.LaunchSpec{WorkDir: workDir, Sandbox: sandbox, ResumeSessionID: resumeSessionID}
+	var err error
+	if prep, ok := drv.(driver.LaunchPreparer); ok {
+		spec, err = prep.PrepareLaunch(ctx, spec)
+		if err != nil {
+			var body *protocol.ErrorBody
+			if errors.As(err, &body) {
+				return driver.LaunchSpec{}, body
+			}
+			return driver.LaunchSpec{}, &protocol.ErrorBody{Code: "launch_prepare_failed", Message: err.Error()}
+		}
+	}
+	spec.WritableDirs, err = e.runtimeWritableDirs(drv, sandbox)
+	return spec, err
+}
+
 func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol.SpawnResponse, error) {
 	depth := 0
 	if req.CallerDepth != nil {
@@ -515,6 +546,14 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		}
 	}
 
+	launchSpec, err := e.prepareLaunchSpec(ctx, drv, worktreePath, sandbox, "")
+	if err != nil {
+		if branchName != "" {
+			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
+		}
+		return protocol.SpawnResponse{}, err
+	}
+
 	now := time.Now().Unix()
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -533,7 +572,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	}
 	disp.Kind, disp.SeqNo, disp.Depth, disp.SandboxPolicy = protocol.DispatchInitial, 1, depth, sandbox
 	e.lifecycle.Lock()
-	resp, err := e.startDispatchLocked(ctx, drv, task, disp, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
+	resp, err := e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
 	if req.Reuse && isErrorCode(err, "task_name_exists") {
 		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
 		e.lifecycle.Unlock()
@@ -583,6 +622,24 @@ func (e *Engine) Retry(ctx context.Context, req protocol.RetryRequest) (protocol
 
 const retryBreakerThreshold = 3
 
+func checkTaskWorkspace(path string) error {
+	if st, err := os.Stat(path); err != nil || !st.IsDir() {
+		return &protocol.ErrorBody{
+			Code:    "invalid_cwd",
+			Message: fmt.Sprintf("Task workspace %s is missing or no longer a directory.", path),
+		}
+	}
+	return nil
+}
+
+func (e *Engine) continuationPolicy(mode protocol.TaskMode, sandbox protocol.SandboxPolicy, promoteEdit bool) (protocol.TaskMode, protocol.SandboxPolicy, error) {
+	if promoteEdit && mode == protocol.ModeReadonly {
+		return protocol.ModeEdit, protocol.SandboxWorkspaceWrite, nil
+	}
+	resolved, err := e.resolveSandbox(mode, sandbox)
+	return mode, resolved, err
+}
+
 func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
 	flagName := "--spec-file"
 	if kind == protocol.DispatchFollowup && reuseReq == nil {
@@ -616,18 +673,35 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		agent = task.SessionAgentID
 	}
 	model, effort := req.Model, req.Effort
-	if prev, perr := e.store.LatestDispatch(ctx, task.ID); perr == nil && strings.EqualFold(agent, prev.AgentID) {
-		if model == "" {
-			model = prev.ResolvedModel
-			if effort == "" {
-				effort = prev.ResolvedEffort
-			}
+	prev, err := e.store.LatestDispatch(ctx, task.ID)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if strings.EqualFold(agent, prev.AgentID) && model == "" {
+		model = prev.ResolvedModel
+		if effort == "" {
+			effort = prev.ResolvedEffort
 		}
 	}
 	expectedActiveID := task.ActiveDispatchID
 	expectedSessionID := task.ProviderSessionID
 	// Resolve binary & model outside lifecycle.Lock so network catalog probes never block other operations.
 	drv, disp, err := e.prepareDispatch(ctx, agent, model, effort)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if err := checkTaskWorkspace(task.WorktreePath); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	_, wantSandbox, err := e.continuationPolicy(task.Mode, prev.SandboxPolicy, promoteEdit)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	resumeID := ""
+	if kind == protocol.DispatchFollowup {
+		resumeID = expectedSessionID
+	}
+	launchSpec, err := e.prepareLaunchSpec(ctx, drv, task.WorktreePath, wantSandbox, resumeID)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -683,17 +757,22 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if kind == protocol.DispatchFollowup && task.ProviderSessionID == "" {
 		return protocol.SpawnResponse{}, noResumableSessionErr(task)
 	}
-	if st, serr := os.Stat(task.WorktreePath); serr != nil || !st.IsDir() {
-		return protocol.SpawnResponse{}, &protocol.ErrorBody{
-			Code:    "invalid_cwd",
-			Message: fmt.Sprintf("Task workspace %s is missing or no longer a directory.", task.WorktreePath),
+	if err := checkTaskWorkspace(task.WorktreePath); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	targetMode, sandbox, err := e.continuationPolicy(task.Mode, previous.SandboxPolicy, promoteEdit)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	promoted := targetMode != task.Mode
+	// Another turn may have promoted the task while launch preparation ran.
+	if wantSandbox != sandbox {
+		launchSpec.WritableDirs, err = e.runtimeWritableDirs(drv, sandbox)
+		if err != nil {
+			return protocol.SpawnResponse{}, err
 		}
 	}
-	targetMode := task.Mode
-	if promoteEdit && task.Mode == protocol.ModeReadonly {
-		targetMode = protocol.ModeEdit
-	}
-	if targetMode == protocol.ModeEdit && ((promoteEdit && task.Mode == protocol.ModeReadonly) || task.BaseCommit != "") {
+	if targetMode == protocol.ModeEdit && (promoted || task.BaseCommit != "") {
 		info, ierr := workspace.InspectRepo(ctx, task.WorktreePath)
 		if ierr != nil {
 			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: ierr.Error()}
@@ -708,7 +787,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		}
 		if !sameRepo {
 			msg := fmt.Sprintf("Workspace %s is no longer the original git repository; refusing in-place edit.", task.WorktreePath)
-			if promoteEdit && task.Mode == protocol.ModeReadonly {
+			if promoted {
 				msg = "Promoting a readonly task to edit requires a git repository."
 			}
 			return protocol.SpawnResponse{}, &protocol.ErrorBody{
@@ -766,18 +845,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		interrupted = true
 	}
 
-	promoted := false
-	requestedSandbox := previous.SandboxPolicy
-	if promoteEdit && task.Mode == protocol.ModeReadonly {
-		task.Mode = protocol.ModeEdit
-		requestedSandbox = protocol.SandboxWorkspaceWrite
-		promoted = true
-	}
-
-	sandbox, err := e.resolveSandbox(task.Mode, requestedSandbox)
-	if err != nil {
-		return protocol.SpawnResponse{}, err
-	}
+	task.Mode = targetMode
 	disp.Depth, disp.Kind, disp.SandboxPolicy = previous.Depth, kind, sandbox
 	var delta string
 	var warnings []string
@@ -804,10 +872,10 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		delta = sharedWorkspaceNotice + "\n" + delta
 		warnings = append(warnings, sharedWorkspaceWarning)
 	}
-	return e.startDispatchLocked(ctx, drv, task, disp, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
+	return e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
 }
 
-func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, body, delta string, warnings []string, wallSec, idleSec int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
+func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec, idleSec int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
 	disp.TaskID = task.ID
 	disp.StartedAt = time.Now().Unix()
 	disp.LastActivityAt = disp.StartedAt
@@ -832,8 +900,8 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	if err != nil {
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
 	}
-	prompt := supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
-	e.launchBackground(drv, task, disp, prompt, wallSec, idleSec)
+	launchSpec.Prompt = supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
+	e.launchBackground(drv, task, disp, launchSpec, wallSec, idleSec)
 	return protocol.SpawnResponse{
 		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID, ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort,
 		SandboxPolicy: disp.SandboxPolicy, WorktreePath: task.WorktreePath, BranchName: task.BranchName, ExecStatus: disp.ExecStatus, Warnings: warnings,
@@ -841,7 +909,13 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	}, nil
 }
 
-func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, prompt string, wallSec, idleSec int) {
+func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec, idleSec int) {
+	launchSpec.WorkDir = task.WorktreePath
+	launchSpec.Model = disp.ResolvedModel
+	launchSpec.Effort = disp.ResolvedEffort
+	launchSpec.Sandbox = disp.SandboxPolicy
+	launchSpec.ResumeSessionID = disp.ProviderSessionID
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	ap := &activeProcess{cancel: cancel, done: make(chan struct{})}
 	ap.lastActivityAt.Store(disp.StartedAt)
@@ -874,14 +948,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			ArtifactDir: disp.ArtifactDir,
 			WorkDir:     task.WorktreePath,
 			Driver:      drv,
-			LaunchSpec: driver.LaunchSpec{
-				WorkDir:         task.WorktreePath,
-				Prompt:          prompt,
-				Model:           disp.ResolvedModel,
-				Effort:          disp.ResolvedEffort,
-				Sandbox:         disp.SandboxPolicy,
-				ResumeSessionID: disp.ProviderSessionID,
-			},
+			LaunchSpec:  launchSpec,
 			WallTimeout: time.Duration(wallSec) * time.Second,
 			IdleTimeout: time.Duration(idleSec) * time.Second,
 			OnStarted: func(pid, pgid int) {

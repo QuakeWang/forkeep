@@ -1,25 +1,48 @@
 package config
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // Config is loaded from ~/.forkeep/config.json and is read-only to agents.
 type Config struct {
-	MaxDepth              int  `json:"max_depth"`
-	WallTimeoutSec        int  `json:"wall_timeout_sec"`
-	IdleTimeoutSec        int  `json:"idle_timeout_sec"`
-	DefaultWaitBudgetSec  int  `json:"default_wait_budget_sec"`
-	DaemonIdleShutdownSec int  `json:"daemon_idle_shutdown_sec"`
-	WorktreeTTLHours      int  `json:"worktree_ttl_hours"`
-	ModelCacheTTLSec      int  `json:"model_cache_ttl_sec"`
-	AllowFullAccess       bool `json:"allow_full_access"`
+	MaxDepth              int          `json:"max_depth"`
+	WallTimeoutSec        int          `json:"wall_timeout_sec"`
+	IdleTimeoutSec        int          `json:"idle_timeout_sec"`
+	DefaultWaitBudgetSec  int          `json:"default_wait_budget_sec"`
+	DaemonIdleShutdownSec int          `json:"daemon_idle_shutdown_sec"`
+	WorktreeTTLHours      int          `json:"worktree_ttl_hours"`
+	ModelCacheTTLSec      int          `json:"model_cache_ttl_sec"`
+	AllowFullAccess       bool         `json:"allow_full_access"`
+	WritableDirs          []string     `json:"writable_dirs,omitempty"`
+	Agents                AgentsConfig `json:"agents,omitempty"`
+}
+
+type AgentsConfig struct {
+	Codex  AgentConfig `json:"codex"`
+	Agy    AgentConfig `json:"agy"`
+	Claude AgentConfig `json:"claude"`
+	Cursor AgentConfig `json:"cursor"`
+}
+
+type AgentConfig struct {
+	Binary     string `json:"binary,omitempty"`
+	DisableMCP *bool  `json:"disable_mcp,omitempty"`
+}
+
+func (c Config) CodexDisableMCP() bool {
+	v := c.Agents.Codex.DisableMCP
+	return v == nil || *v
 }
 
 type Paths struct {
@@ -100,9 +123,45 @@ func Load(p Paths) (Config, error) {
 		}
 		return cfg, err
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return cfg, err
 	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return cfg, errors.New("unexpected trailing data after config")
+	}
+	for _, entry := range []struct {
+		id    string
+		agent *AgentConfig
+	}{
+		{"codex", &cfg.Agents.Codex},
+		{"agy", &cfg.Agents.Agy},
+		{"claude", &cfg.Agents.Claude},
+		{"cursor", &cfg.Agents.Cursor},
+	} {
+		a := entry.agent
+		if entry.id != "codex" && a.DisableMCP != nil && *a.DisableMCP {
+			return cfg, fmt.Errorf("agents.%s.disable_mcp is not supported yet", entry.id)
+		}
+		binary, err := normalizePath(a.Binary, true)
+		if err != nil {
+			return cfg, fmt.Errorf("agents.%s.binary: %w", entry.id, err)
+		}
+		a.Binary = binary
+	}
+	var dirs []string
+	for i, rawDir := range cfg.WritableDirs {
+		dir, err := ValidateWritableDir(rawDir, p)
+		if err != nil {
+			return cfg, fmt.Errorf("writable_dirs[%d]: %w", i, err)
+		}
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	cfg.WritableDirs = dirs
 	if cfg.MaxDepth < 1 {
 		cfg.MaxDepth = 2
 	}
@@ -119,4 +178,28 @@ func Load(p Paths) (Config, error) {
 		cfg.ModelCacheTTLSec = 3600
 	}
 	return cfg, nil
+}
+
+func normalizePath(raw string, allowCommand bool) (string, error) {
+	if strings.ContainsFunc(raw, func(r rune) bool { return r <= 0x1f || r == 0x7f }) {
+		return "", errors.New("control characters are not allowed")
+	}
+	path := strings.TrimSpace(raw)
+	if strings.HasPrefix(path, "~") {
+		if !strings.HasPrefix(path, "~/") {
+			return "", errors.New("only ~/ is supported for home directory expansion")
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	if allowCommand && !strings.ContainsRune(path, filepath.Separator) {
+		return path, nil
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("expected an absolute path or ~/ path, got %q", path)
+	}
+	return filepath.Clean(path), nil
 }

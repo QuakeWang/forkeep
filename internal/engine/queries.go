@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/QuakeWang/forkeep/internal/catalog"
+	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
 	"github.com/QuakeWang/forkeep/internal/workspace"
@@ -373,7 +374,17 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 	drivers := e.registry.All()
 	agents := make([]protocol.HealthReport, 0, len(drivers))
 	for _, d := range drivers {
-		agents = append(agents, d.ProbeHealth(ctx))
+		report := d.ProbeHealth(ctx)
+		if d.ID() == "codex" {
+			disableMCP := e.cfg.CodexDisableMCP()
+			report.DisableMCP = &disableMCP
+		}
+		agents = append(agents, report)
+	}
+	var dirs []protocol.WritableDirReport
+	for _, dir := range e.cfg.WritableDirs {
+		status, note := config.InspectWritableDir(dir, e.paths)
+		dirs = append(dirs, protocol.WritableDirReport{Path: dir, Status: status, Note: note})
 	}
 	return protocol.DoctorResponse{
 		DaemonRunning: true,
@@ -382,6 +393,7 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 		DBPath:        e.paths.DBPath,
 		SocketPath:    e.paths.SocketPath,
 		Agents:        agents,
+		WritableDirs:  dirs,
 	}
 }
 

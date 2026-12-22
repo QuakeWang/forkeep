@@ -1,11 +1,182 @@
 package driver
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
+
+func fakeBinary(t *testing.T, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test agent's binary")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDriverBinaryOverrides(t *testing.T) {
+	path := fakeBinary(t, `
+case "$*" in
+  --version) echo warning >&2; printf '\n  test version  \nextra\n' ;;
+  models) printf 'agy-model\tTest model\n' ;;
+  "-c approval_policy=never -c features.plugins=false -c features.apps=false app-server")
+    read -r init; echo '{"id":1,"result":{}}'
+    read -r ready; read -r list; echo '{"id":2,"result":{"data":[{"id":"codex-model"}]}}' ;;
+  *) exit 3 ;;
+esac`)
+	ctx := context.Background()
+	quoted := "'" + filepath.Dir(path) + `/test agent'\''s binary' `
+	for _, d := range []Driver{CodexDriver{Binary: path}, AgyDriver{Binary: path}, ClaudeDriver{Binary: path}, CursorDriver{Binary: path}} {
+		for _, session := range []string{"", "s1"} {
+			cmd, err := d.BuildCommand(LaunchSpec{Sandbox: protocol.SandboxWorkspaceWrite, ResumeSessionID: session})
+			if err != nil || cmd.Binary != path || d.BinaryName() != path {
+				t.Fatalf("%s session %q: %+v, %v", d.ID(), session, cmd, err)
+			}
+		}
+		if got := d.ResumeHint("s1", ""); !strings.HasPrefix(got, quoted) {
+			t.Errorf("%s hint = %q", d.ID(), got)
+		}
+		if rep := d.ProbeHealth(ctx); !rep.Installed || rep.Binary != path || rep.Version != "test version" || rep.Note != "" {
+			t.Errorf("%s health: %+v", d.ID(), rep)
+		}
+		if models, err := d.ListModels(ctx); err != nil || len(models) == 0 || models[0].AgentID != d.ID() {
+			t.Errorf("%s models: %+v, %v", d.ID(), models, err)
+		}
+	}
+}
+
+func TestProbeBinaryVersionFailure(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	if r := probeBinaryVersion(context.Background(), "test", missing); r.Installed || !strings.Contains(r.Note, missing) {
+		t.Fatalf("missing binary: %+v", r)
+	}
+	path := fakeBinary(t, `echo ignored; printf '\nfailed\nmore\n' >&2; exit 2`)
+	if r := probeBinaryVersion(context.Background(), "test", path); r.Installed || r.Binary != path || r.Version != "" || r.Note != "failed" {
+		t.Fatalf("failed probe: %+v", r)
+	}
+}
+
+func TestProbeCancellationClosesChildPipes(t *testing.T) {
+	d := CodexDriver{Binary: fakeBinary(t, "sleep 10 & wait")}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := d.ListModels(ctx); err != context.DeadlineExceeded || time.Since(start) > 3*time.Second {
+		t.Fatalf("expected prompt model probe timeout, got %v after %s", err, time.Since(start))
+	}
+}
+
+func TestCodexPreparedCommands(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EXPECTED_DIR", dir)
+	t.Setenv("GIT_DIR", "/wrong/repo")
+	d := CodexDriver{DisableMCP: true, Binary: fakeBinary(t, `
+[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] || exit 1
+[ "$*" = "-c features.plugins=false -c features.apps=false mcp list --json" ] || exit 2
+printf '%s\n' '[{"name":"foo.bar","env":{"key":"secret"}},{"name":"a\\b"},{"name":"a\"b"},{"name":"foo-bar"},{"name":"foo.bar"}]'`)}
+	spec, err := d.PrepareLaunch(context.Background(), LaunchSpec{WorkDir: dir, WritableDirs: []string{"/one", "/two words"}})
+	if err != nil || spec.MCPPolicy == nil || !slices.Equal(spec.MCPPolicy.DisabledServers, []string{`a"b`, `a\b`, "foo-bar", "foo.bar"}) {
+		t.Fatalf("prepare: %+v, %v", spec.MCPPolicy, err)
+	}
+	const override = `mcp_servers={"a\"b"={enabled=false},"a\\b"={enabled=false},"foo-bar"={enabled=false},"foo.bar"={enabled=false}}`
+	mcp := []string{"-c", "features.plugins=false", "-c", "features.apps=false", "-c", override}
+	fresh := []string{"exec", "--json", "--skip-git-repo-check", "-C", dir}
+	resume := []string{"exec", "resume", "--json", "--skip-git-repo-check"}
+	check := func(sandbox protocol.SandboxPolicy, session string, prefix []string, flags ...string) {
+		t.Helper()
+		spec.Sandbox, spec.ResumeSessionID = sandbox, session
+		cmd, err := d.BuildCommand(spec)
+		want := slices.Concat(prefix, flags, mcp)
+		if session != "" {
+			want = append(want, session)
+		}
+		if err != nil || !slices.Equal(cmd.Args, append(want, "-")) {
+			t.Errorf("%s session %q: %q, %v", sandbox, session, cmd.Args, err)
+		}
+	}
+	check(protocol.SandboxReadonly, "", fresh, "-s", "read-only")
+	check(protocol.SandboxFullAccess, "", fresh, "--dangerously-bypass-approvals-and-sandbox")
+	check(protocol.SandboxReadonly, "s1", resume, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
+	check(protocol.SandboxFullAccess, "s1", resume, "--dangerously-bypass-approvals-and-sandbox")
+
+	for _, tc := range []struct {
+		dirs  []string
+		roots string
+	}{
+		{spec.WritableDirs, `["/one","/two words"]`},
+		{[]string{`/a"b\c`}, `["/a\"b\\c"]`},
+		{nil, `[]`},
+	} {
+		spec.WritableDirs = tc.dirs
+		roots := "sandbox_workspace_write.writable_roots=" + tc.roots
+		check(protocol.SandboxWorkspaceWrite, "", fresh, "--approve-for-me", "-c", roots)
+		check(protocol.SandboxWorkspaceWrite, "s1", resume, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`, "-c", roots)
+	}
+	spec.Sandbox, spec.WritableDirs = protocol.SandboxWorkspaceWrite, []string{"/bad\npath"}
+	if _, err := d.BuildCommand(spec); err == nil || !strings.Contains(err.Error(), "invalid writable directory") {
+		t.Fatalf("invalid path: %v", err)
+	}
+}
+
+func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
+	spec := LaunchSpec{Sandbox: protocol.SandboxReadonly}
+	d := CodexDriver{DisableMCP: true, Binary: fakeBinary(t, "echo '[]'")}
+	if _, err := d.BuildCommand(spec); err == nil {
+		t.Fatal("unprepared launch accepted")
+	}
+	prepared, probeErr := d.PrepareLaunch(context.Background(), spec)
+	cmd, err := d.BuildCommand(prepared)
+	want := []string{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-c", "features.plugins=false", "-c", "features.apps=false", "-"}
+	if probeErr != nil || err != nil || !slices.Equal(cmd.Args, want) {
+		t.Fatalf("empty policy: %q, %v, %v", cmd.Args, probeErr, err)
+	}
+	d = CodexDriver{Binary: filepath.Join(t.TempDir(), "missing")}
+	if got, err := d.PrepareLaunch(context.Background(), spec); err != nil || got.MCPPolicy != nil {
+		t.Fatalf("opt-out: %+v, %v", got, err)
+	}
+}
+
+func TestCodexMCPProbeFailsClosed(t *testing.T) {
+	for _, tc := range []struct{ name, script, hint string }{
+		{"exit", "echo stdout-secret; echo stderr-secret >&2; exit 2", "daemon.log"},
+		{"invalid_json", "echo null", "JSON array"},
+		{"invalid_name", `printf '%s' '[{"name":"secret\u007f"}]'`, "invalid MCP server name"},
+		{"timeout", "sleep 10 & wait", "deadline exceeded"},
+	} {
+		d := CodexDriver{Binary: fakeBinary(t, tc.script), DisableMCP: true}
+		timeout := time.Second
+		if tc.name == "timeout" {
+			timeout = 200 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		_, err := d.PrepareLaunch(ctx, LaunchSpec{})
+		cancel()
+		body, ok := err.(*protocol.ErrorBody)
+		if !ok || body.Code != "mcp_probe_failed" || !strings.Contains(body.Message, tc.hint) ||
+			len(body.NextSteps) == 0 || strings.Contains(body.Error()+strings.Join(body.NextSteps, ""), "secret") {
+			t.Errorf("%s: missing safe probe error or hint", tc.name)
+		}
+	}
+}
+
+func TestAgyWritableDirs(t *testing.T) {
+	for _, sandbox := range []protocol.SandboxPolicy{protocol.SandboxReadonly, protocol.SandboxWorkspaceWrite, protocol.SandboxFullAccess} {
+		spec := LaunchSpec{Sandbox: sandbox, WritableDirs: []string{"/one", "/two words"}}
+		cmd, err := (AgyDriver{}).BuildCommand(spec)
+		i := slices.Index(cmd.Args, "--add-dir")
+		if err != nil || (i >= 0) != (sandbox == protocol.SandboxWorkspaceWrite) ||
+			(i >= 0 && !slices.Equal(cmd.Args[i:], []string{"--add-dir", "/one", "--add-dir", "/two words"})) {
+			t.Errorf("%s: %q, %v", sandbox, cmd.Args, err)
+		}
+	}
+}
 
 func TestCodexCommandAndParsing(t *testing.T) {
 	d := CodexDriver{}

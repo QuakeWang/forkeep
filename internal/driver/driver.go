@@ -1,13 +1,33 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
+
+type MCPPolicy struct {
+	DisabledServers []string
+}
+
+type LaunchPreparer interface {
+	PrepareLaunch(ctx context.Context, spec LaunchSpec) (LaunchSpec, error)
+}
+
+type WritableDirConsumer interface {
+	SupportsWritableDirs() bool
+}
+
+func SupportsWritableDirs(d Driver) bool {
+	c, ok := d.(WritableDirConsumer)
+	return ok && c.SupportsWritableDirs()
+}
 
 type LaunchSpec struct {
 	WorkDir         string
@@ -16,6 +36,8 @@ type LaunchSpec struct {
 	Effort          string
 	Sandbox         protocol.SandboxPolicy
 	ResumeSessionID string
+	WritableDirs    []string
+	MCPPolicy       *MCPPolicy
 }
 
 type CommandSpec struct {
@@ -67,34 +89,57 @@ func (r *Registry) IDs() []string {
 	return out
 }
 
+type probeOutput struct {
+	buf strings.Builder
+}
+
+func (out *probeOutput) Write(p []byte) (int, error) {
+	const limit = 64 << 10
+	// Keep draining the pipe after the cap so the child can finish.
+	out.buf.Write(p[:min(len(p), limit-out.buf.Len())])
+	return len(p), nil
+}
+
+func (out *probeOutput) firstLine() string {
+	line, _, _ := strings.Cut(strings.TrimSpace(out.buf.String()), "\n")
+	return strings.TrimSpace(line)
+}
+
+func probeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
 func probeBinaryVersion(ctx context.Context, agentID, binary string) protocol.HealthReport {
 	path, err := exec.LookPath(binary)
 	if err != nil {
-		return protocol.HealthReport{
-			AgentID:   agentID,
-			Installed: false,
-			Note:      fmt.Sprintf("%s not found in PATH", binary),
-		}
+		return protocol.HealthReport{AgentID: agentID, Note: err.Error()}
 	}
-	cmd := exec.CommandContext(ctx, path, "--version")
-	out, err := cmd.CombinedOutput()
-	ver := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-	rep := protocol.HealthReport{
-		AgentID:   agentID,
-		Installed: true,
-		Binary:    path,
-		Version:   ver,
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := probeCommand(ctx, path, "--version")
+	var stdout, stderr probeOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	rep := protocol.HealthReport{AgentID: agentID, Binary: path}
+	if err := cmd.Run(); err != nil {
+		rep.Note = fmt.Sprintf("%.256s", cmp.Or(stderr.firstLine(), stdout.firstLine(), err.Error()))
+		return rep
 	}
-	if err != nil && ver == "" {
-		rep.Note = err.Error()
-	}
+	rep.Installed = true
+	rep.Version = stdout.firstLine()
 	return rep
 }
 
-func formatResumeHint(workDir, resumeCmd string) string {
-	if resumeCmd == "" {
+func formatResumeHint(workDir, binary, flag, sessionID string) string {
+	if sessionID == "" {
 		return ""
 	}
+	resumeCmd := shellQuote(binary) + " " + flag + " " + shellQuote(sessionID)
 	if workDir == "" {
 		return resumeCmd
 	}

@@ -521,10 +521,26 @@ func (c *command) printDoctor(resp protocol.DoctorResponse) {
 	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\nDataDir: %s\nSocket: %s\n\nAgents:\n", resp.DaemonPID, resp.DataDir, resp.SocketPath)
 	for _, a := range resp.Agents {
 		if a.Installed {
-			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)\n", a.AgentID, a.Version, a.Binary)
+			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)", a.AgentID, a.Version, a.Binary)
+		} else if a.Binary != "" {
+			fmt.Fprintf(c.stdout, "  %-8s FAILED   %s (%s)", a.AgentID, a.Note, a.Binary)
 		} else {
-			fmt.Fprintf(c.stdout, "  %-8s MISSING  %s\n", a.AgentID, a.Note)
+			fmt.Fprintf(c.stdout, "  %-8s MISSING  %s", a.AgentID, a.Note)
 		}
+		if a.DisableMCP != nil {
+			fmt.Fprintf(c.stdout, " disable_mcp=%t", *a.DisableMCP)
+		}
+		fmt.Fprintln(c.stdout)
+	}
+	if len(resp.WritableDirs) > 0 {
+		fmt.Fprintln(c.stdout, "\nWritable directories:")
+	}
+	for _, dir := range resp.WritableDirs {
+		fmt.Fprintf(c.stdout, "  %-8s %s", strings.ToUpper(dir.Status), dir.Path)
+		if dir.Note != "" {
+			fmt.Fprintf(c.stdout, " (%s)", dir.Note)
+		}
+		fmt.Fprintln(c.stdout)
 	}
 }
 
@@ -674,6 +690,13 @@ func (c *command) daemon(paths config.Paths) int {
 		}
 		return c.output(map[string]any{"stopped": true}, "forkeepd stopped.\n")
 	case "restart":
+		if _, err := config.Load(paths); err != nil {
+			return c.fail(&protocol.ErrorBody{
+				Code:      "invalid_config",
+				Message:   fmt.Sprintf("Invalid config %s: %v", paths.ConfigPath, err),
+				NextSteps: []string{"Fix " + paths.ConfigPath + " before running `forkeep daemon restart`."},
+			})
+		}
 		if _, err := c.stopDaemon(ctx, paths, *force); err != nil {
 			return c.fail(err)
 		}

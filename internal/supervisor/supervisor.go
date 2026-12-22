@@ -155,6 +155,13 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		closeWritePipes()
 		return RunResult{ExecStatus: protocol.ExecStopped, ErrorMessage: "stopped"}
 	}
+	disableMCP := p.LaunchSpec.MCPPolicy != nil
+	disabledMCPCount := 0
+	if disableMCP {
+		disabledMCPCount = len(p.LaunchSpec.MCPPolicy.DisabledServers)
+	}
+	fmt.Fprintf(os.Stderr, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
+		time.Now().UTC().Format(time.RFC3339), p.DispatchID, p.Driver.ID(), binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
 	if err := cmd.Start(); err != nil {
 		closeWritePipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}

@@ -3,6 +3,7 @@ package driver
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,23 +14,23 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
-type AgyDriver struct{}
+type AgyDriver struct {
+	Binary string
+}
 
-func (AgyDriver) ID() string         { return "agy" }
-func (AgyDriver) BinaryName() string { return "agy" }
+func (AgyDriver) ID() string                 { return "agy" }
+func (d AgyDriver) BinaryName() string       { return cmp.Or(d.Binary, d.ID()) }
+func (AgyDriver) SupportsWritableDirs() bool { return true }
 
 func (d AgyDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
 }
 
-func (AgyDriver) ResumeHint(sessionID, workDir string) string {
-	if sessionID == "" {
-		return ""
-	}
-	return formatResumeHint(workDir, "agy -r "+shellQuote(sessionID))
+func (d AgyDriver) ResumeHint(sessionID, workDir string) string {
+	return formatResumeHint(workDir, d.BinaryName(), "-r", sessionID)
 }
 
-func (AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+func (d AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	// agy -p takes the prompt directly via argv (no shell interpolation via os/exec).
 	args := []string{"-p", spec.Prompt, "--output-format", "stream-json"}
 	if spec.ResumeSessionID != "" {
@@ -46,12 +47,15 @@ func (AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 		args = append(args, "--mode", "plan", "--sandbox")
 	case protocol.SandboxWorkspaceWrite:
 		args = append(args, "--mode", "accept-edits", "--sandbox")
+		for _, dir := range spec.WritableDirs {
+			args = append(args, "--add-dir", dir)
+		}
 	case protocol.SandboxFullAccess:
 		args = append(args, "--dangerously-skip-permissions")
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
 	}
-	return CommandSpec{Binary: "agy", Args: args}, nil
+	return CommandSpec{Binary: d.BinaryName(), Args: args}, nil
 }
 
 func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
@@ -168,7 +172,7 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, path, "models")
+	cmd := probeCommand(ctx, path, "models")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

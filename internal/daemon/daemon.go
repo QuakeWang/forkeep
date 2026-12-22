@@ -65,10 +65,10 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	defer st.Close()
 
 	reg := driver.NewRegistry(
-		driver.CodexDriver{},
-		driver.AgyDriver{},
-		driver.ClaudeDriver{},
-		driver.CursorDriver{},
+		driver.CodexDriver{Binary: cfg.Agents.Codex.Binary, DisableMCP: cfg.CodexDisableMCP()},
+		driver.AgyDriver{Binary: cfg.Agents.Agy.Binary},
+		driver.ClaudeDriver{Binary: cfg.Agents.Claude.Binary},
+		driver.CursorDriver{Binary: cfg.Agents.Cursor.Binary},
 	)
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
@@ -477,6 +477,13 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 	// Double-check after acquiring lock in case another CLI started it concurrently.
 	if _, err := c.Health(ctx); err == nil {
 		return nil
+	}
+	if _, err := config.Load(c.paths); err != nil {
+		return &protocol.ErrorBody{
+			Code:      "invalid_config",
+			Message:   fmt.Sprintf("Invalid config %s: %v", c.paths.ConfigPath, err),
+			NextSteps: []string{"Fix " + c.paths.ConfigPath + " and retry."},
+		}
 	}
 
 	exe, err := os.Executable()

@@ -18,6 +18,18 @@ import (
 	"github.com/QuakeWang/forkeep/internal/skill"
 )
 
+func TestPrintDoctorPolicy(t *testing.T) {
+	var out bytes.Buffer
+	c := command{stdout: &out}
+	c.printDoctor(protocol.DoctorResponse{
+		Agents:       []protocol.HealthReport{{AgentID: "codex", Installed: true, Binary: "/codex", Version: "v1", DisableMCP: new(bool)}},
+		WritableDirs: []protocol.WritableDirReport{{Path: "/file", Status: "invalid", Note: "not a directory"}},
+	})
+	if !strings.Contains(out.String(), "v1 (/codex) disable_mcp=false") || !strings.Contains(out.String(), "INVALID  /file (not a directory)") {
+		t.Fatalf("unexpected doctor output: %s", &out)
+	}
+}
+
 func TestCLISubcommandHelpAndInstallSkillProtection(t *testing.T) {
 	// Every subcommand --help / -h must print usage to stdout and exit 0.
 	for _, args := range [][]string{
@@ -167,6 +179,46 @@ func TestCLIRejectsConflictingFlagsAndUnexpectedPositionals(t *testing.T) {
 			env.Error == nil || env.Error.Code != "invalid_argument" {
 			t.Fatalf("args=%v exit=%d stdout=%s stderr=%s", args, code, &stdout, &stderr)
 		}
+	}
+}
+
+func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
+	t.Setenv("FORKEEP_HOME", t.TempDir())
+	t.Setenv("FORKEEP_SOCK", "")
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- daemon.Serve(ctx, paths) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	client := daemon.NewClient(paths)
+	before, err := client.Health(ctx)
+	for deadline := time.Now().Add(3 * time.Second); err != nil && time.Now().Before(deadline); {
+		time.Sleep(25 * time.Millisecond)
+		before, err = client.Health(ctx)
+	}
+	if err != nil || before.PID <= 0 {
+		t.Fatalf("daemon did not start: %+v, %v", before, err)
+	}
+	if err := os.WriteFile(paths.ConfigPath, []byte(`{"writable_dir":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"daemon", "restart", "--force", "--json"}, &stdout, &stderr)
+	var env protocol.Envelope
+	if json.Unmarshal(stdout.Bytes(), &env) != nil || code != 1 || env.Error == nil ||
+		env.Error.Code != "invalid_config" || !strings.Contains(env.Error.Message, "writable_dir") {
+		t.Errorf("restart exit=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+	if after, err := client.Health(ctx); err != nil || after.PID != before.PID || after.Status != "ok" {
+		t.Fatalf("daemon changed: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
 
