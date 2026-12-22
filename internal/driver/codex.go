@@ -251,7 +251,12 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := probeCommand(ctx, path, "-c", "approval_policy=never", "-c", "features.plugins=false", "-c", "features.apps=false", "app-server")
+	args := []string{"-c", `approval_policy="never"`}
+	if d.DisableMCP {
+		args = append(args, "-c", "features.plugins=false", "-c", "features.apps=false")
+	}
+	args = append(args, "app-server")
+	cmd := probeCommand(ctx, path, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

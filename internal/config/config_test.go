@@ -51,6 +51,11 @@ func TestLoadConfig(t *testing.T) {
 		cfg.Agents.Agy.Binary != "agy-local" || cfg.Agents.Claude.Binary != "/missing/claude" {
 		t.Fatalf("binary overrides: %+v, %v", cfg.Agents, err)
 	}
+	for _, binary := range []string{".", "..", "/", "/.", "/a/..", "~/", "~/.", "~/bin/..", home, "/usr/bin/"} {
+		if _, err := loadJSON(t, p, fmt.Sprintf(`{"agents":{"codex":{"binary":%q}}}`, binary)); err == nil {
+			t.Errorf("accepted directory as binary: %q", binary)
+		}
+	}
 	for _, raw := range []string{
 		`{"writable_dir":[]}`, `{"agents":{"codex":{"disable_mcps":true}}}`,
 		`{"agents":{"codex":{"disable_mcp":"false"}}}`, `{} garbage`,

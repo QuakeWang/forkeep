@@ -185,17 +185,20 @@ func normalizePath(raw string, allowCommand bool) (string, error) {
 		return "", errors.New("control characters are not allowed")
 	}
 	path := strings.TrimSpace(raw)
+	home, homeErr := os.UserHomeDir()
 	if strings.HasPrefix(path, "~") {
 		if !strings.HasPrefix(path, "~/") {
 			return "", errors.New("only ~/ is supported for home directory expansion")
 		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
+		if homeErr != nil {
+			return "", homeErr
 		}
 		path = home + "/" + path[2:]
 	}
 	if allowCommand && !strings.ContainsRune(path, filepath.Separator) {
+		if path == "." || path == ".." {
+			return "", fmt.Errorf("expected a binary name, got %q", path)
+		}
 		return path, nil
 	}
 	if !filepath.IsAbs(path) {
@@ -205,5 +208,10 @@ func normalizePath(raw string, allowCommand bool) (string, error) {
 		// Resolve symlinks before processing ".." in writable directories.
 		return path, nil
 	}
-	return filepath.Clean(path), nil
+	cleaned := filepath.Clean(path)
+	if strings.HasSuffix(path, string(filepath.Separator)) || cleaned == string(filepath.Separator) ||
+		(home != "" && cleaned == filepath.Clean(home)) {
+		return "", fmt.Errorf("expected a binary path, got directory %q", path)
+	}
+	return cleaned, nil
 }

@@ -28,12 +28,13 @@ func TestDriverBinaryOverrides(t *testing.T) {
 case "$*" in
   --version) echo warning >&2; printf '\n  test version  \nextra\n' ;;
   models) printf 'agy-model\tTest model\n' ;;
-  "-c approval_policy=never -c features.plugins=false -c features.apps=false app-server")
+  "$EXPECTED_CODEX_ARGS")
     read -r init; echo '{"id":1,"result":{}}'
     read -r ready; read -r list; echo '{"id":2,"result":{"data":[{"id":"codex-model"}]}}' ;;
   *) exit 3 ;;
 esac`)
 	ctx := context.Background()
+	t.Setenv("EXPECTED_CODEX_ARGS", `-c approval_policy="never" app-server`)
 	quoted := "'" + filepath.Dir(path) + `/test agent'\''s binary' `
 	for _, d := range []Driver{CodexDriver{Binary: path}, AgyDriver{Binary: path}, ClaudeDriver{Binary: path}, CursorDriver{Binary: path}} {
 		for _, session := range []string{"", "s1"} {
@@ -51,6 +52,10 @@ esac`)
 		if models, err := d.ListModels(ctx); err != nil || len(models) == 0 || models[0].AgentID != d.ID() {
 			t.Errorf("%s models: %+v, %v", d.ID(), models, err)
 		}
+	}
+	t.Setenv("EXPECTED_CODEX_ARGS", `-c approval_policy="never" -c features.plugins=false -c features.apps=false app-server`)
+	if models, err := (CodexDriver{Binary: path, DisableMCP: true}).ListModels(ctx); err != nil || len(models) != 1 || models[0].ID != "codex-model" {
+		t.Errorf("codex models with MCP disabled: %+v, %v", models, err)
 	}
 }
 
