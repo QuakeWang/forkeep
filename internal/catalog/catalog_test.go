@@ -3,7 +3,10 @@ package catalog
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/driver"
@@ -101,5 +104,35 @@ func TestCatalogCacheFallback(t *testing.T) {
 		if err != nil || len(models) != 1 || models[0].ID != "cached" || (len(warnings) > 0) != refresh {
 			t.Fatalf("refresh=%v: models=%v warnings=%v err=%v", refresh, models, warnings, err)
 		}
+	}
+
+	// Partial pagination timeout on refresh must preserve the previously cached full catalog.
+	state := filepath.Join(t.TempDir(), "hang-page2")
+	bin := filepath.Join(t.TempDir(), "fake-codex")
+	script := "#!/bin/sh\n" +
+		`read -r init; echo '{"id":1,"result":{}}'` + "\n" +
+		`read -r ready; read -r list` + "\n" +
+		`echo '{"id":2,"result":{"data":[{"id":"first"}],"nextCursor":"p2"}}'` + "\n" +
+		`read -r next` + "\n" +
+		`if [ -f "` + state + `" ]; then sleep 10 & wait; fi` + "\n" +
+		`echo '{"id":3,"result":{"data":[{"id":"later"}]}}'` + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
+	if models, warnings, err := res.ListModels(ctx, "codex", false); err != nil || len(warnings) != 0 || len(models) != 2 {
+		t.Fatalf("initial paginated fetch: models=%+v warnings=%v err=%v", models, warnings, err)
+	}
+	if err := os.WriteFile(state, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	models, warnings, err := res.ListModels(tctx, "codex", true)
+	if err != nil || len(models) != 2 || len(warnings) == 0 {
+		t.Fatalf("refresh page2 timeout: models=%+v warnings=%v err=%v", models, warnings, err)
+	}
+	if got, err := res.Resolve(ctx, "codex", "later", "", false); err != nil || got.ModelID != "later" {
+		t.Fatalf("cached second-page model lost after partial timeout: %+v, %v", got, err)
 	}
 }

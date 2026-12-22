@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,23 +11,22 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
-type CursorDriver struct{}
+type CursorDriver struct {
+	Binary string
+}
 
-func (CursorDriver) ID() string         { return "cursor" }
-func (CursorDriver) BinaryName() string { return "agent" }
+func (CursorDriver) ID() string           { return "cursor" }
+func (d CursorDriver) BinaryName() string { return cmp.Or(d.Binary, "agent") }
 
 func (d CursorDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
 }
 
-func (CursorDriver) ResumeHint(sessionID, workDir string) string {
-	if sessionID == "" {
-		return ""
-	}
-	return formatResumeHint(workDir, "agent -r "+shellQuote(sessionID))
+func (d CursorDriver) ResumeHint(sessionID, workDir string) string {
+	return formatResumeHint(workDir, d.BinaryName(), "-r", sessionID)
 }
 
-func (CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+func (d CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	args := []string{"-p", "--output-format", "streaming-json"}
 	if spec.WorkDir != "" {
 		args = append(args, "--cwd", spec.WorkDir)
@@ -45,7 +45,7 @@ func (CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
 	}
-	return CommandSpec{Binary: "agent", Args: args, Stdin: spec.Prompt}, nil
+	return CommandSpec{Binary: d.BinaryName(), Args: args, Stdin: spec.Prompt}, nil
 }
 
 func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {

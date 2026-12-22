@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -121,6 +122,192 @@ func waitBound(t *testing.T, eng *Engine, taskID string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for session binding on %s", taskID)
+}
+
+type preparingDriver struct {
+	fakeDriver
+	prepare func(driver.LaunchSpec) error
+	built   chan driver.LaunchSpec
+	idHook  func()
+}
+
+func (d preparingDriver) ID() string {
+	if d.idHook != nil {
+		d.idHook()
+	}
+	return d.fakeDriver.ID()
+}
+func (preparingDriver) SupportsWritableDirs() bool { return true }
+func (d preparingDriver) PrepareLaunch(_ context.Context, spec driver.LaunchSpec) (driver.LaunchSpec, error) {
+	spec.MCPPolicy = &driver.MCPPolicy{DisabledServers: []string{"test-server"}}
+	return spec, d.prepare(spec)
+}
+func (d preparingDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
+	if d.built != nil {
+		d.built <- spec
+	}
+	return d.fakeDriver.BuildCommand(spec)
+}
+
+func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
+	ctx := context.Background()
+	var worktree string
+	probeErr := &protocol.ErrorBody{Code: "mcp_probe_failed"}
+	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake", script: `cat >/dev/null; echo '{"type":"session","id":"live"}'; exec sleep 30`}}
+	drv.prepare = func(spec driver.LaunchSpec) error {
+		if spec.Sandbox == protocol.SandboxWorkspaceWrite {
+			worktree = spec.WorkDir
+			if _, err := os.Stat(filepath.Join(worktree, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			return os.ErrInvalid
+		}
+		if spec.ResumeSessionID == "live" {
+			return probeErr
+		}
+		return nil
+	}
+	eng, repo, brief := setupEngineTest(t, drv)
+	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
+	if _, statErr := os.Stat(worktree); !isErrorCode(err, "launch_prepare_failed") || worktree == "" || !os.IsNotExist(statErr) {
+		t.Fatalf("worktree %q: prepare=%v stat=%v", worktree, err, statErr)
+	}
+	if branches, err := exec.Command("git", "-C", repo, "branch", "--list", "forkeep/*").Output(); err != nil || len(branches) > 0 {
+		t.Fatalf("remaining branches: %q, %v", branches, err)
+	}
+
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+	if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, Interrupt: true, BodyFile: brief}); err != probeErr {
+		t.Fatalf("expected original probe error, got %v", err)
+	}
+	disp, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+	if err != nil || disp.ExecStatus != protocol.ExecRunning || disp.PID <= 0 || syscall.Kill(disp.PID, 0) != nil {
+		t.Fatalf("original dispatch interrupted: %+v, %v", disp, err)
+	}
+}
+
+func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	var worktree string
+	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake"}, built: make(chan driver.LaunchSpec, 1)}
+	drv.prepare = func(spec driver.LaunchSpec) error {
+		worktree = spec.WorkDir
+		// Spawn reads the agent ID when assembling the task after the first directory check.
+		drv.idHook = sync.OnceFunc(func() { close(ready) })
+		return nil
+	}
+	eng, repo, brief := setupEngineTest(t, &drv)
+	cache := t.TempDir()
+	eng.cfg.WritableDirs = []string{cache}
+	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree}
+	eng.lifecycle.Lock()
+	go func() {
+		_, err := eng.Spawn(context.Background(), req)
+		done <- err
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		eng.lifecycle.Unlock()
+		t.Fatalf("spawn returned before admission: %v", err)
+	case <-time.After(10 * time.Second):
+		eng.lifecycle.Unlock()
+		t.Fatal("timed out waiting for launch preparation")
+	}
+	err := os.Remove(cache)
+	if err == nil {
+		err = os.Symlink(eng.paths.DataDir, cache)
+	}
+	eng.lifecycle.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !isErrorCode(err, "invalid_writable_dir") || len(drv.built) != 0 {
+		t.Fatalf("spawn after swap: %v, commands built: %d", err, len(drv.built))
+	}
+	if _, err := os.Stat(worktree); worktree == "" || !os.IsNotExist(err) {
+		t.Fatalf("worktree %q: %v", worktree, err)
+	}
+	if branches, err := exec.Command("git", "-C", repo, "branch", "--list", "forkeep/*").Output(); err != nil || len(branches) > 0 {
+		t.Fatalf("remaining branches: %q, %v", branches, err)
+	}
+}
+
+func TestLaunchPolicyWritableDirsAndPromote(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	script := `cat >/dev/null; echo '{"type":"session","id":"s1"}'; echo '{"type":"msg","text":"ok"}'`
+	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake", script: script}, built: make(chan driver.LaunchSpec, 1)}
+	missing := filepath.Join(t.TempDir(), "cache")
+	var swapTo string
+	drv.prepare = func(driver.LaunchSpec) error {
+		if swapTo != "" {
+			return os.Symlink(swapTo, missing)
+		}
+		return nil
+	}
+	eng, repo, brief := setupEngineTest(t, drv, fakeDriver{id: "plain", script: script})
+	eng.cfg.WritableDirs = []string{missing, repo}
+	check := func(sp protocol.SpawnResponse, err error, sandbox protocol.SandboxPolicy, resume string, dirs ...string) {
+		t.Helper()
+		if err != nil || sp.SandboxPolicy != sandbox {
+			t.Fatalf("launch: %+v, %v", sp, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || w.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+			t.Fatalf("wait: %+v, %v", w, err)
+		}
+		if sp.AgentID == drv.ID() {
+			spec := <-drv.built
+			if spec.Sandbox != sandbox || spec.ResumeSessionID != resume || !slices.Equal(spec.WritableDirs, dirs) ||
+				spec.MCPPolicy == nil || !slices.Equal(spec.MCPPolicy.DisabledServers, []string{"test-server"}) {
+				t.Fatalf("unexpected launch: %+v", spec)
+			}
+		}
+	}
+	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Name: "worker"}
+	sp, err := eng.Spawn(ctx, req)
+	check(sp, err, protocol.SandboxReadonly, "")
+	promoted, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, PromoteEdit: true})
+	check(promoted, err, protocol.SandboxWorkspaceWrite, "s1", repo)
+	retry, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
+	check(retry, err, protocol.SandboxWorkspaceWrite, "", repo)
+
+	cache, err := workspace.CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.cfg.WritableDirs = []string{cache}
+	req.Reuse = true
+	reused, err := eng.Spawn(ctx, req)
+	check(reused, err, protocol.SandboxWorkspaceWrite, "s1", cache)
+
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	followup := protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief}
+	next, err := eng.Send(ctx, followup)
+	check(next, err, protocol.SandboxWorkspaceWrite, "s1")
+	eng.cfg.WritableDirs = nil
+	next, err = eng.Send(ctx, followup)
+	check(next, err, protocol.SandboxWorkspaceWrite, "s1")
+
+	eng.cfg.WritableDirs = []string{missing}
+	swapTo = eng.paths.DataDir
+	edit := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent}
+	if _, err := eng.Spawn(ctx, edit); !isErrorCode(err, "invalid_writable_dir") {
+		t.Fatalf("expected rejection of swapped directory, got %v", err)
+	}
+	edit.Agent = "plain"
+	plain, err := eng.Spawn(ctx, edit)
+	check(plain, err, protocol.SandboxWorkspaceWrite, "")
 }
 
 func TestCoreLifecycleNamedReusePromoteDeltaAndDepth(t *testing.T) {

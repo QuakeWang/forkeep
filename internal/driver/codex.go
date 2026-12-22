@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,47 +15,35 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
-type CodexDriver struct{}
+type CodexDriver struct {
+	Binary     string
+	DisableMCP bool
+}
 
-func (CodexDriver) ID() string         { return "codex" }
-func (CodexDriver) BinaryName() string { return "codex" }
+func (CodexDriver) ID() string                 { return "codex" }
+func (d CodexDriver) BinaryName() string       { return cmp.Or(d.Binary, d.ID()) }
+func (CodexDriver) SupportsWritableDirs() bool { return true }
 
 func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
 }
 
-func (CodexDriver) ResumeHint(sessionID, workDir string) string {
-	if sessionID == "" {
-		return ""
-	}
-	return formatResumeHint(workDir, "codex resume "+shellQuote(sessionID))
+func (d CodexDriver) ResumeHint(sessionID, workDir string) string {
+	return formatResumeHint(workDir, d.BinaryName(), "resume", sessionID)
 }
 
-func (CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
-	if spec.ResumeSessionID != "" {
-		args := []string{"exec", "resume", "--json", "--skip-git-repo-check"}
-		if spec.Model != "" {
-			args = append(args, "-m", spec.Model)
-		}
-		if spec.Effort != "" {
-			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
-		}
-		switch spec.Sandbox {
-		case protocol.SandboxReadonly:
-			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
-		case protocol.SandboxWorkspaceWrite:
-			args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
-		case protocol.SandboxFullAccess:
-			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
-		default:
-			return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
-		}
-		args = append(args, spec.ResumeSessionID, "-")
-		return CommandSpec{Binary: "codex", Args: args, Stdin: spec.Prompt}, nil
+func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	if d.DisableMCP && spec.MCPPolicy == nil {
+		return CommandSpec{}, errors.New("codex MCP pruning enabled without prepared MCP policy")
 	}
 
-	args := []string{"exec", "--json", "--skip-git-repo-check"}
-	if spec.WorkDir != "" {
+	resume := spec.ResumeSessionID != ""
+	args := []string{"exec"}
+	if resume {
+		args = append(args, "resume")
+	}
+	args = append(args, "--json", "--skip-git-repo-check")
+	if !resume && spec.WorkDir != "" {
 		args = append(args, "-C", spec.WorkDir)
 	}
 	if spec.Model != "" {
@@ -65,17 +54,56 @@ func (CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	}
 	switch spec.Sandbox {
 	case protocol.SandboxReadonly:
-		args = append(args, "-s", "read-only")
+		if resume {
+			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
+		} else {
+			args = append(args, "-s", "read-only")
+		}
 	case protocol.SandboxWorkspaceWrite:
-		// --approve-for-me already selects workspace-write sandbox and conflicts with -s.
-		args = append(args, "--approve-for-me")
+		if resume {
+			args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
+		} else {
+			// --approve-for-me already selects workspace-write sandbox and conflicts with -s.
+			args = append(args, "--approve-for-me")
+		}
+		// Replace persisted roots even when empty. --add-dir only appends on resume.
+		roots, err := formatCodexWritableRootsOverride(spec.WritableDirs)
+		if err != nil {
+			return CommandSpec{}, err
+		}
+		args = append(args, "-c", roots)
 	case protocol.SandboxFullAccess:
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
 	}
+	if spec.MCPPolicy != nil {
+		args = append(args, "-c", "features.plugins=false", "-c", "features.apps=false")
+		override, err := formatCodexMCPOverride(spec.MCPPolicy.DisabledServers)
+		if err != nil {
+			return CommandSpec{}, err
+		}
+		if override != "" {
+			args = append(args, "-c", override)
+		}
+	}
+	if resume {
+		args = append(args, spec.ResumeSessionID)
+	}
 	args = append(args, "-")
-	return CommandSpec{Binary: "codex", Args: args, Stdin: spec.Prompt}, nil
+	return CommandSpec{Binary: d.BinaryName(), Args: args, Stdin: spec.Prompt}, nil
+}
+
+func formatCodexWritableRootsOverride(dirs []string) (string, error) {
+	quoted := make([]string, len(dirs))
+	for i, dir := range dirs {
+		path, err := tomlBasicString(dir)
+		if err != nil {
+			return "", fmt.Errorf("invalid writable directory: %w", err)
+		}
+		quoted[i] = path
+	}
+	return "sandbox_workspace_write.writable_roots=[" + strings.Join(quoted, ",") + "]", nil
 }
 
 func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
@@ -223,7 +251,12 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, path, "app-server")
+	args := []string{"-c", `approval_policy="never"`}
+	if d.DisableMCP {
+		args = append(args, "-c", "features.plugins=false", "-c", "features.apps=false")
+	}
+	args = append(args, "app-server")
+	cmd := probeCommand(ctx, path, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -235,10 +268,13 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	stopClose := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+	defer stopClose()
 	defer func() {
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
+		_ = cmd.Cancel()
 		_ = cmd.Wait()
+		killProbeGroup(cmd)
 	}()
 
 	writeMsg := func(v any) error {
@@ -361,6 +397,9 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 				return nil, err
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if len(models) > 0 {
 		return models, nil

@@ -56,6 +56,58 @@ func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Cli
 	return nil, nil, nil
 }
 
+func TestEnsureStartedRejectsInvalidConfigBeforeLaunch(t *testing.T) {
+	_, paths := testPaths(t, "sm-invalid-*")
+	if err := os.WriteFile(paths.ConfigPath, []byte(`{"agents":{"codex":{"disable_mcps":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err := NewClient(paths).EnsureStarted(context.Background())
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) || body.Code != "invalid_config" || !strings.Contains(body.Message, paths.ConfigPath) ||
+		!strings.Contains(body.Message, "disable_mcps") || time.Since(start) >= time.Second {
+		t.Fatalf("expected immediate config error, got %v after %s", err, time.Since(start))
+	}
+}
+
+func TestDoctorReportsConfiguredDriversAndWritableDirs(t *testing.T) {
+	_, paths := testPaths(t, "sm-doctor-*")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("PATH", home)
+	if err := os.Mkdir(filepath.Join(home, "cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(home, id+"-cli"), []byte("#!/bin/sh\necho "+id+"-test\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := `{"agents":{"codex":{"binary":"~/codex-cli","disable_mcp":false},"agy":{"binary":"~/agy-cli"}},
+		"writable_dirs":["~/cache","~/missing","~/codex-cli"]}`
+	if err := os.WriteFile(paths.ConfigPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel, client, done := startTestDaemon(t, paths)
+	var r protocol.DoctorResponse
+	err := client.Get(context.Background(), "/v1/doctor", &r)
+	cancel()
+	if serveErr := <-done; serveErr != nil || err != nil || len(r.Agents) != 4 || len(r.WritableDirs) != 3 {
+		t.Fatalf("doctor: %+v, %v, %v", r, err, serveErr)
+	}
+	codex, agy := r.Agents[0], r.Agents[1]
+	if !codex.Installed || codex.Version != "codex-test" || codex.DisableMCP == nil || *codex.DisableMCP ||
+		!agy.Installed || agy.Version != "agy-test" || agy.DisableMCP != nil {
+		t.Errorf("unexpected probes: %+v", r.Agents)
+	}
+	for i, want := range []string{"ok", "missing", "invalid"} {
+		if dir := r.WritableDirs[i]; dir.Status != want || dir.Path == "" || (want == "invalid" && dir.Note == "") {
+			t.Errorf("unexpected directory: %+v", dir)
+		}
+	}
+}
+
 func TestDaemonServeHealthAndGracefulShutdown(t *testing.T) {
 	_, paths := testPaths(t, "sm-*")
 	_, client, errCh := startTestDaemon(t, paths)

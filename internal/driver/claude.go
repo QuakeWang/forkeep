@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,23 +11,22 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
-type ClaudeDriver struct{}
+type ClaudeDriver struct {
+	Binary string
+}
 
-func (ClaudeDriver) ID() string         { return "claude" }
-func (ClaudeDriver) BinaryName() string { return "claude" }
+func (ClaudeDriver) ID() string           { return "claude" }
+func (d ClaudeDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
 
 func (d ClaudeDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
 }
 
-func (ClaudeDriver) ResumeHint(sessionID, workDir string) string {
-	if sessionID == "" {
-		return ""
-	}
-	return formatResumeHint(workDir, "claude -r "+shellQuote(sessionID))
+func (d ClaudeDriver) ResumeHint(sessionID, workDir string) string {
+	return formatResumeHint(workDir, d.BinaryName(), "-r", sessionID)
 }
 
-func (ClaudeDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+func (d ClaudeDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if spec.ResumeSessionID != "" {
 		args = append(args, "-r", spec.ResumeSessionID)
@@ -47,7 +47,7 @@ func (ClaudeDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
 	}
-	return CommandSpec{Binary: "claude", Args: args, Stdin: spec.Prompt}, nil
+	return CommandSpec{Binary: d.BinaryName(), Args: args, Stdin: spec.Prompt}, nil
 }
 
 func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {

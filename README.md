@@ -89,6 +89,19 @@ Worker nesting starts at depth zero. The CLI reads `FORKEEP_DEPTH` from the work
   "daemon_idle_shutdown_sec": 1800,
   "worktree_ttl_hours": 24,
   "model_cache_ttl_sec": 3600,
-  "allow_full_access": false
+  "allow_full_access": false,
+  "writable_dirs": [],
+  "agents": {
+    "codex": { "binary": "codex", "disable_mcp": true },
+    "agy": { "binary": "agy" },
+    "claude": { "binary": "claude" },
+    "cursor": { "binary": "agent" }
+  }
 }
 ```
+
+Set `writable_dirs` to specific build or cache directories (prefer narrow cache subdirs such as `~/.m2/repository`, `~/.cargo/registry`, `~/.cargo/git`, `~/Library/Caches/go-build`, or `~/.gradle` for Gradle wrapper/cache builds when a tool home also stores credentials or scripts). Codex and agy receive existing directories only under `workspace_write`. Missing directories are skipped. On fresh and resumed Codex `workspace_write` turns, Forkeep explicitly sets `sandbox_workspace_write.writable_roots` (including `[]` when empty), overriding `writable_roots` in `~/.codex/config.toml` so changes and removals take effect on resume. Forkeep rejects `/` and `$HOME`, and protects host and agent trees including `~/.forkeep`, `~/.codex`, `~/.gemini`, `~/.claude`, `~/.cursor`, `~/.ssh`, `~/.gnupg` and `~/.aws`.
+
+Set `agents.<id>.binary` to a command on `PATH`, an absolute path or a path starting with `~/`. By default, `agents.codex.disable_mcp` is `true`. Forkeep disables plugins and apps, lists MCP servers in the task workspace and disables each server for that turn. If the probe fails, the turn cannot start. Set this option to `false` if you need MCP or use an older Codex CLI without `codex mcp list --json`.
+
+After editing `~/.forkeep/config.json`, run `forkeep daemon restart` to apply changes and `forkeep doctor` to verify them.
