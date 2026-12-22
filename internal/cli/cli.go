@@ -554,6 +554,9 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 		}
 		fmt.Fprintf(c.stdout, "%s (task=%s%s agent=%s) exec=%s outcome=%s elapsed=%ds idle=%ds\n",
 			d.DispatchID, d.TaskID, namePart, d.AgentID, d.ExecStatus, d.WorkOutcome, d.ElapsedSec, d.LastActivityAgeSec)
+		if d.ErrorMessage != "" {
+			fmt.Fprintf(c.stdout, "  error: %s\n", d.ErrorMessage)
+		}
 		if d.Report != nil && d.Report.Summary != "" {
 			fmt.Fprintf(c.stdout, "  summary: %s\n", d.Report.Summary)
 		}

@@ -30,7 +30,7 @@ func (AgyDriver) ResumeHint(sessionID, workDir string) string {
 }
 
 const (
-	agyReadonlySettings       = `{"permissions":{"allow":["read_file(*)"]}}`
+	agyReadonlySettings       = `{"toolPermission":"request-review","permissions":{"allow":["read_file(*)"],"deny":["write_file(*)"]}}`
 	agyWorkspaceWriteSettings = `{"toolPermission":"proceed-in-sandbox"}`
 )
 

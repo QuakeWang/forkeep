@@ -413,6 +413,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			result.ExitCode = exitErr.ExitCode()
 		}
 	}
+	stderrJoined := strings.Join(stderrTail, "\n")
 	settledClean := turnCompleted.Load() && result.LastMessage != "" && !terminalErr
 	switch {
 	case ctx.Err() != nil:
@@ -422,6 +423,9 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		if settledClean {
 			result.ExecStatus = protocol.ExecCompleted
 			result.ErrorMessage = "process terminated after teardown grace period following completed turn"
+		} else if terminalErr {
+			result.ExecStatus = protocol.ExecTimedOut
+			result.ErrorMessage = formatTimeoutWithError("worker exceeded teardown grace period", lastErr, stderrJoined)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = "worker exceeded teardown grace period without final message"
@@ -430,6 +434,9 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		if settledClean {
 			result.ExecStatus = protocol.ExecCompleted
 			result.ErrorMessage = fmt.Sprintf("completed turn preserved after %s timeout during exit teardown", timedOutKind)
+		} else if terminalErr {
+			result.ExecStatus = protocol.ExecTimedOut
+			result.ErrorMessage = formatTimeoutWithError(fmt.Sprintf("worker exceeded %s timeout", timedOutKind), lastErr, stderrJoined)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = fmt.Sprintf("worker exceeded %s timeout", timedOutKind)
@@ -437,7 +444,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	case waitErr != nil:
 		result.ExecStatus = protocol.ExecCrashed
 		if result.ErrorMessage == "" {
-			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
+			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 		if result.ErrorMessage == "" {
 			result.ErrorMessage = TruncateSummary(waitErr.Error())
@@ -445,14 +452,14 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	case terminalErr:
 		result.ExecStatus = protocol.ExecCrashed
 		if result.ErrorMessage == "" {
-			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
+			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 		if result.ErrorMessage == "" {
 			result.ErrorMessage = "provider reported an error event"
 		}
 	default:
 		if result.LastMessage == "" && result.ErrorMessage == "" && len(stderrTail) > 0 {
-			result.ErrorMessage = TruncateSummary(strings.Join(stderrTail, "\n"))
+			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 	}
 	return result
@@ -587,7 +594,30 @@ func IsProcessAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+const (
+	summaryTruncationNotice = "\n... [truncated at 4 KiB; see final_message_path or `forkeep logs` for full output]"
+	stderrTruncationNotice  = "\n... [truncated at 4 KiB; see raw.stderr.log in artifact_dir for full stderr]"
+)
+
+func formatTimeoutWithError(prefix, lastErr, stderrJoined string) string {
+	if msg := strings.TrimSpace(lastErr); msg != "" {
+		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
+	}
+	if msg := strings.TrimSpace(stderrJoined); msg != "" {
+		return truncateStderr(fmt.Sprintf("%s after provider error: %s", prefix, msg))
+	}
+	return prefix + " after provider error"
+}
+
 func TruncateSummary(s string) string {
+	return truncateAtLimit(s, summaryTruncationNotice)
+}
+
+func truncateStderr(s string) string {
+	return truncateAtLimit(s, stderrTruncationNotice)
+}
+
+func truncateAtLimit(s, notice string) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= MaxSummaryBytes {
 		return s
@@ -596,7 +626,7 @@ func TruncateSummary(s string) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "\n... [truncated at 4 KiB; see final_message_path or `forkeep logs` for full output]"
+	return s[:cut] + notice
 }
 
 // ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.

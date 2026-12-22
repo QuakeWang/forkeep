@@ -42,8 +42,13 @@ func TestTruncateSummaryPreservesValidUTF8(t *testing.T) {
 	// 3-byte Chinese runes crossing the 4096-byte boundary must not be split mid-rune.
 	input := "a" + strings.Repeat("中", 1500)
 	got := TruncateSummary(input)
-	if !utf8.ValidString(got) || !strings.Contains(got, "truncated at 4 KiB") {
-		t.Fatalf("expected valid UTF-8 truncated summary, valid=%v", utf8.ValidString(got))
+	if !utf8.ValidString(got) || !strings.Contains(got, "truncated at 4 KiB") || !strings.Contains(got, "final_message_path") {
+		t.Fatalf("expected valid UTF-8 truncated summary, valid=%v got=%q", utf8.ValidString(got), got[max(0, len(got)-120):])
+	}
+	gotStderr := truncateStderr(input)
+	if !utf8.ValidString(gotStderr) || !strings.Contains(gotStderr, "truncated at 4 KiB") ||
+		!strings.Contains(gotStderr, "raw.stderr.log") || strings.Contains(gotStderr, "final_message_path") {
+		t.Fatalf("expected valid UTF-8 truncated stderr pointing to raw.stderr.log, valid=%v got=%q", utf8.ValidString(gotStderr), gotStderr[max(0, len(gotStderr)-120):])
 	}
 }
 
@@ -89,6 +94,8 @@ func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		return []protocol.NormalizedEvent{{Kind: protocol.EventTurnCompleted, TurnCompleted: true}}
 	case "ERR_EMPTY":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventError}}
+	case "ERR_MSG":
+		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: "flush failed"}}
 	}
 	return nil
 }
@@ -202,8 +209,9 @@ func TestRunSurfacesStderrOnEmptyExitZero(t *testing.T) {
 		IdleTimeout: 10 * time.Second,
 	})
 	if resB.ExecStatus != protocol.ExecCompleted || resB.LastMessage != "" ||
-		!utf8.ValidString(resB.ErrorMessage) || !strings.Contains(resB.ErrorMessage, "truncated at 4 KiB") {
-		t.Fatalf("expected valid UTF-8 truncated stderr on empty exit-0 run, got %+v", resB)
+		!utf8.ValidString(resB.ErrorMessage) || !strings.Contains(resB.ErrorMessage, "truncated at 4 KiB") ||
+		!strings.Contains(resB.ErrorMessage, "raw.stderr.log") || strings.Contains(resB.ErrorMessage, "final_message_path") {
+		t.Fatalf("expected valid UTF-8 truncated stderr referencing raw.stderr.log on empty exit-0 run, got %+v", resB)
 	}
 
 	// Case C: Benign stderr is ignored when final message is present.
@@ -278,5 +286,68 @@ exit 0`,
 		boundSession != "conv-denied" ||
 		!strings.Contains(res.ErrorMessage, "read_file") || !strings.Contains(res.ErrorMessage, "ReadFile") {
 		t.Fatalf("expected agy denied_actions run to settle as ExecCrashed with action names, bound=%q res=%+v", boundSession, res)
+	}
+}
+
+func TestRunPreservesProviderErrorOnTimeoutAndTeardownHang(t *testing.T) {
+	// Case A: agy emits denied_actions then hangs past WallTimeout -> timeout error preserves denial reason.
+	var boundSession string
+	resA := Run(context.Background(), RunParams{
+		TaskID:      "task_agy_denied_hang",
+		DispatchID:  "disp_agy_denied_hang",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubAgyDriver{
+			script: `printf '%s\n' '{"event":"init","conversation_id":"conv-denied-hang"}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-denied-hang","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
+sleep 30`,
+		},
+		WallTimeout: 400 * time.Millisecond,
+		IdleTimeout: 5 * time.Second,
+		OnSessionBound: func(sessionID string) {
+			boundSession = sessionID
+		},
+	})
+	if resA.ExecStatus != protocol.ExecTimedOut || boundSession != "conv-denied-hang" ||
+		!strings.Contains(resA.ErrorMessage, "wall timeout") ||
+		!strings.Contains(resA.ErrorMessage, "agy headless permission denied: read_file (ReadFile)") {
+		t.Fatalf("expected wall timeout to preserve agy denied_actions reason, bound=%q res=%+v", boundSession, resA)
+	}
+
+	// Case B: Empty EventError with stderr followed by hang past WallTimeout -> preserves stderr cause.
+	resB := Run(context.Background(), RunParams{
+		TaskID:      "task_err_stderr_hang",
+		DispatchID:  "disp_err_stderr_hang",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo ERR_EMPTY; echo "stderr root cause" >&2; sleep 30`,
+		},
+		WallTimeout: 400 * time.Millisecond,
+		IdleTimeout: 5 * time.Second,
+	})
+	if resB.ExecStatus != protocol.ExecTimedOut ||
+		!strings.Contains(resB.ErrorMessage, "wall timeout") ||
+		!strings.Contains(resB.ErrorMessage, "stderr root cause") {
+		t.Fatalf("expected wall timeout after empty EventError to preserve stderr cause, got %+v", resB)
+	}
+
+	// Case C: EventError arriving after TurnCompleted while hanging past TeardownGrace -> preserves error cause.
+	resC := Run(context.Background(), RunParams{
+		TaskID:      "task_err_teardown_hang",
+		DispatchID:  "disp_err_teardown_hang",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo TURN_DONE; echo ERR_MSG; sleep 30`,
+		},
+		WallTimeout:   5 * time.Second,
+		IdleTimeout:   5 * time.Second,
+		TeardownGrace: 300 * time.Millisecond,
+	})
+	if resC.ExecStatus != protocol.ExecTimedOut ||
+		!strings.Contains(resC.ErrorMessage, "teardown grace") ||
+		!strings.Contains(resC.ErrorMessage, "flush failed") {
+		t.Fatalf("expected teardown grace timeout after EventError to preserve error cause, got %+v", resC)
 	}
 }
