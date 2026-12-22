@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -128,8 +129,15 @@ type preparingDriver struct {
 	fakeDriver
 	prepare func(driver.LaunchSpec) error
 	built   chan driver.LaunchSpec
+	idHook  func()
 }
 
+func (d preparingDriver) ID() string {
+	if d.idHook != nil {
+		d.idHook()
+	}
+	return d.fakeDriver.ID()
+}
 func (preparingDriver) SupportsWritableDirs() bool { return true }
 func (d preparingDriver) PrepareLaunch(_ context.Context, spec driver.LaunchSpec) (driver.LaunchSpec, error) {
 	spec.MCPPolicy = &driver.MCPPolicy{DisabledServers: []string{"test-server"}}
@@ -181,6 +189,123 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	disp, err := eng.store.GetDispatch(ctx, sp.DispatchID)
 	if err != nil || disp.ExecStatus != protocol.ExecRunning || disp.PID <= 0 || syscall.Kill(disp.PID, 0) != nil {
 		t.Fatalf("original dispatch interrupted: %+v, %v", disp, err)
+	}
+}
+
+func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	var worktree string
+	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake"}, built: make(chan driver.LaunchSpec, 1)}
+	drv.prepare = func(spec driver.LaunchSpec) error {
+		worktree = spec.WorkDir
+		// Spawn reads the agent ID when assembling the task after the first directory check.
+		drv.idHook = sync.OnceFunc(func() { close(ready) })
+		return nil
+	}
+	eng, repo, brief := setupEngineTest(t, &drv)
+	cache := t.TempDir()
+	eng.cfg.WritableDirs = []string{cache}
+	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree}
+	eng.lifecycle.Lock()
+	go func() {
+		_, err := eng.Spawn(context.Background(), req)
+		done <- err
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		eng.lifecycle.Unlock()
+		t.Fatalf("spawn returned before admission: %v", err)
+	case <-time.After(10 * time.Second):
+		eng.lifecycle.Unlock()
+		t.Fatal("timed out waiting for launch preparation")
+	}
+	err := os.Remove(cache)
+	if err == nil {
+		err = os.Symlink(eng.paths.DataDir, cache)
+	}
+	eng.lifecycle.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !isErrorCode(err, "invalid_writable_dir") || len(drv.built) != 0 {
+		t.Fatalf("spawn after swap: %v, commands built: %d", err, len(drv.built))
+	}
+	if _, err := os.Stat(worktree); worktree == "" || !os.IsNotExist(err) {
+		t.Fatalf("worktree %q: %v", worktree, err)
+	}
+	if branches, err := exec.Command("git", "-C", repo, "branch", "--list", "forkeep/*").Output(); err != nil || len(branches) > 0 {
+		t.Fatalf("remaining branches: %q, %v", branches, err)
+	}
+}
+
+func TestInterruptRechecksWritableDirsBeforeStop(t *testing.T) {
+	ctx := context.Background()
+	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake", script: `cat >/dev/null; echo '{"type":"session","id":"live"}'; exec sleep 30`}}
+	prepared := make(chan struct{}, 1)
+	drv.prepare = func(spec driver.LaunchSpec) error {
+		if spec.ResumeSessionID != "" {
+			prepared <- struct{}{}
+		}
+		return nil
+	}
+	eng, repo, brief := setupEngineTest(t, drv)
+	cache := t.TempDir()
+	eng.cfg.WritableDirs = []string{cache}
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+
+	eng.lifecycle.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, Interrupt: true})
+		done <- err
+	}()
+	select {
+	case <-prepared:
+	case err := <-done:
+		eng.lifecycle.Unlock()
+		t.Fatalf("send returned before preparation: %v", err)
+	case <-time.After(10 * time.Second):
+		eng.lifecycle.Unlock()
+		t.Fatal("timed out waiting for send preparation")
+	}
+	// PrepareLaunch returns before the first directory check. Wait for the lock itself.
+	buf := make([]byte, 256<<10)
+	deadline := time.Now().Add(10 * time.Second)
+waiting:
+	for {
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, "(*Engine).continueTask(") && !strings.Contains(stack, "prepareLaunchSpec") &&
+				strings.Contains(stack, "sync.(*Mutex).Lock") {
+				break waiting
+			}
+		}
+		if time.Now().After(deadline) {
+			eng.lifecycle.Unlock()
+			t.Fatal("send did not reach the lifecycle lock")
+		}
+		runtime.Gosched()
+	}
+	err = os.Remove(cache)
+	if err == nil {
+		err = os.Symlink(eng.paths.DataDir, cache)
+	}
+	eng.lifecycle.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !isErrorCode(err, "invalid_writable_dir") {
+		t.Fatalf("interrupt after swap: %v", err)
+	}
+	disp, err := eng.store.LatestDispatch(ctx, sp.TaskID)
+	if err != nil || disp.ID != sp.DispatchID || disp.ExecStatus != protocol.ExecRunning || disp.PID <= 0 || syscall.Kill(disp.PID, 0) != nil {
+		t.Fatalf("original dispatch stopped or replaced: %+v, %v", disp, err)
 	}
 }
 

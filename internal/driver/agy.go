@@ -175,7 +175,7 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 	cmd := probeCommand(ctx, path, "models")
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	if err := runProbeCommand(cmd); err != nil {
 		return nil, err
 	}
 	var models []protocol.ModelInfo

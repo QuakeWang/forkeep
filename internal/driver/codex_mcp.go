@@ -50,6 +50,7 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 	if err := cmd.Start(); err != nil {
 		return LaunchSpec{}, mcpProbeError(err.Error())
 	}
+	defer killProbeGroup(cmd)
 
 	// The JSON may contain credentials. Never echo it or a decoder error to the caller.
 	// Bound the read even if a descendant outside the process group holds stdout open.

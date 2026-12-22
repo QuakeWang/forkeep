@@ -193,13 +193,17 @@ func normalizePath(raw string, allowCommand bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		path = filepath.Join(home, path[2:])
+		path = home + "/" + path[2:]
 	}
 	if allowCommand && !strings.ContainsRune(path, filepath.Separator) {
 		return path, nil
 	}
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("expected an absolute path or ~/ path, got %q", path)
+	}
+	if !allowCommand {
+		// Resolve symlinks before processing ".." in writable directories.
+		return path, nil
 	}
 	return filepath.Clean(path), nil
 }

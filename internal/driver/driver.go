@@ -115,6 +115,18 @@ func probeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+func killProbeGroup(cmd *exec.Cmd) {
+	if cmd.Process != nil && cmd.Process.Pid > 0 {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+func runProbeCommand(cmd *exec.Cmd) error {
+	err := cmd.Run()
+	killProbeGroup(cmd)
+	return err
+}
+
 func probeBinaryVersion(ctx context.Context, agentID, binary string) protocol.HealthReport {
 	path, err := exec.LookPath(binary)
 	if err != nil {
@@ -126,7 +138,7 @@ func probeBinaryVersion(ctx context.Context, agentID, binary string) protocol.He
 	var stdout, stderr probeOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	rep := protocol.HealthReport{AgentID: agentID, Binary: path}
-	if err := cmd.Run(); err != nil {
+	if err := runProbeCommand(cmd); err != nil {
 		rep.Note = fmt.Sprintf("%.256s", cmp.Or(stderr.firstLine(), stdout.firstLine(), err.Error()))
 		return rep
 	}

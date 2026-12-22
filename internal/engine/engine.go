@@ -765,13 +765,6 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		return protocol.SpawnResponse{}, err
 	}
 	promoted := targetMode != task.Mode
-	// Another turn may have promoted the task while launch preparation ran.
-	if wantSandbox != sandbox {
-		launchSpec.WritableDirs, err = e.runtimeWritableDirs(drv, sandbox)
-		if err != nil {
-			return protocol.SpawnResponse{}, err
-		}
-	}
 	if targetMode == protocol.ModeEdit && (promoted || task.BaseCommit != "") {
 		info, ierr := workspace.InspectRepo(ctx, task.WorktreePath)
 		if ierr != nil {
@@ -810,6 +803,11 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 			return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: lerr.Error()}
 		} else if other != nil {
 			return protocol.SpawnResponse{}, workspaceBusyError(task.WorktreePath, other)
+		}
+	}
+	if task.Status == protocol.TaskRunning && interrupt {
+		if _, err := e.runtimeWritableDirs(drv, sandbox); err != nil {
+			return protocol.SpawnResponse{}, err
 		}
 	}
 
@@ -876,11 +874,19 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 }
 
 func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec, idleSec int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
+	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
+	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
+	if err != nil {
+		if disp.Kind == protocol.DispatchInitial && task.BranchName != "" {
+			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
+		}
+		return protocol.SpawnResponse{}, err
+	}
+	launchSpec.WritableDirs = dirs
 	disp.TaskID = task.ID
 	disp.StartedAt = time.Now().Unix()
 	disp.LastActivityAt = disp.StartedAt
 	acquireLease := task.Mode == protocol.ModeEdit && !allowSharedEdit
-	var err error
 	if disp.Kind == protocol.DispatchInitial {
 		err = e.store.CreateTaskAndDispatch(ctx, task, disp, acquireLease)
 		if err != nil && task.BranchName != "" {

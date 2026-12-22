@@ -269,6 +269,7 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 		_ = stdin.Close()
 		_ = cmd.Cancel()
 		_ = cmd.Wait()
+		killProbeGroup(cmd)
 	}()
 
 	writeMsg := func(v any) error {

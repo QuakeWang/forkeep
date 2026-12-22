@@ -5,48 +5,85 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
-// Resolve the existing prefix even when a cache has not been created yet.
-func resolveCanonicalWithMissingTail(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	ancestor := abs
-	for {
-		_, err := os.Lstat(ancestor)
-		if err == nil {
-			break
+// Follow even dangling links and retain each link's location before following it.
+func resolvePathWithChain(path string) (resolved string, links []string, err error) {
+	const maxSymlinks = 40
+	abs := path
+	if !filepath.IsAbs(abs) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", links, err
 		}
-		parent := filepath.Dir(ancestor)
-		if !os.IsNotExist(err) || parent == ancestor {
-			return "", err
+		abs = wd + "/" + abs
+	}
+	cur := "/"
+	for rest := strings.Split(abs, "/"); len(rest) > 0; {
+		part := rest[0]
+		rest = rest[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
 		}
-		ancestor = parent
+		next := filepath.Join(cur, part)
+		st, err := os.Lstat(next)
+		if os.IsNotExist(err) {
+			if slices.Contains(rest, "..") {
+				return "", links, fmt.Errorf("missing path component %q cannot be traversed with '..'", next)
+			}
+			return filepath.Join(append([]string{next}, rest...)...), links, nil
+		}
+		if err != nil {
+			return "", links, err
+		}
+		if st.Mode()&os.ModeSymlink == 0 {
+			if !st.IsDir() && len(rest) > 0 {
+				return "", links, fmt.Errorf("%q is not a directory", next)
+			}
+			cur = next
+			continue
+		}
+		if len(links) >= maxSymlinks {
+			return "", links, fmt.Errorf("too many symbolic links resolving %q", path)
+		}
+		links = append(links, next)
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", links, err
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
 	}
-	resolved, err := filepath.EvalSymlinks(ancestor)
-	if err != nil {
-		return "", err
-	}
-	tail, err := filepath.Rel(ancestor, abs)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolved, tail), nil
+	return cur, links, nil
+}
+
+func containsProtectedPath(dir, path string) bool {
+	// PathWithin follows the final link. Its parent controls replacement of the link itself.
+	return workspace.PathWithin(path, dir) || workspace.PathWithin(filepath.Dir(path), dir)
 }
 
 func checkWritableDir(dir string, p Paths) error {
 	if !filepath.IsAbs(dir) || dir == string(filepath.Separator) {
 		return fmt.Errorf("expected an absolute directory below the filesystem root, got %q", dir)
 	}
+	if !utf8.ValidString(dir) || strings.ContainsFunc(dir, func(r rune) bool { return r <= 0x1f || r == 0x7f }) {
+		return fmt.Errorf("control characters and invalid UTF-8 are not allowed in %q", dir)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	homeRoot, err := resolveCanonicalWithMissingTail(home)
+	homeRoot, _, err := resolvePathWithChain(home)
 	if err != nil {
 		return err
 	}
@@ -56,13 +93,15 @@ func checkWritableDir(dir string, p Paths) error {
 
 	trees := []string{p.DataDir, os.Getenv("CODEX_HOME")}
 	if p.ConfigPath != "" {
-		realCfg, err := resolveCanonicalWithMissingTail(p.ConfigPath)
+		realCfg, cfgLinks, err := resolvePathWithChain(p.ConfigPath)
 		if err != nil {
 			return err
 		}
 		// A symlink target may live directly in HOME alongside valid cache directories.
-		if workspace.PathWithin(realCfg, dir) {
-			return fmt.Errorf("%q contains protected config file %q", dir, realCfg)
+		for _, protected := range append(cfgLinks, realCfg) {
+			if containsProtectedPath(dir, protected) {
+				return fmt.Errorf("%q contains protected config path %q", dir, protected)
+			}
 		}
 	}
 	for _, name := range []string{".forkeep", ".codex", ".gemini", ".claude", ".cursor", ".ssh", ".gnupg", ".aws"} {
@@ -72,12 +111,21 @@ func checkWritableDir(dir string, p Paths) error {
 		if path == "" {
 			continue
 		}
-		tree, err := resolveCanonicalWithMissingTail(path)
+		tree, links, err := resolvePathWithChain(path)
 		if err != nil {
-			return err
+			// An unused agent home may have a symlink loop.
+			tree, err = filepath.Abs(path)
+			if err != nil {
+				return err
+			}
 		}
 		if workspace.PathsOverlap(dir, tree) {
 			return fmt.Errorf("%q overlaps protected directory %q", dir, tree)
+		}
+		for _, link := range links {
+			if containsProtectedPath(dir, link) {
+				return fmt.Errorf("%q contains protected symlink %q", dir, link)
+			}
 		}
 	}
 	return nil
@@ -89,7 +137,7 @@ func ValidateWritableDir(raw string, p Paths) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := resolveCanonicalWithMissingTail(path)
+	dir, _, err := resolvePathWithChain(path)
 	if err != nil {
 		return "", err
 	}

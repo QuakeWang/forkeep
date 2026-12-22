@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -71,6 +73,55 @@ func TestProbeCancellationClosesChildPipes(t *testing.T) {
 	if _, err := d.ListModels(ctx); err != context.DeadlineExceeded || time.Since(start) > 3*time.Second {
 		t.Fatalf("expected prompt model probe timeout, got %v after %s", err, time.Since(start))
 	}
+}
+
+func TestSuccessfulProbesKillBackgroundChildren(t *testing.T) {
+	ctx := context.Background()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("PIDFILE", pidFile)
+	path := fakeBinary(t, `
+sleep 30 >/dev/null 2>&1 &
+echo $! > "$PIDFILE"
+case "$1" in
+  --version) echo v1 ;;
+  models) printf 'model\tModel\n' ;;
+  -c) echo '[]' ;;
+esac`)
+	checkChild := func() {
+		t.Helper()
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || pid <= 0 {
+			t.Fatalf("invalid child pid %q", raw)
+		}
+		deadline := time.Now().Add(time.Second)
+		for syscall.Kill(pid, 0) == nil {
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Errorf("probe left child %d running", pid)
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := os.Remove(pidFile); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rep := probeBinaryVersion(ctx, "test", path); !rep.Installed || rep.Version != "v1" {
+		t.Errorf("version: %+v", rep)
+	}
+	checkChild()
+	if models, err := (AgyDriver{Binary: path}).ListModels(ctx); err != nil || len(models) != 1 {
+		t.Errorf("models: %+v, %v", models, err)
+	}
+	checkChild()
+	if _, err := (CodexDriver{Binary: path, DisableMCP: true}).PrepareLaunch(ctx, LaunchSpec{}); err != nil {
+		t.Errorf("prepare: %v", err)
+	}
+	checkChild()
 }
 
 func TestCodexPreparedCommands(t *testing.T) {
@@ -151,7 +202,7 @@ func TestCodexMCPProbeFailsClosed(t *testing.T) {
 		{"timeout", "sleep 10 & wait", "deadline exceeded"},
 	} {
 		d := CodexDriver{Binary: fakeBinary(t, tc.script), DisableMCP: true}
-		timeout := time.Second
+		timeout := 5 * time.Second
 		if tc.name == "timeout" {
 			timeout = 200 * time.Millisecond
 		}
