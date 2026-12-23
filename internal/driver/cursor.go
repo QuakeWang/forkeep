@@ -140,6 +140,14 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 var cursorANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 var cursorEffort = regexp.MustCompile(`-(none|minimal|low|medium|high|xhigh|max|ultra)(-fast)?$`)
 
+// CursorModelEfforts also works for explicit model IDs when discovery is unavailable.
+func CursorModelEfforts(id string) []string {
+	if match := cursorEffort.FindStringSubmatch(id); match != nil {
+		return []string{match[1]}
+	}
+	return nil
+}
+
 func (d CursorDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error) {
 	path, err := exec.LookPath(d.BinaryName())
 	if err != nil {
@@ -169,16 +177,13 @@ func (d CursorDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, err
 			continue
 		}
 		seen[id] = true
-		model := protocol.ModelInfo{
-			AgentID:     d.ID(),
-			ID:          id,
-			DisplayName: strings.TrimSpace(strings.ReplaceAll(label, "(default)", "")),
-			IsDefault:   strings.Contains(label, "(default)"),
-		}
-		if match := cursorEffort.FindStringSubmatch(id); match != nil {
-			model.SupportedEfforts = []string{match[1]}
-		}
-		models = append(models, model)
+		models = append(models, protocol.ModelInfo{
+			AgentID:          d.ID(),
+			ID:               id,
+			DisplayName:      strings.TrimSpace(strings.ReplaceAll(label, "(default)", "")),
+			IsDefault:        strings.Contains(label, "(default)"),
+			SupportedEfforts: CursorModelEfforts(id),
+		})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err

@@ -139,6 +139,7 @@ func TestCatalogCacheFallback(t *testing.T) {
 
 func TestCursorModelResolution(t *testing.T) {
 	models := []protocol.ModelInfo{
+		{AgentID: "cursor", ID: "auto", DisplayName: "Auto"},
 		{AgentID: "cursor", ID: "claude-opus-5-6-medium", DisplayName: "Claude Opus 5.6 Medium", SupportedEfforts: []string{"medium"}},
 		{AgentID: "cursor", ID: "claude-opus-5-6-high", DisplayName: "Claude Opus 5.6 High", SupportedEfforts: []string{"high"}},
 		{AgentID: "cursor", ID: "claude-opus-5-5-high-fast", DisplayName: "Claude Opus 5.5 1M High Fast", SupportedEfforts: []string{"high"}},
@@ -153,11 +154,16 @@ func TestCursorModelResolution(t *testing.T) {
 		{"claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
 		{"claude-opus-5-6-high", "high", "claude-opus-5-6-high", "high"},
 		{"Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
+		{"Opus 5.6", "medium", "claude-opus-5-6-medium", "medium"},
 		{"Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
 		{"Codex 5.3", "high", "gpt-5.3-codex-high", "high"},
 		{"Codex 5.3", "extra high", "gpt-5.3-codex-xhigh", "xhigh"},
 		{"Codex 5.3 Fast", "high", "gpt-5.3-codex-high-fast", "high"},
-		{parameterized, "", parameterized, ""},
+		{parameterized, "", parameterized, "high"},
+		{parameterized, "high", parameterized, "high"},
+		{"claude-opus-4-8[context=1m]", "", "claude-opus-4-8[context=1m]", ""},
+		{"claude-opus-4-8[context=1m]", "low", "claude-opus-4-8[context=1m,effort=low]", "low"},
+		{"claude-opus-4-8[context=1m]", "extra high", "claude-opus-4-8[context=1m,effort=xhigh]", "xhigh"},
 	} {
 		got, err := ResolveModels(models, "cursor", tc.query, tc.effort)
 		if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
@@ -166,6 +172,14 @@ func TestCursorModelResolution(t *testing.T) {
 	}
 	for _, tc := range []struct{ query, effort, code string }{
 		{"claude-opuz-5-6-high", "", "model_not_found"},
+		{"Claude Opus 5.5", "medium", "invalid_effort"},
+		{"claude-opus-5-5-medium", "", "model_not_found"},
+		{"Opus 6.5", "medium", "model_not_found"},
+		{parameterized, "low", "invalid_effort"},
+		{"claude-opus-4-8[effort=high,context=1m]", "low", "invalid_effort"},
+		{"claude-opus-4-8[effort=low,effort=high]", "low", "invalid_effort"},
+		{"claude-opus-4-8[context=1m]", "unknown", "invalid_effort"},
+		{"auto", "low", "invalid_effort"},
 		{"unknown[typo]", "", "model_not_found"},
 		{"unknown[effort=]", "", "model_not_found"},
 		{"claude-opus-5-6-medium", "high", "invalid_effort"},
@@ -184,5 +198,20 @@ func TestCursorModelResolution(t *testing.T) {
 	}
 	if got, err := ResolveModels([]protocol.ModelInfo{{ID: "opus"}}, "claude", "claude-opus-4-5", ""); err != nil || got.ModelID != "claude-opus-4-5" {
 		t.Errorf("claude passthrough: %+v, %v", got, err)
+	}
+}
+
+func TestCursorEffortWithoutDiscovery(t *testing.T) {
+	res := NewResolver(driver.NewRegistry(stubDriver{id: "cursor"}), config.DefaultConfig())
+	for _, model := range []string{"", "unlisted", "unlisted-high"} {
+		_, err := res.Resolve(context.Background(), "cursor", model, "low", false)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != "invalid_effort" {
+			t.Errorf("%q effort low: want invalid_effort, got %v", model, err)
+		}
+	}
+	got, err := res.Resolve(context.Background(), "cursor", "unlisted-high-fast", "high", false)
+	if err != nil || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
+		t.Errorf("cursor without discovery: %+v, %v", got, err)
 	}
 }

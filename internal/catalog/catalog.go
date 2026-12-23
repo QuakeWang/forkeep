@@ -94,7 +94,7 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 
 func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
 	if strings.TrimSpace(rawModel) == "" {
-		return protocol.ResolvedModelInfo{AgentID: agentID, Effort: normalizeEffort(rawEffort)}, nil
+		return validateEffort(agentID, protocol.ModelInfo{}, normalizeEffort(rawEffort))
 	}
 	models, _, err := r.ListModels(ctx, agentID, refresh)
 	if err != nil {
@@ -110,7 +110,7 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	query := strings.TrimSpace(rawModel)
 	effort := normalizeEffort(rawEffort)
 	if agentID == "cursor" && cursorParameterizedID.MatchString(query) {
-		return protocol.ResolvedModelInfo{AgentID: agentID, ModelID: query, DisplayName: query, Effort: effort}, nil
+		return resolveCursorParameters(query, effort)
 	}
 	if agentID == "cursor" && effort != "" {
 		if variant, ok := cursorVariant(models, query, effort); ok {
@@ -133,19 +133,18 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	if m, ok := exactMatch(models, baseQuery); ok {
 		return validateEffort(agentID, m, effort)
 	}
-	scored := scoreCandidates(models, baseQuery, effort)
+	scored := scoreCandidates(models, agentID, baseQuery, effort)
 	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
 		return validateEffort(agentID, scored[0].model, effort)
 	}
 
 	// Claude lists aliases only. Cursor can validate ordinary IDs when discovery succeeds.
 	if agentID == "claude" || (agentID == "cursor" && len(models) == 0) {
-		return protocol.ResolvedModelInfo{
-			AgentID:     agentID,
-			ModelID:     baseQuery,
-			DisplayName: baseQuery,
-			Effort:      effort,
-		}, nil
+		m := protocol.ModelInfo{ID: baseQuery, DisplayName: baseQuery}
+		if agentID == "cursor" {
+			m.SupportedEfforts = driver.CursorModelEfforts(baseQuery)
+		}
+		return validateEffort(agentID, m, effort)
 	}
 
 	code := "model_not_found"
@@ -177,6 +176,41 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	}
 }
 
+// Cursor receives effort through --model, so the ID and the reported effort must agree.
+func resolveCursorParameters(query, effort string) (protocol.ResolvedModelInfo, error) {
+	id := strings.TrimSuffix(query, "]")
+	_, params, _ := strings.Cut(id, "[")
+	var embedded string
+	for _, param := range strings.Split(params, ",") {
+		key, value, _ := strings.Cut(param, "=")
+		if !strings.EqualFold(key, "effort") {
+			continue
+		}
+		if embedded != "" {
+			return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+				Code:    "invalid_effort",
+				Message: "Specify effort only once in the Cursor model ID.",
+			}
+		}
+		embedded = normalizeEffort(value)
+	}
+	if embedded != "" {
+		return validateEffort("cursor", protocol.ModelInfo{
+			ID: query, DisplayName: query, SupportedEfforts: []string{embedded},
+		}, effort)
+	}
+	if effort != "" {
+		if _, ok := knownEfforts[effort]; !ok && effort != "none" {
+			return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+				Code:    "invalid_effort",
+				Message: fmt.Sprintf("Unknown Cursor effort %q.", effort),
+			}
+		}
+		query = id + ",effort=" + effort + "]"
+	}
+	return protocol.ResolvedModelInfo{AgentID: "cursor", ModelID: query, DisplayName: query, Effort: effort}, nil
+}
+
 // Cursor may list both a base model and effort-specific IDs. Prefer the requested
 // variant and report the available efforts if the family has no such variant.
 func cursorVariant(models []protocol.ModelInfo, query, effort string) (protocol.ModelInfo, bool) {
@@ -205,6 +239,12 @@ func cursorVariant(models []protocol.ModelInfo, query, effort string) (protocol.
 }
 
 func validateEffort(agentID string, m protocol.ModelInfo, effort string) (protocol.ResolvedModelInfo, error) {
+	if agentID == "cursor" && effort != "" && len(m.SupportedEfforts) == 0 {
+		return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+			Code:    "invalid_effort",
+			Message: fmt.Sprintf("Cursor requires a model ID that specifies effort %q.", effort),
+		}
+	}
 	if effort == "" && len(m.SupportedEfforts) == 1 {
 		effort = m.SupportedEfforts[0]
 	}
@@ -252,14 +292,26 @@ type scoredModel struct {
 	score int
 }
 
-func scoreCandidates(models []protocol.ModelInfo, baseQuery, effort string) []scoredModel {
-	qTokens := strings.Fields(normalizeTokens(baseQuery))
+// Normalization turns both "5.5" and "5-5" into "5 5". Token membership
+// alone would let "5 6" match both occurrences of "5".
+var cursorVersion = regexp.MustCompile(`\b[0-9]+( [0-9]+)*\b`)
+
+func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort string) []scoredModel {
+	query := normalizeTokens(baseQuery)
+	qTokens := strings.Fields(query)
 	if len(qTokens) == 0 {
 		return nil
+	}
+	var version string
+	if agentID == "cursor" {
+		version = cursorVersion.FindString(query)
 	}
 	var out []scoredModel
 	for _, m := range models {
 		hay := normalizeTokens(m.ID + " " + m.DisplayName)
+		if version != "" && cursorVersion.FindString(hay) != version {
+			continue
+		}
 		hTokens := strings.Fields(hay)
 		matched := 0
 		for _, qt := range qTokens {
