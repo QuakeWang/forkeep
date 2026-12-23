@@ -151,7 +151,8 @@ func TestRunIdleWatchdog(t *testing.T) {
 func TestRunBufferedCompletionResetsIdle(t *testing.T) {
 	t.Parallel()
 	const idle = 300 * time.Millisecond
-	var completed time.Time
+	var beforeCompleted time.Time
+	var sawCompleted bool
 	res := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
 		Driver:      stubTurnDriver{script: `printf 'started a\ncompleted a\n'; exec sleep 10`},
@@ -161,13 +162,14 @@ func TestRunBufferedCompletionResetsIdle(t *testing.T) {
 			case protocol.ToolPhaseStarted:
 				// Delay parsing the completion already buffered by the same read.
 				time.Sleep(2 * idle)
+				beforeCompleted = time.Now()
 			case protocol.ToolPhaseCompleted:
-				completed = time.Now()
+				sawCompleted = true
 			}
 		},
 	})
-	if completed.IsZero() || time.Since(completed) < idle || res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" {
-		t.Fatalf("expected a fresh idle interval after buffered completion: completed=%v result=%+v", completed, res)
+	if !sawCompleted || beforeCompleted.IsZero() || time.Since(beforeCompleted) < idle || res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" {
+		t.Fatalf("expected a fresh idle interval after buffered completion: sawCompleted=%v elapsed=%v result=%+v", sawCompleted, time.Since(beforeCompleted), res)
 	}
 }
 
