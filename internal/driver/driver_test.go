@@ -369,7 +369,7 @@ func hasFlagValue(args []string, flag, val string) bool {
 func TestAgyCommandSandboxFlags(t *testing.T) {
 	d := AgyDriver{}
 
-	const wantReadonlySettings = `{"permissions":{"allow":["read_file(*)"]}}`
+	const wantReadonlySettings = `{"toolPermission":"request-review","permissions":{"allow":["read_file(*)"],"deny":["write_file(*)"]}}`
 	ro, err := d.BuildCommand(LaunchSpec{Prompt: "inspect", Sandbox: protocol.SandboxReadonly})
 	if err != nil {
 		t.Fatalf("readonly BuildCommand: %v", err)

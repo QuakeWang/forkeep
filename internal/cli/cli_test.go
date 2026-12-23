@@ -374,3 +374,57 @@ func TestRunLockFreeReflectsActiveFlock(t *testing.T) {
 		t.Fatalf("waitDaemonStopped hung past deadline: %v", elapsed)
 	}
 }
+
+func TestPrintWaitIncludesErrorMessage(t *testing.T) {
+	var stdout bytes.Buffer
+	c := &command{stdout: &stdout}
+	c.printWait(protocol.WaitResponse{
+		Dispatches: []protocol.WaitDispatchItem{
+			{
+				DispatchID:         "disp_err",
+				TaskID:             "task_err",
+				AgentID:            "agy",
+				ExecStatus:         protocol.ExecCrashed,
+				WorkOutcome:        protocol.OutcomeUnreported,
+				ElapsedSec:         3,
+				LastActivityAgeSec: 1,
+				ErrorMessage:       "agy headless permission denied: read_file (ReadFile)",
+			},
+			{
+				DispatchID:         "disp_ok",
+				TaskID:             "task_ok",
+				AgentID:            "codex",
+				ExecStatus:         protocol.ExecCompleted,
+				WorkOutcome:        protocol.OutcomeDone,
+				ElapsedSec:         5,
+				LastActivityAgeSec: 0,
+				Report: &protocol.WorkerReport{
+					Summary: "All checks passed.",
+				},
+			},
+			{
+				DispatchID:         "disp_both",
+				TaskID:             "task_both",
+				AgentID:            "agy",
+				ExecStatus:         protocol.ExecCompleted,
+				WorkOutcome:        protocol.OutcomeUnreported,
+				ElapsedSec:         2,
+				LastActivityAgeSec: 0,
+				ErrorMessage:       "jetski: permission denied",
+				Report: &protocol.WorkerReport{
+					Summary: "(completed with empty final message; inspect logs with `forkeep logs`)",
+				},
+			},
+		},
+	})
+	out := stdout.String()
+	if !strings.Contains(out, "disp_err (task=task_err agent=agy) exec=crashed outcome=unreported elapsed=3s idle=1s\n  error: agy headless permission denied: read_file (ReadFile)\n") {
+		t.Fatalf("expected error line for disp_err, got:\n%s", out)
+	}
+	if strings.Contains(out, "disp_ok (task=task_ok agent=codex) exec=completed outcome=done elapsed=5s idle=0s\n  error:") {
+		t.Fatalf("expected no error line when ErrorMessage is empty, got:\n%s", out)
+	}
+	if !strings.Contains(out, "disp_both (task=task_both agent=agy) exec=completed outcome=unreported elapsed=2s idle=0s\n  error: jetski: permission denied\n  summary: (completed with empty final message; inspect logs with `forkeep logs`)\n") {
+		t.Fatalf("expected both error and summary lines for disp_both, got:\n%s", out)
+	}
+}
