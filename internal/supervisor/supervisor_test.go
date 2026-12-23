@@ -28,7 +28,7 @@ func TestBuildWorkerEnvStripsGitOverrides(t *testing.T) {
 	t.Setenv("GIT_WORK_TREE", "/bad")
 	t.Setenv("GIT_INDEX_FILE", "/bad/index")
 	t.Setenv("GIT_COMMON_DIR", "/bad/common")
-	env := buildWorkerEnv("task_1", "disp_1", 0, "/tmp/s.sock", "/tmp/home")
+	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"GIT_DIR=/driver/.git"}})
 	for _, kv := range env {
 		for _, bad := range []string{"GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_COMMON_DIR="} {
 			if strings.HasPrefix(kv, bad) {
@@ -252,10 +252,62 @@ func TestRunOversizedFinalLineInvalidatesStaleProgressMessage(t *testing.T) {
 type stubAgyDriver struct {
 	driver.AgyDriver
 	script string
+	env    []string
 }
 
 func (d stubAgyDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
-	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}}, nil
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Env: d.env}, nil
+}
+
+func TestRunDriverEnv(t *testing.T) {
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+	t.Setenv("FORKEEP_TASK_ID", "parent")
+	res := Run(context.Background(), RunParams{
+		TaskID: "task_1", DispatchID: "disp_1", Depth: 2, SocketPath: "/tmp/s.sock", DataDir: "/tmp/home",
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver: stubAgyDriver{
+			env: []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true", "FORKEEP_TASK_ID=driver", "FORKEEP_DISPATCH_ID=driver",
+				"FORKEEP_DEPTH=9", "FORKEEP_SOCK=driver", "FORKEEP_HOME=driver"},
+			script: `printf '{"event":"result","result":{"status":"SUCCESS","response":"%s %s %s %s %s %s"}}\n' \
+				"$AGY_CLI_DISABLE_AUTO_UPDATE" "$FORKEEP_TASK_ID" "$FORKEEP_DISPATCH_ID" "$FORKEEP_DEPTH" "$FORKEEP_SOCK" "$FORKEEP_HOME"`,
+		},
+	})
+	if res.ExecStatus != protocol.ExecCompleted || res.LastMessage != "true task_1 disp_1 2 /tmp/s.sock /tmp/home" {
+		t.Fatalf("worker environment: %+v", res)
+	}
+}
+
+func TestRunAgyToolIdleWatchdog(t *testing.T) {
+	for _, tc := range []struct {
+		state, finish string
+		wantStatus    protocol.ExecStatus
+		wantErr       string
+	}{
+		{"DONE", `echo '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'`, protocol.ExecCompleted, ""},
+		{"ERROR", "exec sleep 10", protocol.ExecTimedOut, "worker exceeded idle timeout"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			t.Parallel()
+			script := `echo '{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"ACTIVE"}}'
+				sleep 0.6
+				echo '{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"` + tc.state + `"}}'
+				sleep 0.1
+				` + tc.finish
+			var completed bool
+			res := Run(context.Background(), RunParams{
+				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubAgyDriver{script: script},
+				IdleTimeout: 300 * time.Millisecond, WallTimeout: 4 * time.Second,
+				OnEvent: func(ev protocol.NormalizedEvent) {
+					if ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ToolID == "step:3" {
+						completed = true
+					}
+				},
+			})
+			if !completed || res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantErr {
+				t.Fatalf("want completed=true status=%s err=%q, got completed=%v res=%+v", tc.wantStatus, tc.wantErr, completed, res)
+			}
+		})
+	}
 }
 
 func TestRunSurfacesStderrOnEmptyExitZero(t *testing.T) {
@@ -340,6 +392,42 @@ func TestRunSurfacesStderrOnEmptyExitZero(t *testing.T) {
 	})
 	if resE.ExecStatus != protocol.ExecCrashed || resE.ErrorMessage != "stderr root cause" {
 		t.Fatalf("expected empty EventError to fall back to stderr, got %+v", resE)
+	}
+}
+
+func TestRunAgyErrorPrecedence(t *testing.T) {
+	const (
+		prior     = `{"event":"error","error":{"message":"Rate limit exceeded"}}`
+		emptyErr  = `{"event":"result","result":{"status":"ERROR","response":""}}`
+		cancelled = `{"event":"result","result":{"status":"CANCELLED"}}`
+	)
+	for _, tc := range []struct {
+		name, script string
+		wallTimeout  time.Duration
+		wantStatus   protocol.ExecStatus
+		wantErr      string
+	}{
+		{"prior_over_status_and_stderr", "printf '%s\\n%s\\n' '" + prior + "' '" + emptyErr + "'; echo 'stderr noise' >&2", 5 * time.Second, protocol.ExecCrashed, "Rate limit exceeded"},
+		{"prior_over_partial", "printf '%s\\n%s\\n' '" + prior + `' '{"event":"result","result":{"status":"ERROR","response":"partial draft"}}'`, 5 * time.Second, protocol.ExecCrashed, "Rate limit exceeded"},
+		{"explicit_updates_prior", "printf '%s\\n%s\\n' '" + prior + `' '{"event":"result","result":{"status":"ERROR","error":"Quota exceeded"}}'`, 5 * time.Second, protocol.ExecCrashed, "Quota exceeded"},
+		{"stderr_over_fallback_exit0", "printf '%s\\n' '" + emptyErr + "'; echo 'quota exhausted' >&2; exit 0", 5 * time.Second, protocol.ExecCrashed, "quota exhausted"},
+		{"stderr_over_fallback_exit1", "printf '%s\\n' '" + emptyErr + "'; echo 'quota exhausted' >&2; exit 1", 5 * time.Second, protocol.ExecCrashed, "quota exhausted"},
+		{"stderr_over_fallback_wall_timeout", "printf '%s\\n' '" + emptyErr + "'; echo 'quota exhausted' >&2; sleep 30", 400 * time.Millisecond, protocol.ExecTimedOut, "worker exceeded wall timeout after provider error: quota exhausted"},
+		{"fallback_when_no_stderr_exit0", "printf '%s\\n' '" + cancelled + "'; exit 0", 5 * time.Second, protocol.ExecCrashed, "agy reported status CANCELLED"},
+		{"fallback_when_no_stderr_exit1", "printf '%s\\n' '" + cancelled + "'; exit 1", 5 * time.Second, protocol.ExecCrashed, "agy reported status CANCELLED"},
+		{"first_fallback_preserved", `printf '%s\n%s\n' '{"event":"error","error":{"code":"RESOURCE_EXHAUSTED"}}' '` + emptyErr + `'`, 5 * time.Second, protocol.ExecCrashed, `{"event":"error","error":{"code":"RESOURCE_EXHAUSTED"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := Run(context.Background(), RunParams{
+				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+				Driver:      stubAgyDriver{script: tc.script},
+				WallTimeout: tc.wallTimeout, IdleTimeout: 5 * time.Second,
+			})
+			if res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantErr {
+				t.Fatalf("want status=%s err=%q, got %+v", tc.wantStatus, tc.wantErr, res)
+			}
+		})
 	}
 }
 

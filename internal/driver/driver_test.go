@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -323,7 +324,7 @@ func TestDriversSandboxTurnCompletedAndResumeQuoting(t *testing.T) {
 	agyCmd, err := (AgyDriver{}).BuildCommand(LaunchSpec{
 		Prompt: "review", Model: "test-composite-high", Effort: "high", Sandbox: protocol.SandboxReadonly, ResumeSessionID: "conv-1",
 	})
-	if err != nil || agyCmd.Stdin != "" || slices.Contains(agyCmd.Args, "--effort") || !slices.Contains(agyCmd.Args, "conv-1") {
+	if err != nil || agyCmd.Stdin == "" || slices.Contains(agyCmd.Args, "--effort") || !hasFlagValue(agyCmd.Args, "-r", "conv-1") {
 		t.Fatalf("unexpected agy command: %+v err=%v", agyCmd, err)
 	}
 
@@ -366,6 +367,49 @@ func hasFlagValue(args []string, flag, val string) bool {
 	return false
 }
 
+func TestAgyCommandStdin(t *testing.T) {
+	const prompt = "review <a>&b\n\"line two\""
+	for _, session := range []string{"", "conv-1"} {
+		cmd, err := (AgyDriver{}).BuildCommand(LaunchSpec{Prompt: prompt, Sandbox: protocol.SandboxReadonly, ResumeSessionID: session})
+		if err != nil || !slices.Contains(cmd.Args, "--print=") || !slices.Contains(cmd.Args, "--input-format=stream-json") ||
+			!slices.Contains(cmd.Args, "--output-format=stream-json") || strings.Contains(strings.Join(cmd.Args, " "), prompt) ||
+			!slices.Contains(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") || slices.Contains(cmd.Args, "-r") != (session != "") ||
+			(session != "" && !hasFlagValue(cmd.Args, "-r", session)) {
+			t.Fatalf("session %q: %+v, %v", session, cmd, err)
+		}
+		var input struct {
+			Event   string
+			Message struct {
+				Role    string
+				Content []struct{ Type, Text string }
+			}
+		}
+		if err := json.Unmarshal([]byte(cmd.Stdin), &input); err != nil || strings.Count(cmd.Stdin, "\n") != 1 ||
+			!strings.HasSuffix(cmd.Stdin, "\n") || !strings.Contains(cmd.Stdin, "<a>&b") || input.Event != "user" ||
+			input.Message.Role != "user" || len(input.Message.Content) != 1 || input.Message.Content[0].Type != "text" ||
+			input.Message.Content[0].Text != prompt {
+			t.Fatalf("unexpected stdin %q: %v", cmd.Stdin, err)
+		}
+	}
+}
+
+func TestAgyProbeEnv(t *testing.T) {
+	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+	d := AgyDriver{Binary: fakeBinary(t, `
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = true ] || exit 1
+case "$1" in
+  --version) echo v1 ;;
+  models) printf 'model\tModel\n' ;;
+esac`)}
+	ctx := context.Background()
+	if rep := d.ProbeHealth(ctx); !rep.Installed || rep.Version != "v1" {
+		t.Fatalf("health: %+v", rep)
+	}
+	if models, err := d.ListModels(ctx); err != nil || len(models) != 1 || models[0].ID != "model" {
+		t.Fatalf("models: %+v, %v", models, err)
+	}
+}
+
 func TestAgyCommandSandboxFlags(t *testing.T) {
 	d := AgyDriver{}
 
@@ -396,6 +440,81 @@ func TestAgyCommandSandboxFlags(t *testing.T) {
 	}
 	if !slices.Contains(fa.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("unexpected agy full_access args: %v", fa.Args)
+	}
+}
+
+func TestAgyUsage(t *testing.T) {
+	d := AgyDriver{}
+	const usage = `"usage":{"input_tokens":12,"cache_read_tokens":100,"output_tokens":7}`
+	if got := d.ParseLine([]byte(`{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE",` + usage + `}}`)); len(got) != 0 {
+		t.Fatalf("unexpected step usage: %+v", got)
+	}
+	want := protocol.TokenUsage{InputTokens: 112, CachedInputTokens: 100, OutputTokens: 7}
+	for _, tc := range []struct {
+		fields string
+		kind   protocol.EventKind
+	}{
+		{`"status":"SUCCESS","response":"OK"`, protocol.EventMessage},
+		{`"status":"SUCCESS","denied_actions":["run_command"]`, protocol.EventError},
+		{`"status":"ERROR","error":"failed"`, protocol.EventError},
+	} {
+		got := d.ParseLine([]byte(`{"event":"result","result":{"conversation_id":"c1",` + usage + "," + tc.fields + `}}`))
+		if len(got) != 3 || got[0].Kind != protocol.EventSessionBound || got[1].Kind != protocol.EventUsage ||
+			got[1].Usage == nil || *got[1].Usage != want || got[1].TurnCompleted ||
+			got[2].Kind != tc.kind || got[2].TurnCompleted != (tc.kind == protocol.EventMessage) || got[2].Usage != nil {
+			t.Fatalf("%s: %+v", tc.fields, got)
+		}
+	}
+	got := d.ParseLine([]byte(`{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":-1,"cache_read_tokens":0,"output_tokens":-2}}}`))
+	if len(got) != 1 || got[0].Kind != protocol.EventTurnCompleted || got[0].Usage != nil {
+		t.Fatalf("unexpected non-positive usage: %+v", got)
+	}
+}
+
+func TestAgyToolSteps(t *testing.T) {
+	parse := func(fields string) []protocol.NormalizedEvent {
+		return (AgyDriver{}).ParseLine([]byte(`{"event":"step_update","step_update":{` + fields + `}}`))
+	}
+	got := parse(`"step_type":"tool","step_index":0,"state":"active","tool_name":"run_command"`)
+	if len(got) != 1 || got[0].Kind != protocol.EventToolCall || got[0].ToolID != "step:0" ||
+		got[0].ToolPhase != protocol.ToolPhaseStarted || got[0].Text != "run_command" {
+		t.Fatalf("tool start: %+v", got)
+	}
+	for _, state := range []string{"DONE", "ERROR", "CANCELLED"} {
+		got := parse(`"step_type":"tool","step_index":0,"state":"` + state + `","tool_name":"run_command"`)
+		if len(got) != 1 || got[0].Kind != protocol.EventToolCall || got[0].ToolID != "step:0" ||
+			got[0].ToolPhase != protocol.ToolPhaseCompleted || got[0].Text != "" {
+			t.Fatalf("%s: %+v", state, got)
+		}
+	}
+	if got := parse(`"step_type":"tool","step_index":-1,"state":"DONE"`); len(got) != 0 {
+		t.Fatalf("invalid index completion: %+v", got)
+	}
+	if got := parse(`"step_type":"system_message","step_index":1,"state":"ACTIVE"`); len(got) != 0 {
+		t.Fatalf("system_message: %+v", got)
+	}
+}
+
+func TestAgyErrors(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{`{"event":"result","result":{"status":"ERROR","error":{"message":" failed ","detail":"ignored"},"response":"partial"}}`, "failed"},
+		{`{"event":"result","result":{"status":"FAILED","error":{"message":"  ","error":{"detail":"nested"}}}}`, "nested"},
+		{`{"event":"result","result":{"status":"ERROR","denied_actions":["edit_file"],"response":"partial"}}`, "agy headless permission denied: edit_file"},
+		{`{"event":"result","result":{"status":"CANCELLED"}}`, "agy reported status CANCELLED"},
+		{`{"event":"result","result":{"status":"success","response":"partial"}}`, "partial"},
+		{`{"event":"error","error":{"message":{"detail":"nested error"}}}`, "nested error"},
+	} {
+		got := (AgyDriver{}).ParseLine([]byte(tc.line))
+		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].TurnCompleted || got[0].Text != tc.want {
+			t.Errorf("%s: got %+v, want error %q", tc.line, got, tc.want)
+		}
+	}
+	var deep any = "too deep"
+	for i := 0; i < 20; i++ {
+		deep = map[string]any{"error": deep}
+	}
+	if got := extractAgyErrorText(deep); got != "" {
+		t.Fatalf("expected bounded depth to return empty, got %q", got)
 	}
 }
 

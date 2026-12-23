@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/QuakeWang/forkeep/internal/catalog"
 	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
 	"github.com/QuakeWang/forkeep/internal/workspace"
@@ -220,7 +222,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				}
 			}
 			canResume := isCurrentDormant && it.ResumeCommand != ""
-			if canResume && it.ExecStatus == protocol.ExecTimedOut {
+			if isCurrentDormant && it.AgentID == "agy" && isAgyPermissionDeniedError(it.ErrorMessage) {
+				parts = append(parts, agyPermissionDeniedSteps(it, tk, latestDisp, canResume, e.paths.ConfigPath)...)
+			} else if canResume && it.ExecStatus == protocol.ExecTimedOut {
 				var timeoutFlag string
 				switch it.ErrorMessage {
 				case "worker exceeded idle timeout":
@@ -252,6 +256,52 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		Dispatches: items,
 		NextSteps:  nextSteps,
 	}, anySettled, nil
+}
+
+func isAgyPermissionDeniedError(msg string) bool {
+	const prefix = "agy headless permission denied"
+	if strings.HasPrefix(msg, prefix) {
+		return true
+	}
+	_, after, ok := strings.Cut(msg, " after provider error: ")
+	return ok && strings.HasPrefix(after, prefix)
+}
+
+func agyPermissionDeniedSteps(it protocol.WaitDispatchItem, tk protocol.Task, latestDisp protocol.Dispatch, canResume bool, configPath string) []string {
+	steps := []string{fmt.Sprintf("Inspect the denied actions with `forkeep logs %s --json`.", it.DispatchID)}
+	sandbox := latestDisp.SandboxPolicy
+	if sandbox == "" {
+		if tk.Mode == protocol.ModeReadonly {
+			sandbox = protocol.SandboxReadonly
+		} else {
+			sandbox = protocol.SandboxWorkspaceWrite
+		}
+	}
+	switch sandbox {
+	case protocol.SandboxReadonly:
+		if tk.Mode == protocol.ModeReadonly && canResume && tk.BaseCommit != "" {
+			steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or run `forkeep send --task %s --promote-edit --body-file <file> --json` if edits or shell commands are needed.", it.TaskID))
+		} else {
+			cwdFlag := ""
+			if tk.WorktreePath != "" {
+				cwdFlag = " --cwd " + driver.ShellQuote(tk.WorktreePath)
+			}
+			switch {
+			case tk.BaseCommit == "":
+				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or opt in to in-place editing in this non-Git directory with `forkeep spawn --agent agy --mode edit --worktree current --allow-in-place-no-git%s --spec-file <file> --json`.", cwdFlag))
+			case workspace.IsEmptyTreeSHA(tk.BaseCommit):
+				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or spawn an in-place edit task (isolated worktrees require an initial commit) with `forkeep spawn --agent agy --mode edit --worktree current%s --spec-file <file> --json`.", cwdFlag))
+			default:
+				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or spawn an edit task with `forkeep spawn --agent agy --mode edit%s --spec-file <file> --json`.", cwdFlag))
+			}
+		}
+	case protocol.SandboxWorkspaceWrite:
+		steps = append(steps, fmt.Sprintf("Check workspace scope and `writable_dirs` in `%s`.", cmp.Or(configPath, "~/.forkeep/config.json")))
+	}
+	if canResume {
+		steps = append(steps, fmt.Sprintf("To take over interactively, run `%s` from `resume_command`.", it.ResumeCommand))
+	}
+	return steps
 }
 
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
