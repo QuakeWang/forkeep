@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -102,9 +103,20 @@ func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort str
 	return ResolveModels(models, agentID, rawModel, rawEffort)
 }
 
+// Cursor advertises composite model IDs, but accepts explicit overrides on unlisted base IDs.
+var cursorParameterizedID = regexp.MustCompile(`^[\w.-]+\[[\w-]+=[\w.-]+(,[\w-]+=[\w.-]+)*\]$`)
+
 func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort string) (protocol.ResolvedModelInfo, error) {
 	query := strings.TrimSpace(rawModel)
 	effort := normalizeEffort(rawEffort)
+	if agentID == "cursor" && cursorParameterizedID.MatchString(query) {
+		return protocol.ResolvedModelInfo{AgentID: agentID, ModelID: query, DisplayName: query, Effort: effort}, nil
+	}
+	if agentID == "cursor" && effort != "" {
+		if variant, ok := cursorVariant(models, query, effort); ok {
+			return validateEffort(agentID, variant, effort)
+		}
+	}
 	if m, ok := exactMatch(models, query); ok {
 		return validateEffort(agentID, m, effort)
 	}
@@ -126,8 +138,8 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, scored[0].model, effort)
 	}
 
-	// For alias-only static catalogs (claude/cursor), pass through opaque provider IDs like "claude-opus-4-5".
-	if agentID == "claude" || agentID == "cursor" {
+	// Claude lists aliases only. Cursor can validate ordinary IDs when discovery succeeds.
+	if agentID == "claude" || (agentID == "cursor" && len(models) == 0) {
 		return protocol.ResolvedModelInfo{
 			AgentID:     agentID,
 			ModelID:     baseQuery,
@@ -163,6 +175,33 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 			fmt.Sprintf("Or run `forkeep models --agent %s --refresh --json` to inspect all live models.", agentID),
 		},
 	}
+}
+
+// Cursor may list both a base model and effort-specific IDs. Prefer the requested
+// variant and report the available efforts if the family has no such variant.
+func cursorVariant(models []protocol.ModelInfo, query, effort string) (protocol.ModelInfo, bool) {
+	base := normalizeTokens(query)
+	prefix, fast := strings.CutSuffix(base, " fast")
+	var supported []string
+	for _, m := range models {
+		if len(m.SupportedEfforts) != 1 {
+			continue
+		}
+		level := m.SupportedEfforts[0]
+		variant := prefix + " " + level
+		if fast {
+			variant += " fast"
+		}
+		label := strings.ReplaceAll(normalizeTokens(m.DisplayName), "extra high", "xhigh")
+		if normalizeTokens(m.ID) != variant && label != variant && label != base {
+			continue
+		}
+		if level == effort {
+			return m, true
+		}
+		supported = append(supported, level)
+	}
+	return protocol.ModelInfo{ID: query, SupportedEfforts: supported}, len(supported) > 0
 }
 
 func validateEffort(agentID string, m protocol.ModelInfo, effort string) (protocol.ResolvedModelInfo, error) {

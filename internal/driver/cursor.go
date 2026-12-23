@@ -1,10 +1,14 @@
 package driver
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,33 +19,39 @@ type CursorDriver struct {
 	Binary string
 }
 
-func (CursorDriver) ID() string           { return "cursor" }
-func (d CursorDriver) BinaryName() string { return cmp.Or(d.Binary, "agent") }
+func (CursorDriver) ID() string                 { return "cursor" }
+func (d CursorDriver) BinaryName() string       { return cmp.Or(d.Binary, "agent") }
+func (CursorDriver) SupportsWritableDirs() bool { return true }
 
 func (d CursorDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
 }
 
 func (d CursorDriver) ResumeHint(sessionID, workDir string) string {
-	return formatResumeHint(workDir, d.BinaryName(), "-r", sessionID)
+	return formatResumeHint(workDir, d.BinaryName(), "--resume", sessionID)
 }
 
 func (d CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
-	args := []string{"-p", "--output-format", "streaming-json"}
+	args := []string{"-p", "--output-format", "stream-json"}
 	if spec.WorkDir != "" {
-		args = append(args, "--cwd", spec.WorkDir)
+		args = append(args, "--workspace", spec.WorkDir)
 	}
 	if spec.ResumeSessionID != "" {
-		args = append(args, "-r", spec.ResumeSessionID)
+		args = append(args, "--resume", spec.ResumeSessionID)
 	}
 	if spec.Model != "" {
-		args = append(args, "-m", spec.Model)
+		args = append(args, "--model", spec.Model)
 	}
 	switch spec.Sandbox {
-	case protocol.SandboxWorkspaceWrite, protocol.SandboxFullAccess:
-		args = append(args, "--trust", "--force")
 	case protocol.SandboxReadonly:
-		args = append(args, "--trust")
+		args = append(args, "--mode", "plan", "--trust")
+	case protocol.SandboxWorkspaceWrite:
+		args = append(args, "--trust", "--force", "--sandbox", "enabled")
+		for _, dir := range spec.WritableDirs {
+			args = append(args, "--add-dir", dir)
+		}
+	case protocol.SandboxFullAccess:
+		args = append(args, "--trust", "--force", "--sandbox", "disabled")
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported sandbox policy %q", spec.Sandbox)
 	}
@@ -49,59 +59,132 @@ func (d CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 }
 
 func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
-	var raw map[string]any
+	var raw struct {
+		Type      string
+		Subtype   string
+		SessionID string `json:"session_id"`
+		Name      string
+		ToolCall  map[string]struct{} `json:"tool_call"`
+		IsError   bool                `json:"is_error"`
+		Result    string
+		Error     json.RawMessage
+		Message   string
+		Usage     *struct {
+			InputTokens     int64
+			OutputTokens    int64
+			CacheReadTokens int64
+		}
+	}
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return nil
 	}
 	now := time.Now().Unix()
 	var events []protocol.NormalizedEvent
-	if sid, _ := raw["session_id"].(string); sid != "" {
+	if raw.SessionID != "" && (raw.Type == "system" || raw.Type == "result") {
 		events = append(events, protocol.NormalizedEvent{
 			Timestamp:         now,
 			Kind:              protocol.EventSessionBound,
-			ProviderSessionID: sid,
+			ProviderSessionID: raw.SessionID,
 		})
 	}
-	evType, _ := raw["type"].(string)
-	switch evType {
+	switch raw.Type {
 	case "tool_call":
-		if name, _ := raw["name"].(string); name != "" {
+		if raw.Subtype != "" && raw.Subtype != "started" {
+			return nil
+		}
+		name := raw.Name
+		for key := range raw.ToolCall {
+			name = key
+			break
+		}
+		if name != "" {
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp: now,
 				Kind:      protocol.EventToolCall,
 				Text:      name,
 			})
 		}
-	case "result":
-		if txt, _ := raw["result"].(string); strings.TrimSpace(txt) != "" {
-			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
-				Kind:          protocol.EventMessage,
-				Text:          txt,
-				TurnCompleted: true,
-				Raw:           append([]byte(nil), line...),
-			})
-		} else {
-			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
-				Kind:          protocol.EventTurnCompleted,
-				TurnCompleted: true,
-			})
+	case "result", "error":
+		ev := protocol.NormalizedEvent{Timestamp: now}
+		if raw.Usage != nil {
+			ev.Usage = &protocol.TokenUsage{
+				InputTokens:       raw.Usage.InputTokens,
+				OutputTokens:      raw.Usage.OutputTokens,
+				CachedInputTokens: raw.Usage.CacheReadTokens,
+			}
 		}
-	case "error":
-		if msg, _ := raw["message"].(string); msg != "" {
-			events = append(events, protocol.NormalizedEvent{
-				Timestamp: now,
-				Kind:      protocol.EventError,
-				Text:      msg,
-			})
+		switch {
+		case raw.Type == "error" || raw.IsError || raw.Subtype == "error":
+			ev.Kind = protocol.EventError
+			var detail string
+			if len(raw.Error) > 0 && json.Unmarshal(raw.Error, &detail) != nil {
+				var nested struct{ Message string }
+				_ = json.Unmarshal(raw.Error, &nested)
+				detail = nested.Message
+			}
+			ev.Text = cmp.Or(strings.TrimSpace(raw.Result), strings.TrimSpace(detail), raw.Message, string(line))
+		case strings.TrimSpace(raw.Result) != "":
+			ev.Kind = protocol.EventMessage
+			ev.Text = raw.Result
+			ev.Raw = bytes.Clone(line)
+			ev.TurnCompleted = true
+		default:
+			ev.Kind = protocol.EventTurnCompleted
+			ev.TurnCompleted = true
 		}
+		events = append(events, ev)
 	}
 	return events
 }
 
-func (d CursorDriver) ListModels(_ context.Context) ([]protocol.ModelInfo, error) {
-	return []protocol.ModelInfo{
-		{AgentID: d.ID(), ID: "auto", DisplayName: "Cursor Auto", IsDefault: true},
-	}, nil
+var cursorANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+var cursorEffort = regexp.MustCompile(`-(none|minimal|low|medium|high|xhigh|max|ultra)(-fast)?$`)
+
+func (d CursorDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error) {
+	path, err := exec.LookPath(d.BinaryName())
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := probeCommand(ctx, path, "models")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := runProbeCommand(cmd); err != nil {
+		return nil, err
+	}
+
+	var models []protocol.ModelInfo
+	seen := make(map[string]bool)
+	sc := bufio.NewScanner(&out)
+	for sc.Scan() {
+		line := strings.TrimSpace(cursorANSI.ReplaceAllString(sc.Text(), ""))
+		if strings.HasPrefix(line, "Tip:") || strings.HasPrefix(line, "Loading...") || strings.HasPrefix(line, "Available models") {
+			continue
+		}
+		id, label, ok := strings.Cut(line, " - ")
+		id, label = strings.TrimSpace(id), strings.TrimSpace(label)
+		if !ok || id == "" || strings.ContainsAny(id, " \t") || label == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		model := protocol.ModelInfo{
+			AgentID:     d.ID(),
+			ID:          id,
+			DisplayName: strings.TrimSpace(strings.ReplaceAll(label, "(default)", "")),
+			IsDefault:   strings.Contains(label, "(default)"),
+		}
+		if match := cursorEffort.FindStringSubmatch(id); match != nil {
+			model.SupportedEfforts = []string{match[1]}
+		}
+		models = append(models, model)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("%s models returned no models", d.BinaryName())
+	}
+	return models, nil
 }

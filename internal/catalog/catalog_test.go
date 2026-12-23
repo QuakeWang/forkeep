@@ -136,3 +136,53 @@ func TestCatalogCacheFallback(t *testing.T) {
 		t.Fatalf("cached second-page model lost after partial timeout: %+v, %v", got, err)
 	}
 }
+
+func TestCursorModelResolution(t *testing.T) {
+	models := []protocol.ModelInfo{
+		{AgentID: "cursor", ID: "claude-opus-5-6-medium", DisplayName: "Claude Opus 5.6 Medium", SupportedEfforts: []string{"medium"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-high", DisplayName: "Claude Opus 5.6 High", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "claude-opus-5-5-high-fast", DisplayName: "Claude Opus 5.5 1M High Fast", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex", DisplayName: "Codex 5.3"},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-high", DisplayName: "Codex 5.3 High", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-xhigh", DisplayName: "Codex 5.3 Extra High", SupportedEfforts: []string{"xhigh"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-fast", DisplayName: "Codex 5.3 Fast"},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-high-fast", DisplayName: "Codex 5.3 High Fast", SupportedEfforts: []string{"high"}},
+	}
+	const parameterized = "claude-opus-4-8[context=1m,effort=high]"
+	for _, tc := range []struct{ query, effort, id, resolvedEffort string }{
+		{"claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
+		{"claude-opus-5-6-high", "high", "claude-opus-5-6-high", "high"},
+		{"Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
+		{"Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
+		{"Codex 5.3", "high", "gpt-5.3-codex-high", "high"},
+		{"Codex 5.3", "extra high", "gpt-5.3-codex-xhigh", "xhigh"},
+		{"Codex 5.3 Fast", "high", "gpt-5.3-codex-high-fast", "high"},
+		{parameterized, "", parameterized, ""},
+	} {
+		got, err := ResolveModels(models, "cursor", tc.query, tc.effort)
+		if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
+			t.Errorf("%q effort %q: %+v, %v", tc.query, tc.effort, got, err)
+		}
+	}
+	for _, tc := range []struct{ query, effort, code string }{
+		{"claude-opuz-5-6-high", "", "model_not_found"},
+		{"unknown[typo]", "", "model_not_found"},
+		{"unknown[effort=]", "", "model_not_found"},
+		{"claude-opus-5-6-medium", "high", "invalid_effort"},
+		{"Claude Opus 5.6", "ultra", "invalid_effort"},
+		{"claude-opus-5-5-high-fast", "low", "invalid_effort"},
+		{"Claude Opus 5.6", "", "model_ambiguous"},
+	} {
+		_, err := ResolveModels(models, "cursor", tc.query, tc.effort)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code {
+			t.Errorf("%q effort %q: want %s, got %v", tc.query, tc.effort, tc.code, err)
+		}
+	}
+	if got, err := ResolveModels(nil, "cursor", "unlisted-medium", ""); err != nil || got.ModelID != "unlisted-medium" {
+		t.Errorf("cursor without discovery: %+v, %v", got, err)
+	}
+	if got, err := ResolveModels([]protocol.ModelInfo{{ID: "opus"}}, "claude", "claude-opus-4-5", ""); err != nil || got.ModelID != "claude-opus-4-5" {
+		t.Errorf("claude passthrough: %+v, %v", got, err)
+	}
+}
