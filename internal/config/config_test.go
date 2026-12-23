@@ -34,6 +34,23 @@ func loadJSON(t *testing.T, p Paths, raw string) (Config, error) {
 	return Load(p)
 }
 
+func TestIdleTimeoutConfig(t *testing.T) {
+	_, p := configFixture(t)
+	if cfg, err := Load(p); err != nil || cfg.IdleTimeoutSec != 300 {
+		t.Fatalf("default idle timeout = %d, %v", cfg.IdleTimeoutSec, err)
+	}
+	for raw, want := range map[string]int{`{}`: 300, `{"idle_timeout_sec":0}`: 0, `{"idle_timeout_sec":10}`: 10} {
+		if cfg, err := loadJSON(t, p, raw); err != nil || cfg.IdleTimeoutSec != want {
+			t.Errorf("%s: idle timeout = %d, %v, want %d", raw, cfg.IdleTimeoutSec, err, want)
+		}
+	}
+	for _, sec := range []int64{-1, 1, 9, 9223372037} {
+		if _, err := loadJSON(t, p, fmt.Sprintf(`{"idle_timeout_sec":%d}`, sec)); err == nil {
+			t.Errorf("accepted idle timeout %d", sec)
+		}
+	}
+}
+
 func TestLoadConfig(t *testing.T) {
 	home, p := configFixture(t)
 	if cfg, err := Load(p); err != nil || !reflect.DeepEqual(cfg, DefaultConfig()) || !cfg.CodexDisableMCP() {

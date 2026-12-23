@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Config is loaded from ~/.forkeep/config.json and is read-only to agents.
@@ -114,6 +116,14 @@ func EnsureDirs(p Paths) error {
 	return nil
 }
 
+func ValidateIdleTimeoutSec(sec int) error {
+	const maxSec = math.MaxInt64 / int64(time.Second)
+	if sec != 0 && (sec < 10 || int64(sec) > maxSec) {
+		return fmt.Errorf("idle_timeout_sec must be 0 (disabled) or between 10 and %d seconds", maxSec)
+	}
+	return nil
+}
+
 func Load(p Paths) (Config, error) {
 	cfg := DefaultConfig()
 	raw, err := os.ReadFile(p.ConfigPath)
@@ -168,8 +178,8 @@ func Load(p Paths) (Config, error) {
 	if cfg.WallTimeoutSec < 10 {
 		cfg.WallTimeoutSec = 2400
 	}
-	if cfg.IdleTimeoutSec < 10 {
-		cfg.IdleTimeoutSec = 300
+	if err := ValidateIdleTimeoutSec(cfg.IdleTimeoutSec); err != nil {
+		return cfg, err
 	}
 	if cfg.DefaultWaitBudgetSec < 5 {
 		cfg.DefaultWaitBudgetSec = 180

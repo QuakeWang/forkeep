@@ -150,13 +150,24 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				}}
 			}
 		case "command_execution":
-			if cmdStr, _ := item["command"].(string); evType == "item.started" && cmdStr != "" {
-				return []protocol.NormalizedEvent{{
-					Timestamp: now,
-					Kind:      protocol.EventToolCall,
-					Text:      "bash: " + cmdStr,
-				}}
+			itemID, _ := item["id"].(string)
+			ev := protocol.NormalizedEvent{Timestamp: now, Kind: protocol.EventToolCall, ToolID: itemID}
+			if evType == "item.completed" {
+				if itemID == "" {
+					return nil
+				}
+				ev.ToolPhase = protocol.ToolPhaseCompleted
+			} else {
+				cmdStr, _ := item["command"].(string)
+				if cmdStr == "" && itemID == "" {
+					return nil
+				}
+				ev.ToolPhase = protocol.ToolPhaseStarted
+				if cmdStr != "" {
+					ev.Text = "bash: " + cmdStr
+				}
 			}
+			return []protocol.NormalizedEvent{ev}
 		case "file_change":
 			if evType == "item.completed" {
 				return []protocol.NormalizedEvent{{

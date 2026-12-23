@@ -388,11 +388,21 @@ func (c *command) parsePositionals() ([]string, error) {
 	}
 }
 
-func (c *command) dispatchFlags(model, effort *string, wall, idle *int) {
+func (c *command) dispatchFlags(model, effort *string, wall *int, idle **int) {
 	c.StringVar(model, "model", "", "model id or human name")
 	c.StringVar(effort, "effort", "", "reasoning effort")
 	c.IntVar(wall, "wall-timeout", 0, "wall timeout seconds")
-	c.IntVar(idle, "idle-timeout", 0, "idle timeout seconds")
+	c.Func("idle-timeout", "idle timeout seconds (0 disables idle timeout)", func(value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		if err := config.ValidateIdleTimeoutSec(n); err != nil {
+			return err
+		}
+		*idle = &n
+		return nil
+	})
 }
 
 func (c *command) spawn() int {
@@ -489,6 +499,18 @@ func (c *command) printEvent(ev protocol.NormalizedEvent) {
 		return
 	}
 	text := ev.Text
+	if ev.Kind == protocol.EventToolCall && ev.ToolPhase != "" {
+		if ev.ToolID != "" {
+			prefix := ev.ToolPhase + " (" + ev.ToolID + ")"
+			if text != "" {
+				text = prefix + " " + text
+			} else {
+				text = prefix
+			}
+		} else if text == "" {
+			text = ev.ToolPhase
+		}
+	}
 	if text == "" && ev.ProviderSessionID != "" {
 		text = "session=" + ev.ProviderSessionID
 	}

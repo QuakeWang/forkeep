@@ -221,7 +221,14 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			}
 			canResume := isCurrentDormant && it.ResumeCommand != ""
 			if canResume && it.ExecStatus == protocol.ExecTimedOut {
-				parts = append(parts, fmt.Sprintf("Session is preserved; resume in place with `forkeep send --task %s --body-file <file> --wall-timeout 3600 --json` (or inspect `forkeep logs %s --json`).", ref, it.DispatchID))
+				var timeoutFlag string
+				switch it.ErrorMessage {
+				case "worker exceeded idle timeout":
+					timeoutFlag = " --idle-timeout 0"
+				case "worker exceeded wall timeout":
+					timeoutFlag = " --wall-timeout 3600"
+				}
+				parts = append(parts, fmt.Sprintf("Inspect `forkeep logs %s --json`, then resume the preserved session with `forkeep send --task %s --body-file <file>%s --json`.", it.DispatchID, ref, timeoutFlag))
 			} else if canResume {
 				parts = append(parts, fmt.Sprintf("Inspect `forkeep logs %s --json`, then resume with `forkeep send --task %s --body-file <file> --json` or start fresh with `forkeep retry --task %s --spec-file <file> --json`.", it.DispatchID, ref, ref))
 			} else if isCurrentDormant {

@@ -270,9 +270,22 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	if evs := d.ParseLine([]byte(`{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}`)); len(evs) != 1 || evs[0].Text != "OK" {
 		t.Fatalf("unexpected agent_message: %+v", evs)
 	}
+	for _, tc := range []struct{ line, id, phase, text string }{
+		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "c", protocol.ToolPhaseStarted, "bash: pwd"},
+		{`{"type":"item.started","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseStarted, ""},
+		{`{"type":"item.started","item":{"type":"command_execution","command":"pwd"}}`, "", protocol.ToolPhaseStarted, "bash: pwd"},
+		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"pwd","aggregated_output":"output"}}`, "c", protocol.ToolPhaseCompleted, ""},
+		{`{"type":"item.completed","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseCompleted, ""},
+	} {
+		evs := d.ParseLine([]byte(tc.line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolID != tc.id ||
+			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil {
+			t.Errorf("unexpected command event for %s: %+v", tc.line, evs)
+		}
+	}
 	for _, tc := range []struct{ line, want string }{
-		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "bash: pwd"},
-		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"pwd"}}`, ""},
+		{`{"type":"item.started","item":{"type":"command_execution"}}`, ""},
+		{`{"type":"item.completed","item":{"type":"command_execution","command":"pwd"}}`, ""},
 		{`{"type":"item.started","item":{"id":"f","type":"file_change"}}`, ""},
 		{`{"type":"item.completed","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"},{"path":"/repo/b.go"}]}}`, "file_change: a.go, b.go"},
 		{`{"type":"item.completed","item":{"id":"f3","type":"file_change","changes":[{"path":"/r/1.go"},{"path":"/r/2.go"},{"path":"/r/3.go"},{"path":"/r/4.go"}]}}`, "file_change: 1.go, 2.go, 3.go (+1 more)"},
@@ -280,7 +293,7 @@ func TestCodexCommandAndParsing(t *testing.T) {
 		evs := d.ParseLine([]byte(tc.line))
 		if tc.want == "" && len(evs) != 0 {
 			t.Errorf("expected no events for %s, got %+v", tc.line, evs)
-		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].Text != tc.want) {
+		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != "" || evs[0].Text != tc.want) {
 			t.Errorf("expected %q for %s, got %+v", tc.want, tc.line, evs)
 		}
 	}
