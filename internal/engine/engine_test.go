@@ -51,7 +51,7 @@ func (f fakeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	case "msg":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m["text"]}}
 	case "tool":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m["text"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m["text"], ToolID: m["id"], ToolPhase: m["phase"]}}
 	case "err":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m["text"]}}
 	case "usage":
@@ -147,6 +147,168 @@ func (d preparingDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpe
 		d.built <- spec
 	}
 	return d.fakeDriver.BuildCommand(spec)
+}
+
+func TestResolveIdleTimeout(t *testing.T) {
+	zero, fifteen, fortyFive := 0, 15, 45
+	for _, tc := range []struct {
+		name     string
+		cfgSec   int
+		override *int
+		want     time.Duration
+		disabled bool
+	}{
+		{"inherit default", 300, nil, 300 * time.Second, false},
+		{"disable", 300, &zero, 0, true},
+		{"inherit disabled", 0, nil, 0, true},
+		{"re-enable", 0, &fifteen, 15 * time.Second, false},
+		{"override", 300, &fortyFive, 45 * time.Second, false},
+	} {
+		got, disabled := resolveIdleTimeout(tc.cfgSec, tc.override)
+		if got != tc.want || disabled != tc.disabled {
+			t.Errorf("%s: got (%v, %t), want (%v, %t)", tc.name, got, disabled, tc.want, tc.disabled)
+		}
+	}
+}
+
+func TestDispatchIdleTimeout(t *testing.T) {
+	const script = `echo '{"type":"session","id":"live"}'
+		if ! grep -q fast-seed; then sleep 2; fi
+		echo '{"type":"msg","text":"done"}'`
+	for _, method := range []string{"spawn", "send", "retry", "reuse"} {
+		for _, mode := range []string{"inherit", "disable"} {
+			t.Run(method+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				ctx := context.Background()
+				eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script})
+				eng.cfg.IdleTimeoutSec = 1 // Shorten the inherited timeout for this fixture.
+				var idle *int
+				if mode == "disable" {
+					idle = new(int)
+				}
+				req := protocol.SpawnRequest{Agent: "fake", Cwd: repo, Name: "coder", SpecFile: brief}
+				wait := func(id string) protocol.WaitResponse {
+					t.Helper()
+					w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{id}, BudgetSec: 6})
+					if err != nil || !w.AllSettled || len(w.Dispatches) != 1 {
+						t.Fatalf("wait: %+v, %v", w, err)
+					}
+					return w
+				}
+				var sp protocol.SpawnResponse
+				var err error
+				if method != "spawn" {
+					seed := req
+					seed.SpecFile = filepath.Join(t.TempDir(), "seed")
+					if err := os.WriteFile(seed.SpecFile, []byte("fast-seed"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					sp, err = eng.Spawn(ctx, seed)
+					if err != nil || wait(sp.DispatchID).Dispatches[0].ExecStatus != protocol.ExecCompleted {
+						t.Fatalf("seed: %+v, %v", sp, err)
+					}
+				}
+				switch method {
+				case "spawn", "reuse":
+					req.Reuse, req.IdleTimeoutSec = method == "reuse", idle
+					sp, err = eng.Spawn(ctx, req)
+				case "send":
+					sp, err = eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, IdleTimeoutSec: idle})
+				case "retry":
+					sp, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, IdleTimeoutSec: idle})
+				}
+				if err != nil || sp.Reused != (method == "reuse") {
+					t.Fatalf("dispatch: %+v, %v", sp, err)
+				}
+				w := wait(sp.DispatchID)
+				d := w.Dispatches[0]
+				if idle == nil {
+					steps := strings.Join(w.NextSteps, "\n")
+					if d.ExecStatus != protocol.ExecTimedOut || d.ErrorMessage != "worker exceeded idle timeout" ||
+						!strings.Contains(steps, "forkeep send --task "+sp.TaskID+" --body-file <file> --idle-timeout 0 --json") || strings.Contains(steps, "--wall-timeout") {
+						t.Fatalf("expected idle timeout and recovery hint: %+v", w)
+					}
+				} else if d.ExecStatus != protocol.ExecCompleted || d.Report == nil || d.Report.Summary != "done" {
+					t.Fatalf("expected silent worker to finish: %+v", w)
+				}
+			})
+		}
+	}
+}
+
+func TestInvalidIdleTimeoutBeforeSideEffects(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: `cat >/dev/null; echo '{"type":"session","id":"live"}'; exec sleep 30`})
+	req := protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Name: "coder"}
+	sp, err := eng.Spawn(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+	for _, sec := range []int{-1, 5} {
+		req.Reuse, req.IdleTimeoutSec = true, &sec
+		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_argument") {
+			t.Fatalf("reuse: %v", err)
+		}
+		if _, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
+			t.Fatalf("spawn: %v", err)
+		}
+		if _, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
+			t.Fatalf("retry: %v", err)
+		}
+		if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, Interrupt: true, IdleTimeoutSec: &sec}); !isErrorCode(err, "invalid_argument") {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	if entries, err := os.ReadDir(eng.paths.WorktreesDir); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected worktrees: %v, %v", entries, err)
+	}
+	d, err := eng.store.LatestDispatch(ctx, sp.TaskID)
+	if err != nil || d.ID != sp.DispatchID || d.ExecStatus != protocol.ExecRunning || d.PID <= 0 || syscall.Kill(d.PID, 0) != nil {
+		t.Fatalf("original dispatch interrupted: %+v, %v", d, err)
+	}
+}
+
+func TestRecentToolActions(t *testing.T) {
+	ctx := context.Background()
+	const script = `cat >/dev/null
+		echo '{"type":"tool","id":"a","phase":"started","text":"bash: pwd"}'
+		echo '{"type":"tool","id":"a","phase":"completed","text":"finished"}'
+		echo '{"type":"tool","text":"file_change: a.go"}'
+		echo '{"type":"session","id":"live"}'
+		exec sleep 30`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+	ps, err := eng.PS(ctx, repo, true, false)
+	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, []string{"bash: pwd", "file_change: a.go"}) {
+		t.Fatalf("recent actions: %+v, %v", ps, err)
+	}
+	logs, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: sp.DispatchID})
+	if err != nil || len(logs.Events) < 3 || logs.Events[1].ToolPhase != protocol.ToolPhaseCompleted || logs.Events[1].ToolID != "a" {
+		t.Fatalf("tool log: %+v, %v", logs, err)
+	}
+}
+
+func TestWaitTeardownTimeoutHint(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t, fakeDriver{id: "fake"})
+	task := protocol.Task{ID: "task_a", Status: protocol.TaskDormant, RepoRoot: repo, WorktreePath: repo, SessionAgentID: "fake", ProviderSessionID: "session"}
+	disp := protocol.Dispatch{ID: "disp_a", TaskID: task.ID, AgentID: "fake", ProviderSessionID: "session", ExecStatus: protocol.ExecTimedOut,
+		ErrorMessage: "worker exceeded teardown grace period without final message"}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{disp.ID}})
+	steps := strings.Join(w.NextSteps, "\n")
+	if err != nil || !strings.Contains(steps, "forkeep logs disp_a") || !strings.Contains(steps, "forkeep send --task task_a --body-file <file> --json") || strings.Contains(steps, "-timeout") {
+		t.Fatalf("teardown recovery: %s, %v", steps, err)
+	}
 }
 
 func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
@@ -533,7 +695,8 @@ func TestParallelWaitAnyBreakerInheritanceAndHistoricalWait(t *testing.T) {
 	spA, _ := engT.Spawn(ctx, protocol.SpawnRequest{Agent: "to", Name: "coder", Mode: protocol.ModeReadonly, SpecFile: briefT, Cwd: repoT, WallTimeoutSec: 1})
 	wA, _ := engT.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spA.DispatchID}, BudgetSec: 10})
 	if steps := strings.Join(wA.NextSteps, "\n"); !strings.Contains(steps, "final_message.md") ||
-		!strings.Contains(steps, "forkeep send --task "+spA.TaskID) || strings.Contains(steps, "--task coder") {
+		!strings.Contains(steps, "forkeep send --task "+spA.TaskID+" --body-file <file> --wall-timeout 3600 --json") ||
+		strings.Contains(steps, "--idle-timeout") || strings.Contains(steps, "--task coder") {
 		t.Fatalf("active dormant timeout must recommend immutable task id + final_message.md: %s", steps)
 	}
 	_, _ = engT.CloseTask(ctx, protocol.CloseRequest{TaskID: "coder", Cwd: repoT})
@@ -654,7 +817,10 @@ func TestProcessReapStopAllActiveAndOrphanReconciliation(t *testing.T) {
 	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "ig", script: ignoreTerm}, fakeDriver{id: "stray", script: strayPipe})
 
 	// Stray background child inheriting stdio pipes is reaped without causing timed_out.
-	spStray, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "stray", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo, WallTimeoutSec: 3, IdleTimeoutSec: 2})
+	spStray, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "stray", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo, WallTimeoutSec: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if wS, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spStray.DispatchID}, BudgetSec: 8}); !wS.AllSettled || wS.Dispatches[0].ExecStatus != protocol.ExecCompleted {
 		t.Fatalf("stray child caused non-completed settle: %+v", wS)
 	}

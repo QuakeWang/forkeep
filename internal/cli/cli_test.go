@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +18,93 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
 )
+
+func TestDispatchIdleTimeout(t *testing.T) {
+	for _, cmd := range []string{"spawn", "send", "retry"} {
+		for _, value := range []string{"", "0", "10", "600"} {
+			c := command{FlagSet: flag.NewFlagSet(cmd, flag.ContinueOnError)}
+			var req any
+			switch cmd {
+			case "spawn":
+				r := new(protocol.SpawnRequest)
+				c.dispatchFlags(&r.Model, &r.Effort, &r.WallTimeoutSec, &r.IdleTimeoutSec)
+				req = r
+			case "send":
+				r := new(protocol.SendRequest)
+				c.dispatchFlags(&r.Model, &r.Effort, &r.WallTimeoutSec, &r.IdleTimeoutSec)
+				req = r
+			case "retry":
+				r := new(protocol.RetryRequest)
+				c.dispatchFlags(&r.Model, &r.Effort, &r.WallTimeoutSec, &r.IdleTimeoutSec)
+				req = r
+			}
+			if value != "" {
+				c.args = []string{"--idle-timeout", value}
+			}
+			if err := c.parseNoPositional(); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(req)
+			var body map[string]json.RawMessage
+			if err != nil || json.Unmarshal(raw, &body) != nil || string(body["idle_timeout_sec"]) != value {
+				t.Fatalf("%s %v: unexpected payload %s, %v", cmd, c.args, raw, err)
+			}
+		}
+		for _, value := range []string{"-1", "1", "9", "abc"} {
+			args := []string{cmd, "--json", "--idle-timeout", value}
+			var out, stderr bytes.Buffer
+			code := Run(args, &out, &stderr)
+			if code != 1 || !strings.Contains(out.String(), `"invalid_argument"`) {
+				t.Fatalf("%v: exit=%d output=%s", args, code, &out)
+			}
+		}
+	}
+}
+
+func TestPrintToolEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   protocol.NormalizedEvent
+		want string
+	}{
+		{
+			name: "started with id and command",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseStarted, Text: "bash: go test ./..."},
+			want: "started (item_1) bash: go test ./...",
+		},
+		{
+			name: "started without id keeps command text",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseStarted, Text: "bash: pwd"},
+			want: "] bash: pwd\n",
+		},
+		{
+			name: "completed with id",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted},
+			want: "] completed (item_1)\n",
+		},
+		{
+			name: "unphased tool event unchanged",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, Text: "file_change: a.go"},
+			want: "] file_change: a.go\n",
+		},
+	} {
+		var out bytes.Buffer
+		c := command{stdout: &out, encoder: json.NewEncoder(&out)}
+		c.printEvent(tc.ev)
+		if !strings.Contains(out.String(), tc.want) {
+			t.Errorf("%s: got %q, want substring %q", tc.name, out.String(), tc.want)
+		}
+	}
+
+	var out bytes.Buffer
+	c := command{stdout: &out, encoder: json.NewEncoder(&out), asJSON: true}
+	ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted}
+	c.printEvent(ev)
+	var got protocol.NormalizedEvent
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Text != "" || got.ToolID != ev.ToolID || got.ToolPhase != ev.ToolPhase {
+		t.Fatalf("unexpected JSON: %s, %v", &out, err)
+	}
+}
 
 func TestPrintDoctorPolicy(t *testing.T) {
 	var out bytes.Buffer

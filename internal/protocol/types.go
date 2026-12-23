@@ -72,13 +72,18 @@ const (
 type EventKind string
 
 const (
-	EventSessionBound EventKind = "session_bound"
-	EventThought      EventKind = "thought"
-	EventToolCall     EventKind = "tool_call"
+	EventSessionBound  EventKind = "session_bound"
+	EventThought       EventKind = "thought"
+	EventToolCall      EventKind = "tool_call"
 	EventMessage       EventKind = "message"
 	EventError         EventKind = "error"
 	EventUsage         EventKind = "usage"
 	EventTurnCompleted EventKind = "turn_completed"
+)
+
+const (
+	ToolPhaseStarted   = "started"
+	ToolPhaseCompleted = "completed"
 )
 
 type ErrorBody struct {
@@ -164,6 +169,8 @@ type NormalizedEvent struct {
 	Seq               int64           `json:"seq"`
 	Timestamp         int64           `json:"ts"`
 	Kind              EventKind       `json:"kind"`
+	ToolID            string          `json:"tool_id,omitempty"`
+	ToolPhase         string          `json:"tool_phase,omitempty"`
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
 	Usage             *TokenUsage     `json:"usage,omitempty"`
@@ -207,7 +214,7 @@ type SpawnRequest struct {
 	CallerDepth       *int          `json:"caller_depth,omitempty"`
 	Sandbox           SandboxPolicy `json:"sandbox,omitempty"`
 	WallTimeoutSec    int           `json:"wall_timeout_sec,omitempty"`
-	IdleTimeoutSec    int           `json:"idle_timeout_sec,omitempty"`
+	IdleTimeoutSec    *int          `json:"idle_timeout_sec,omitempty"`
 	AllowInPlaceNoGit bool          `json:"allow_in_place_no_git,omitempty"`
 	AllowSharedEdit   bool          `json:"allow_shared_edit,omitempty"`
 }
@@ -229,16 +236,16 @@ type SpawnResponse struct {
 }
 
 type SendRequest struct {
-	TaskID         string `json:"task_id"`
-	BodyFile       string `json:"body_file"`
-	Cwd            string `json:"cwd,omitempty"`
-	Interrupt      bool   `json:"interrupt,omitempty"`
+	TaskID          string `json:"task_id"`
+	BodyFile        string `json:"body_file"`
+	Cwd             string `json:"cwd,omitempty"`
+	Interrupt       bool   `json:"interrupt,omitempty"`
 	PromoteEdit     bool   `json:"promote_edit,omitempty"`
 	AllowSharedEdit bool   `json:"allow_shared_edit,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
-	WallTimeoutSec int    `json:"wall_timeout_sec,omitempty"`
-	IdleTimeoutSec int    `json:"idle_timeout_sec,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	WallTimeoutSec  int    `json:"wall_timeout_sec,omitempty"`
+	IdleTimeoutSec  *int   `json:"idle_timeout_sec,omitempty"`
 }
 
 type RetryRequest struct {
@@ -250,7 +257,7 @@ type RetryRequest struct {
 	Model          string `json:"model,omitempty"`
 	Effort         string `json:"effort,omitempty"`
 	WallTimeoutSec int    `json:"wall_timeout_sec,omitempty"`
-	IdleTimeoutSec int    `json:"idle_timeout_sec,omitempty"`
+	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"`
 }
 
 type WaitRequest struct {

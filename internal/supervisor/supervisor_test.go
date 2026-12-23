@@ -73,11 +73,13 @@ type stubTurnDriver struct {
 	script string
 }
 
-func (stubTurnDriver) ID() string                                         { return "stub" }
-func (stubTurnDriver) BinaryName() string                                 { return "sh" }
-func (stubTurnDriver) ProbeHealth(context.Context) protocol.HealthReport  { return protocol.HealthReport{} }
+func (stubTurnDriver) ID() string         { return "stub" }
+func (stubTurnDriver) BinaryName() string { return "sh" }
+func (stubTurnDriver) ProbeHealth(context.Context) protocol.HealthReport {
+	return protocol.HealthReport{}
+}
 func (stubTurnDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) { return nil, nil }
-func (stubTurnDriver) ResumeHint(string, string) string                   { return "" }
+func (stubTurnDriver) ResumeHint(string, string) string                         { return "" }
 func (d stubTurnDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
 	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}}, nil
 }
@@ -90,7 +92,83 @@ func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	case "ERR_EMPTY":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventError}}
 	}
+	if phase, id, ok := strings.Cut(string(line), " "); ok && (phase == protocol.ToolPhaseStarted || phase == protocol.ToolPhaseCompleted) {
+		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, ToolPhase: phase, ToolID: id}}
+	}
 	return nil
+}
+
+func TestRunIdleWatchdog(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	const wall = 600 * time.Millisecond
+	for _, tc := range []struct {
+		name, script string
+		disableIdle  bool
+		wantStatus   protocol.ExecStatus
+		wantError    string
+	}{
+		{"active", "echo started a; sleep 0.5; echo completed a; echo MSG", false, protocol.ExecCompleted, ""},
+		{"resume", "echo started a; sleep 0.5; echo completed a; echo MSG; exec sleep 10", false, protocol.ExecTimedOut, "worker exceeded idle timeout"},
+		{"parallel", "echo started a; echo started b; echo started b; echo completed a; echo completed a; sleep 0.5; echo completed b; echo MSG; exec sleep 10", false, protocol.ExecTimedOut, "worker exceeded idle timeout"},
+		{"missing completion", "echo started a; exec sleep 10", false, protocol.ExecTimedOut, "worker exceeded wall timeout"},
+		{"oversized parallel", "echo started a; echo started b; head -c 16777217 /dev/zero; echo; echo completed a; sleep 0.5; echo completed b; echo MSG", false, protocol.ExecCompleted, ""},
+		{"oversized missing completion", "echo started a; printf 'completed a '; head -c 16777217 /dev/zero; echo; exec sleep 10", false, protocol.ExecTimedOut, "worker exceeded wall timeout"},
+		{"disabled", "sleep 0.5; echo MSG", true, protocol.ExecCompleted, ""},
+		{"disabled wall", "exec sleep 10", true, protocol.ExecTimedOut, "worker exceeded wall timeout"},
+		{"disabled cancel", "exec sleep 10", true, protocol.ExecStopped, "stopped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			if tc.wantStatus == protocol.ExecStopped {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, wall)
+				defer cancel()
+			}
+			p := RunParams{
+				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubTurnDriver{script: tc.script},
+				IdleTimeout: idle, DisableIdleTimeout: tc.disableIdle, WallTimeout: 4 * time.Second,
+			}
+			// Allow the oversized write to finish before the wall timer fires under -race.
+			oversized := strings.HasPrefix(tc.name, "oversized")
+			if tc.wantError == "worker exceeded wall timeout" && !oversized {
+				p.WallTimeout = wall
+			}
+			res := Run(ctx, p)
+			if res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantError {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if strings.Contains(tc.script, "echo MSG") && res.LastMessage == "" {
+				t.Fatalf("worker did not reach the message after the silent interval: %+v", res)
+			}
+			if oversized && !res.SkippedOversizedStdout {
+				t.Fatal("expected an oversized stdout line")
+			}
+		})
+	}
+}
+
+func TestRunBufferedCompletionResetsIdle(t *testing.T) {
+	t.Parallel()
+	const idle = 300 * time.Millisecond
+	var completed time.Time
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver:      stubTurnDriver{script: `printf 'started a\ncompleted a\n'; exec sleep 10`},
+		IdleTimeout: idle, WallTimeout: 4 * time.Second,
+		OnEvent: func(ev protocol.NormalizedEvent) {
+			switch ev.ToolPhase {
+			case protocol.ToolPhaseStarted:
+				// Delay parsing the completion already buffered by the same read.
+				time.Sleep(2 * idle)
+			case protocol.ToolPhaseCompleted:
+				completed = time.Now()
+			}
+		},
+	})
+	if completed.IsZero() || time.Since(completed) < idle || res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" {
+		t.Fatalf("expected a fresh idle interval after buffered completion: completed=%v result=%+v", completed, res)
+	}
 }
 
 func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {

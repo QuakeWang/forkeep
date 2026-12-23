@@ -30,21 +30,22 @@ const (
 )
 
 type RunParams struct {
-	TaskID         string
-	DispatchID     string
-	Depth          int
-	SocketPath     string
-	DataDir        string
-	ArtifactDir    string
-	WorkDir        string
-	Driver         driver.Driver
-	LaunchSpec     driver.LaunchSpec
-	WallTimeout    time.Duration
-	IdleTimeout    time.Duration
-	TeardownGrace  time.Duration
-	OnStarted      func(pid, pgid int)
-	OnSessionBound func(sessionID string)
-	OnEvent        func(ev protocol.NormalizedEvent)
+	TaskID             string
+	DispatchID         string
+	Depth              int
+	SocketPath         string
+	DataDir            string
+	ArtifactDir        string
+	WorkDir            string
+	Driver             driver.Driver
+	LaunchSpec         driver.LaunchSpec
+	WallTimeout        time.Duration
+	IdleTimeout        time.Duration
+	DisableIdleTimeout bool
+	TeardownGrace      time.Duration
+	OnStarted          func(pid, pgid int)
+	OnSessionBound     func(sessionID string)
+	OnEvent            func(ev protocol.NormalizedEvent)
 }
 
 type RunResult struct {
@@ -195,6 +196,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		totalUsage             protocol.TokenUsage
 		hasUsage               bool
 		lastActivityNs         atomic.Int64
+		activeToolCount        atomic.Int32
 		turnCompleted          atomic.Bool
 		teardownKilled         atomic.Bool
 		timedOutKind           string
@@ -203,6 +205,15 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
 
+	// Only the stdout reader mutates activeTools. Publish a fresh idle window
+	// before the watchdog can observe the last tool leaving.
+	activeTools := make(map[string]struct{})
+	publishToolCount := func() {
+		if len(activeTools) == 0 {
+			lastActivityNs.Store(time.Now().UnixNano())
+		}
+		activeToolCount.Store(int32(len(activeTools)))
+	}
 	recordEvent := func(ev protocol.NormalizedEvent) {
 		seq++
 		ev.Seq = seq
@@ -222,6 +233,20 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			hasUsage = true
 		}
 		switch ev.Kind {
+		case protocol.EventToolCall:
+			if ev.ToolID == "" {
+				break
+			}
+			switch ev.ToolPhase {
+			case protocol.ToolPhaseStarted:
+				activeTools[ev.ToolID] = struct{}{}
+				publishToolCount()
+			case protocol.ToolPhaseCompleted:
+				if _, ok := activeTools[ev.ToolID]; ok {
+					delete(activeTools, ev.ToolID)
+					publishToolCount()
+				}
+			}
 		case protocol.EventMessage:
 			if strings.TrimSpace(ev.Text) != "" {
 				lastMsg = ev.Text
@@ -268,8 +293,13 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		}
 		wallTimer := time.NewTimer(wall)
 		defer wallTimer.Stop()
-		idleTick := time.NewTicker(2 * time.Second)
-		defer idleTick.Stop()
+		var idleTickC <-chan time.Time
+		if !p.DisableIdleTimeout {
+			checkEvery := min(2*time.Second, max(50*time.Millisecond, idle/4))
+			idleTick := time.NewTicker(checkEvery)
+			defer idleTick.Stop()
+			idleTickC = idleTick.C
+		}
 
 		for {
 			select {
@@ -310,8 +340,8 @@ func Run(ctx context.Context, p RunParams) RunResult {
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
 				return
-			case <-idleTick.C:
-				if turnCompleted.Load() {
+			case <-idleTickC:
+				if turnCompleted.Load() || activeToolCount.Load() > 0 {
 					continue
 				}
 				last := time.Unix(0, lastActivityNs.Load())

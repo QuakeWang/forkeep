@@ -375,7 +375,20 @@ func (e *Engine) prepareLaunchSpec(ctx context.Context, drv driver.Driver, workD
 	return spec, err
 }
 
+func validateIdleOverride(sec *int) error {
+	if sec == nil {
+		return nil
+	}
+	if err := config.ValidateIdleTimeoutSec(*sec); err != nil {
+		return &protocol.ErrorBody{Code: "invalid_argument", Message: err.Error()}
+	}
+	return nil
+}
+
 func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol.SpawnResponse, error) {
+	if err := validateIdleOverride(req.IdleTimeoutSec); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	depth := 0
 	if req.CallerDepth != nil {
 		depth = *req.CallerDepth + 1
@@ -641,6 +654,9 @@ func (e *Engine) continuationPolicy(mode protocol.TaskMode, sandbox protocol.San
 }
 
 func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
+	if err := validateIdleOverride(req.IdleTimeoutSec); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	flagName := "--spec-file"
 	if kind == protocol.DispatchFollowup && reuseReq == nil {
 		flagName = "--body-file"
@@ -879,7 +895,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	return e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
 }
 
-func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec, idleSec int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
+func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec int, idleSec *int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
 	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
 	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
 	if err != nil {
@@ -921,7 +937,15 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	}, nil
 }
 
-func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec, idleSec int) {
+func resolveIdleTimeout(cfgSec int, override *int) (time.Duration, bool) {
+	sec := cfgSec
+	if override != nil {
+		sec = *override
+	}
+	return time.Duration(sec) * time.Second, sec == 0
+}
+
+func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec int, idleSec *int) {
 	launchSpec.WorkDir = task.WorktreePath
 	launchSpec.Model = disp.ResolvedModel
 	launchSpec.Effort = disp.ResolvedEffort
@@ -938,9 +962,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	if wallSec <= 0 {
 		wallSec = e.cfg.WallTimeoutSec
 	}
-	if idleSec <= 0 {
-		idleSec = e.cfg.IdleTimeoutSec
-	}
+	idleTimeout, disableIdleTimeout := resolveIdleTimeout(e.cfg.IdleTimeoutSec, idleSec)
 
 	go func() {
 		defer func() {
@@ -952,17 +974,18 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		}()
 
 		res := supervisor.Run(runCtx, supervisor.RunParams{
-			TaskID:      task.ID,
-			DispatchID:  disp.ID,
-			Depth:       disp.Depth,
-			SocketPath:  e.paths.SocketPath,
-			DataDir:     e.paths.DataDir,
-			ArtifactDir: disp.ArtifactDir,
-			WorkDir:     task.WorktreePath,
-			Driver:      drv,
-			LaunchSpec:  launchSpec,
-			WallTimeout: time.Duration(wallSec) * time.Second,
-			IdleTimeout: time.Duration(idleSec) * time.Second,
+			TaskID:             task.ID,
+			DispatchID:         disp.ID,
+			Depth:              disp.Depth,
+			SocketPath:         e.paths.SocketPath,
+			DataDir:            e.paths.DataDir,
+			ArtifactDir:        disp.ArtifactDir,
+			WorkDir:            task.WorktreePath,
+			Driver:             drv,
+			LaunchSpec:         launchSpec,
+			WallTimeout:        time.Duration(wallSec) * time.Second,
+			IdleTimeout:        idleTimeout,
+			DisableIdleTimeout: disableIdleTimeout,
 			OnStarted: func(pid, pgid int) {
 				ap.pgid = pgid
 				_ = e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid)
@@ -972,7 +995,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			},
 			OnEvent: func(ev protocol.NormalizedEvent) {
 				ap.lastActivityAt.Store(ev.Timestamp)
-				if ev.Kind == protocol.EventToolCall && ev.Text != "" {
+				if ev.Kind == protocol.EventToolCall && ev.ToolPhase != protocol.ToolPhaseCompleted && ev.Text != "" {
 					ap.mu.Lock()
 					ap.recentActions = append(ap.recentActions, ev.Text)
 					if len(ap.recentActions) > 5 {
