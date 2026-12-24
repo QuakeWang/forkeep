@@ -506,13 +506,22 @@ func RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branchName stri
 	return nil
 }
 
+const (
+	emptyTreeSHA1   = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	emptyTreeSHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+)
+
 func EmptyTreeSHA(ctx context.Context, dir string) string {
 	if out, err := runGit(ctx, dir, "hash-object", "-t", "tree", "/dev/null"); err == nil {
 		if sha := strings.TrimSpace(out); sha != "" {
 			return sha
 		}
 	}
-	return "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	return emptyTreeSHA1
+}
+
+func IsEmptyTreeSHA(sha string) bool {
+	return sha == emptyTreeSHA1 || sha == emptyTreeSHA256
 }
 
 // SanitizeGitEnv strips Git repository override variables so subprocesses resolve their repo from Dir.

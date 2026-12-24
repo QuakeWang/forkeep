@@ -173,6 +173,7 @@ type NormalizedEvent struct {
 	ToolPhase         string          `json:"tool_phase,omitempty"`
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
+	ErrorFallback     bool            `json:"-"` // Use only if no earlier error supplied a message.
 	Usage             *TokenUsage     `json:"usage,omitempty"`
 	TurnCompleted     bool            `json:"turn_completed,omitempty"`
 	Raw               json.RawMessage `json:"raw,omitempty"`

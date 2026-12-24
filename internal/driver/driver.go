@@ -43,7 +43,8 @@ type LaunchSpec struct {
 type CommandSpec struct {
 	Binary string
 	Args   []string
-	Stdin  string // Non-empty when prompt is piped over stdin instead of argv.
+	Stdin  string   // Non-empty when prompt is piped over stdin instead of argv.
+	Env    []string // Optional KEY=VALUE overrides appended to the inherited environment.
 }
 
 type Driver interface {
@@ -127,7 +128,7 @@ func runProbeCommand(cmd *exec.Cmd) error {
 	return err
 }
 
-func probeBinaryVersion(ctx context.Context, agentID, binary string) protocol.HealthReport {
+func probeBinaryVersion(ctx context.Context, agentID, binary string, env ...string) protocol.HealthReport {
 	path, err := exec.LookPath(binary)
 	if err != nil {
 		return protocol.HealthReport{AgentID: agentID, Note: err.Error()}
@@ -135,6 +136,9 @@ func probeBinaryVersion(ctx context.Context, agentID, binary string) protocol.He
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := probeCommand(ctx, path, "--version")
+	if len(env) != 0 {
+		cmd.Env = append(cmd.Environ(), env...)
+	}
 	var stdout, stderr probeOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	rep := protocol.HealthReport{AgentID: agentID, Binary: path}
@@ -151,14 +155,15 @@ func formatResumeHint(workDir, binary, flag, sessionID string) string {
 	if sessionID == "" {
 		return ""
 	}
-	resumeCmd := shellQuote(binary) + " " + flag + " " + shellQuote(sessionID)
+	resumeCmd := ShellQuote(binary) + " " + flag + " " + ShellQuote(sessionID)
 	if workDir == "" {
 		return resumeCmd
 	}
-	return fmt.Sprintf("cd %s && %s", shellQuote(workDir), resumeCmd)
+	return fmt.Sprintf("cd %s && %s", ShellQuote(workDir), resumeCmd)
 }
 
-func shellQuote(s string) string {
+// ShellQuote quotes a single argument for a POSIX shell.
+func ShellQuote(s string) string {
 	if s == "" {
 		return "''"
 	}

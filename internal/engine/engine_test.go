@@ -295,6 +295,94 @@ func TestRecentToolActions(t *testing.T) {
 	}
 }
 
+func TestWaitAgyPermissionDeniedHints(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t, driver.AgyDriver{})
+	nonGit := filepath.Join(t.TempDir(), "user's files")
+	if err := os.Mkdir(nonGit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	waitSteps := func(id string) string {
+		t.Helper()
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{id}})
+		if err != nil || !w.AllSettled {
+			t.Fatalf("wait: %+v, %v", w, err)
+		}
+		return strings.Join(w.NextSteps, "\n")
+	}
+	managedWT := filepath.Join(t.TempDir(), "managed-wt")
+	if err := os.Mkdir(managedWT, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, session, dir, wt, base string
+		mode                         protocol.TaskMode
+		sandbox                      protocol.SandboxPolicy
+		want                         []string
+		forbid                       []string
+	}{
+		{"readonly", "s1", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
+			[]string{"--promote-edit", "resume_command", "agy -r s1"}, []string{"writable_dirs"}},
+		{"unbound", "", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
+			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{"--promote-edit", "resume_command"}},
+		{"unborn", "", repo, repo, workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
+			[]string{"forkeep spawn --agent agy --mode edit --worktree current --cwd " + driver.ShellQuote(repo)}, []string{"--allow-in-place-no-git", "--promote-edit"}},
+		{"non_git", "s2", nonGit, nonGit, "", protocol.ModeReadonly, protocol.SandboxReadonly,
+			[]string{"--allow-in-place-no-git --cwd " + driver.ShellQuote(nonGit), "resume_command"}, []string{"--promote-edit"}},
+		{"edit", "s3", repo, repo, "abc123", protocol.ModeEdit, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--promote-edit"}},
+		{"pinned", "", repo, managedWT, "abc123", protocol.ModeEdit, protocol.SandboxReadonly,
+			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{managedWT, "writable_dirs", "--promote-edit"}},
+	} {
+		task := protocol.Task{ID: "task_" + tc.name, Status: protocol.TaskDormant, Mode: tc.mode,
+			RepoRoot: tc.dir, WorktreePath: tc.wt, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
+		disp := protocol.Dispatch{ID: "disp_" + tc.name, TaskID: task.ID, AgentID: "agy", SeqNo: 1,
+			SandboxPolicy: tc.sandbox, ProviderSessionID: tc.session, ExecStatus: protocol.ExecCrashed, ErrorMessage: "agy headless permission denied: run_command"}
+		if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+			t.Fatal(err)
+		}
+		steps := waitSteps(disp.ID)
+		for _, w := range tc.want {
+			if !strings.Contains(steps, w) {
+				t.Errorf("%s: missing %q in %s", tc.name, w, steps)
+			}
+		}
+		for _, f := range tc.forbid {
+			if strings.Contains(steps, f) {
+				t.Errorf("%s: unexpected %q in %s", tc.name, f, steps)
+			}
+		}
+	}
+
+	if err := eng.store.UpdateTaskStatus(ctx, "task_readonly", protocol.TaskClosed); err != nil {
+		t.Fatal(err)
+	}
+	if steps := waitSteps("disp_readonly"); strings.Contains(steps, "--promote-edit") || strings.Contains(steps, "resume_command") {
+		t.Fatalf("closed task should not emit recovery actions: %s", steps)
+	}
+
+	// Timeout-wrapped permission denial matches; mid-sentence mention in arbitrary text does not.
+	for _, tc := range []struct {
+		id, errMsg string
+		status     protocol.ExecStatus
+		wantHint   bool
+	}{
+		{"wrapped", "worker exceeded wall timeout after provider error: agy headless permission denied: command (Bash)", protocol.ExecTimedOut, true},
+		{"quoted", "partial draft mentioning agy headless permission denied in prose", protocol.ExecCrashed, false},
+	} {
+		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: protocol.ModeReadonly,
+			RepoRoot: repo, WorktreePath: repo, BaseCommit: "abc123", SessionAgentID: "agy", ProviderSessionID: "s_" + tc.id}
+		disp := protocol.Dispatch{ID: "disp_" + tc.id, TaskID: task.ID, AgentID: "agy", SeqNo: 1,
+			SandboxPolicy: protocol.SandboxReadonly, ProviderSessionID: "s_" + tc.id, ExecStatus: tc.status, ErrorMessage: tc.errMsg}
+		if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
+			t.Fatal(err)
+		}
+		if steps := waitSteps(disp.ID); strings.Contains(steps, "--promote-edit") != tc.wantHint {
+			t.Errorf("%s: promote-edit=%v in %s", tc.id, !tc.wantHint, steps)
+		}
+	}
+}
+
 func TestWaitTeardownTimeoutHint(t *testing.T) {
 	ctx := context.Background()
 	eng, repo, _ := setupEngineTest(t, fakeDriver{id: "fake"})

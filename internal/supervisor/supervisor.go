@@ -102,7 +102,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	cmd := exec.Command(binPath, cmdSpec.Args...)
 	cmd.Dir = p.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = buildWorkerEnv(p.TaskID, p.DispatchID, p.Depth, p.SocketPath, p.DataDir)
+	cmd.Env = buildWorkerEnv(p, cmdSpec)
 
 	var stdinPipe io.WriteCloser
 	if cmdSpec.Stdin != "" {
@@ -189,6 +189,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		seq                    int64
 		lastMsg                string
 		lastErr                string
+		fallbackErr            string
 		terminalErr            bool
 		skippedOversizedStdout bool
 		oversizedAfterLastMsg  bool
@@ -256,7 +257,13 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		case protocol.EventError:
 			terminalErr = true
 			if strings.TrimSpace(ev.Text) != "" {
-				lastErr = ev.Text
+				if ev.ErrorFallback {
+					if fallbackErr == "" {
+						fallbackErr = ev.Text
+					}
+				} else {
+					lastErr = ev.Text
+				}
 			}
 		}
 		if ev.TurnCompleted && !terminalErr {
@@ -462,7 +469,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			result.ErrorMessage = "process terminated after teardown grace period following completed turn"
 		} else if terminalErr {
 			result.ExecStatus = protocol.ExecTimedOut
-			result.ErrorMessage = formatTimeoutWithError("worker exceeded teardown grace period", lastErr, stderrJoined)
+			result.ErrorMessage = formatTimeoutWithError("worker exceeded teardown grace period", lastErr, fallbackErr, stderrJoined)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = "worker exceeded teardown grace period without final message"
@@ -473,7 +480,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			result.ErrorMessage = fmt.Sprintf("completed turn preserved after %s timeout during exit teardown", timedOutKind)
 		} else if terminalErr {
 			result.ExecStatus = protocol.ExecTimedOut
-			result.ErrorMessage = formatTimeoutWithError(fmt.Sprintf("worker exceeded %s timeout", timedOutKind), lastErr, stderrJoined)
+			result.ErrorMessage = formatTimeoutWithError(fmt.Sprintf("worker exceeded %s timeout", timedOutKind), lastErr, fallbackErr, stderrJoined)
 		} else {
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = fmt.Sprintf("worker exceeded %s timeout", timedOutKind)
@@ -484,12 +491,18 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 		if result.ErrorMessage == "" {
+			result.ErrorMessage = TruncateSummary(fallbackErr)
+		}
+		if result.ErrorMessage == "" {
 			result.ErrorMessage = TruncateSummary(waitErr.Error())
 		}
 	case terminalErr:
 		result.ExecStatus = protocol.ExecCrashed
 		if result.ErrorMessage == "" {
 			result.ErrorMessage = truncateStderr(stderrJoined)
+		}
+		if result.ErrorMessage == "" {
+			result.ErrorMessage = TruncateSummary(fallbackErr)
 		}
 		if result.ErrorMessage == "" {
 			result.ErrorMessage = "provider reported an error event"
@@ -558,9 +571,9 @@ func streamLines(r io.Reader, maxLineBytes int, onRaw func([]byte), onLine func(
 	}
 }
 
-func buildWorkerEnv(taskID, dispatchID string, depth int, socketPath, dataDir string) []string {
+func buildWorkerEnv(p RunParams, cmdSpec driver.CommandSpec) []string {
 	var env []string
-	for _, kv := range workspace.SanitizeGitEnv(os.Environ()) {
+	for _, kv := range workspace.SanitizeGitEnv(append(os.Environ(), cmdSpec.Env...)) {
 		if strings.HasPrefix(kv, "FORKEEP_DISPATCH_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_TASK_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_DEPTH=") ||
@@ -571,11 +584,11 @@ func buildWorkerEnv(taskID, dispatchID string, depth int, socketPath, dataDir st
 		env = append(env, kv)
 	}
 	return append(env,
-		"FORKEEP_TASK_ID="+taskID,
-		"FORKEEP_DISPATCH_ID="+dispatchID,
-		"FORKEEP_DEPTH="+strconv.Itoa(depth),
-		"FORKEEP_SOCK="+socketPath,
-		"FORKEEP_HOME="+dataDir,
+		"FORKEEP_TASK_ID="+p.TaskID,
+		"FORKEEP_DISPATCH_ID="+p.DispatchID,
+		"FORKEEP_DEPTH="+strconv.Itoa(p.Depth),
+		"FORKEEP_SOCK="+p.SocketPath,
+		"FORKEEP_HOME="+p.DataDir,
 	)
 }
 
@@ -636,12 +649,15 @@ const (
 	stderrTruncationNotice  = "\n... [truncated at 4 KiB; see raw.stderr.log in artifact_dir for full stderr]"
 )
 
-func formatTimeoutWithError(prefix, lastErr, stderrJoined string) string {
+func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string) string {
 	if msg := strings.TrimSpace(lastErr); msg != "" {
 		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
 	}
 	if msg := strings.TrimSpace(stderrJoined); msg != "" {
 		return truncateStderr(fmt.Sprintf("%s after provider error: %s", prefix, msg))
+	}
+	if msg := strings.TrimSpace(fallbackErr); msg != "" {
+		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
 	}
 	return prefix + " after provider error"
 }
