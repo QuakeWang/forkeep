@@ -310,28 +310,32 @@ func TestWaitAgyPermissionDeniedHints(t *testing.T) {
 		}
 		return strings.Join(w.NextSteps, "\n")
 	}
+	managedWT := filepath.Join(t.TempDir(), "managed-wt")
+	if err := os.Mkdir(managedWT, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name, session, dir, base string
-		mode                     protocol.TaskMode
-		sandbox                  protocol.SandboxPolicy
-		want                     []string
-		forbid                   []string
+		name, session, dir, wt, base string
+		mode                         protocol.TaskMode
+		sandbox                      protocol.SandboxPolicy
+		want                         []string
+		forbid                       []string
 	}{
-		{"readonly", "s1", repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
+		{"readonly", "s1", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
 			[]string{"--promote-edit", "resume_command", "agy -r s1"}, []string{"writable_dirs"}},
-		{"unbound", "", repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
+		{"unbound", "", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
 			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{"--promote-edit", "resume_command"}},
-		{"unborn", "", repo, workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
+		{"unborn", "", repo, repo, workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
 			[]string{"forkeep spawn --agent agy --mode edit --worktree current --cwd " + driver.ShellQuote(repo)}, []string{"--allow-in-place-no-git", "--promote-edit"}},
-		{"non_git", "s2", nonGit, "", protocol.ModeReadonly, protocol.SandboxReadonly,
+		{"non_git", "s2", nonGit, nonGit, "", protocol.ModeReadonly, protocol.SandboxReadonly,
 			[]string{"--allow-in-place-no-git --cwd " + driver.ShellQuote(nonGit), "resume_command"}, []string{"--promote-edit"}},
-		{"edit", "s3", repo, "abc123", protocol.ModeEdit, protocol.SandboxWorkspaceWrite,
+		{"edit", "s3", repo, repo, "abc123", protocol.ModeEdit, protocol.SandboxWorkspaceWrite,
 			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--promote-edit"}},
-		{"pinned", "", repo, "abc123", protocol.ModeEdit, protocol.SandboxReadonly,
-			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{"writable_dirs", "--promote-edit"}},
+		{"pinned", "", repo, managedWT, "abc123", protocol.ModeEdit, protocol.SandboxReadonly,
+			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{managedWT, "writable_dirs", "--promote-edit"}},
 	} {
 		task := protocol.Task{ID: "task_" + tc.name, Status: protocol.TaskDormant, Mode: tc.mode,
-			RepoRoot: tc.dir, WorktreePath: tc.dir, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
+			RepoRoot: tc.dir, WorktreePath: tc.wt, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
 		disp := protocol.Dispatch{ID: "disp_" + tc.name, TaskID: task.ID, AgentID: "agy", SeqNo: 1,
 			SandboxPolicy: tc.sandbox, ProviderSessionID: tc.session, ExecStatus: protocol.ExecCrashed, ErrorMessage: "agy headless permission denied: run_command"}
 		if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {

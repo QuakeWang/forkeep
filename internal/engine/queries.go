@@ -283,8 +283,8 @@ func agyPermissionDeniedSteps(it protocol.WaitDispatchItem, tk protocol.Task, la
 			steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or run `forkeep send --task %s --promote-edit --body-file <file> --json` if edits or shell commands are needed.", it.TaskID))
 		} else {
 			cwdFlag := ""
-			if tk.WorktreePath != "" {
-				cwdFlag = " --cwd " + driver.ShellQuote(tk.WorktreePath)
+			if cwd := cmp.Or(tk.RepoRoot, tk.WorktreePath); cwd != "" {
+				cwdFlag = " --cwd " + driver.ShellQuote(cwd)
 			}
 			switch {
 			case tk.BaseCommit == "":
