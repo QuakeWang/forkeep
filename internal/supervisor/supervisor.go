@@ -215,6 +215,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		}
 		activeToolCount.Store(int32(len(activeTools)))
 	}
+	cumulativeUsage := driver.ReportsCumulativeUsage(p.Driver)
 	recordEvent := func(ev protocol.NormalizedEvent) {
 		seq++
 		ev.Seq = seq
@@ -228,9 +229,14 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			}
 		}
 		if ev.Usage != nil {
-			totalUsage.InputTokens += ev.Usage.InputTokens
-			totalUsage.CachedInputTokens += ev.Usage.CachedInputTokens
-			totalUsage.OutputTokens += ev.Usage.OutputTokens
+			if cumulativeUsage {
+				totalUsage = *ev.Usage
+			} else {
+				totalUsage.InputTokens += ev.Usage.InputTokens
+				totalUsage.CachedInputTokens += ev.Usage.CachedInputTokens
+				totalUsage.OutputTokens += ev.Usage.OutputTokens
+				totalUsage.ReasoningOutputTokens += ev.Usage.ReasoningOutputTokens
+			}
 			hasUsage = true
 		}
 		switch ev.Kind {

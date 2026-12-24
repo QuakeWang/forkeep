@@ -299,12 +299,26 @@ func TestCodexCommandAndParsing(t *testing.T) {
 		}
 	}
 
-	uEvs := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":80}}`))
-	if len(uEvs) != 1 || uEvs[0].Kind != protocol.EventUsage || !uEvs[0].TurnCompleted || uEvs[0].Usage.InputTokens != 1500 {
+	uEvs := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":80,"reasoning_output_tokens":35}}`))
+	want := protocol.TokenUsage{InputTokens: 1500, CachedInputTokens: 1200, OutputTokens: 80, ReasoningOutputTokens: 35}
+	if len(uEvs) != 1 || uEvs[0].Kind != protocol.EventUsage || !uEvs[0].TurnCompleted || uEvs[0].Usage == nil || *uEvs[0].Usage != want {
 		t.Fatalf("unexpected usage parse: %+v", uEvs)
+	}
+	if got := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"reasoning_output_tokens":5}}`)); len(got) != 1 ||
+		got[0].Kind != protocol.EventTurnCompleted || !got[0].TurnCompleted || got[0].Usage != nil {
+		t.Fatalf("expected completion without a reasoning-only snapshot: %+v", got)
+	}
+	if got := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"reasoning_output_tokens":-1}}`)); len(got) != 1 || got[0].Usage != nil {
+		t.Fatalf("unexpected negative usage: %+v", got)
 	}
 	if bare := d.ParseLine([]byte(`{"type":"turn.completed"}`)); len(bare) != 1 || bare[0].Kind != protocol.EventTurnCompleted || !bare[0].TurnCompleted {
 		t.Fatalf("expected TurnCompleted on bare turn.completed: %+v", bare)
+	}
+}
+
+func TestReportsCumulativeUsage(t *testing.T) {
+	if !ReportsCumulativeUsage(CodexDriver{}) || ReportsCumulativeUsage(AgyDriver{}) {
+		t.Fatal("expected cumulative usage only for Codex")
 	}
 }
 

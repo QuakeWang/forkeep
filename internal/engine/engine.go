@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,12 +32,13 @@ type activeProcess struct {
 }
 
 type Engine struct {
-	store     *store.Store
-	registry  *driver.Registry
-	catalog   *catalog.Resolver
-	cfg       config.Config
-	paths     config.Paths
-	startedAt time.Time
+	store                  *store.Store
+	registry               *driver.Registry
+	catalog                *catalog.Resolver
+	cfg                    config.Config
+	paths                  config.Paths
+	startedAt              time.Time
+	settleWorkspaceTimeout time.Duration
 
 	lifecycle    sync.Mutex // Serialize workspace admission, stopping, and cleanup.
 	mu           sync.Mutex
@@ -945,6 +947,36 @@ func resolveIdleTimeout(cfgSec int, override *int) (time.Duration, bool) {
 	return time.Duration(sec) * time.Second, sec == 0
 }
 
+func resolveCumulativeUsage(current, prev *protocol.TokenUsage, legacyBaseline bool) (delta, total *protocol.TokenUsage) {
+	if current == nil {
+		return nil, nil
+	}
+	tot := *current
+	d := tot
+	if prev != nil {
+		if tot.InputTokens < prev.InputTokens || tot.CachedInputTokens < prev.CachedInputTokens ||
+			tot.OutputTokens < prev.OutputTokens || (!legacyBaseline && tot.ReasoningOutputTokens < prev.ReasoningOutputTokens) {
+			// A reset invalidates this delta, but the snapshot seeds the next dispatch.
+			return nil, &tot
+		}
+		d.InputTokens -= prev.InputTokens
+		d.CachedInputTokens -= prev.CachedInputTokens
+		d.OutputTokens -= prev.OutputTokens
+		if legacyBaseline {
+			// Older reports did not track reasoning, so its increment is unknown.
+			d.ReasoningOutputTokens = 0
+		} else {
+			d.ReasoningOutputTokens -= prev.ReasoningOutputTokens
+		}
+	}
+	d.CachedInputTokens = min(d.CachedInputTokens, d.InputTokens)
+	d.ReasoningOutputTokens = min(d.ReasoningOutputTokens, d.OutputTokens)
+	if d == (protocol.TokenUsage{}) {
+		return nil, &tot
+	}
+	return &d, &tot
+}
+
 func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec int, idleSec *int) {
 	launchSpec.WorkDir = task.WorktreePath
 	launchSpec.Model = disp.ResolvedModel
@@ -1012,17 +1044,30 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			return
 		}
 
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer bgCancel()
-
-		snap := workspace.Snapshot(bgCtx, task.WorktreePath)
+		wsCtx, wsCancel := context.WithTimeout(context.Background(), cmp.Or(e.settleWorkspaceTimeout, 10*time.Second))
+		snap := workspace.Snapshot(wsCtx, task.WorktreePath)
 		var diffRes workspace.DiffResult
 		// Readonly workers cannot mutate the repo; skipping workspace.Diff avoids
 		// attaching unrelated pre-existing dirty files to their report.
 		if task.Mode != protocol.ModeReadonly {
-			diffRes, _ = workspace.Diff(bgCtx, task.WorktreePath, task.BaseCommit, true)
+			diffRes, _ = workspace.Diff(wsCtx, task.WorktreePath, task.BaseCommit, true)
 		}
+		wsCancel()
 		changedFiles, changedTotal, diffStat := capReportDiff(diffRes, task.ID)
+
+		usage, usageTotal := res.Usage, (*protocol.TokenUsage)(nil)
+		if res.Usage != nil && driver.ReportsCumulativeUsage(drv) {
+			usageCtx, usageCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			prev, legacy, perr := e.store.PreviousSessionUsage(usageCtx, disp.ID)
+			usageCancel()
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "previous session usage %s: %v\n", disp.ID, perr)
+				tot := *res.Usage
+				usage, usageTotal = nil, &tot
+			} else {
+				usage, usageTotal = resolveCumulativeUsage(res.Usage, prev, legacy)
+			}
+		}
 
 		var report *protocol.WorkerReport
 		if res.ExecStatus == protocol.ExecCompleted {
@@ -1044,16 +1089,18 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				ChangedFiles:      changedFiles,
 				ChangedFilesTotal: changedTotal,
 				DiffStat:          diffStat,
-				Usage:             res.Usage,
+				Usage:             usage,
+				UsageTotal:        usageTotal,
 			}
-		} else if len(changedFiles) > 0 || res.LastMessage != "" || res.Usage != nil {
+		} else if len(changedFiles) > 0 || res.LastMessage != "" || usage != nil || usageTotal != nil {
 			report = &protocol.WorkerReport{
 				Outcome:           protocol.OutcomeUnreported,
 				Summary:           res.LastMessage,
 				ChangedFiles:      changedFiles,
 				ChangedFilesTotal: changedTotal,
 				DiffStat:          diffStat,
-				Usage:             res.Usage,
+				Usage:             usage,
+				UsageTotal:        usageTotal,
 			}
 		}
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {

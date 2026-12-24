@@ -611,6 +611,9 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 		if d.Report != nil && d.Report.Usage != nil {
 			fmt.Fprintf(c.stdout, "  usage: %s\n", formatUsage(d.Report.Usage))
 		}
+		if r := d.Report; r != nil && r.UsageTotal != nil && (r.Usage == nil || *r.UsageTotal != *r.Usage) {
+			fmt.Fprintf(c.stdout, "  usage_total: %s\n", formatUsage(r.UsageTotal))
+		}
 		if d.ResumeCommand != "" {
 			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
 		}
@@ -618,11 +621,14 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 }
 
 func formatUsage(u *protocol.TokenUsage) string {
+	var pct, reasoning string
 	if u.InputTokens > 0 && u.CachedInputTokens > 0 {
-		pct := float64(u.CachedInputTokens) * 100 / float64(u.InputTokens)
-		return fmt.Sprintf("in=%d cached=%d (%.1f%%) out=%d", u.InputTokens, u.CachedInputTokens, pct, u.OutputTokens)
+		pct = fmt.Sprintf(" (%.1f%%)", float64(u.CachedInputTokens)*100/float64(u.InputTokens))
 	}
-	return fmt.Sprintf("in=%d cached=%d out=%d", u.InputTokens, u.CachedInputTokens, u.OutputTokens)
+	if u.ReasoningOutputTokens > 0 {
+		reasoning = fmt.Sprintf(" reasoning=%d", u.ReasoningOutputTokens)
+	}
+	return fmt.Sprintf("in=%d cached=%d%s out=%d%s", u.InputTokens, u.CachedInputTokens, pct, u.OutputTokens, reasoning)
 }
 
 func (c *command) printPS(resp protocol.PSResponse) {

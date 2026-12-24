@@ -10,6 +10,69 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
+func TestPreviousSessionUsage(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	old := &protocol.TokenUsage{InputTokens: 10}
+	total := &protocol.TokenUsage{InputTokens: 15, OutputTokens: 4, ReasoningOutputTokens: 2}
+	latest := &protocol.TokenUsage{InputTokens: 3}
+	for _, tc := range []struct {
+		id, agent, session string
+		kind               protocol.DispatchKind
+		report             *protocol.WorkerReport
+		want               *protocol.TokenUsage
+		legacy             bool
+	}{
+		{"first", "codex", "s1", protocol.DispatchInitial, &protocol.WorkerReport{Usage: old}, nil, false},
+		{"transition", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{Usage: &protocol.TokenUsage{InputTokens: 5}, UsageTotal: total}, old, true},
+		{"no-usage", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{Summary: "no usage"}, total, false},
+		{"no-report", "codex", "s1", protocol.DispatchFollowup, nil, total, false},
+		{"reset", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{UsageTotal: latest}, total, false},
+		{"after-reset", "codex", "s1", protocol.DispatchFollowup, nil, latest, false},
+		{"new-session", "codex", "s2", protocol.DispatchRetry, nil, nil, false},
+		{"new-agent", "other", "s1", protocol.DispatchRetry, nil, nil, false},
+		{"unbound-retry", "codex", "", protocol.DispatchRetry, nil, nil, false},
+	} {
+		d := protocol.Dispatch{ID: tc.id, TaskID: "task", SeqNo: 1, Kind: tc.kind, AgentID: tc.agent, ProviderSessionID: tc.session, ExecStatus: protocol.ExecRunning}
+		if d.Kind == protocol.DispatchInitial {
+			task := protocol.Task{ID: d.TaskID, Status: protocol.TaskRunning, ActiveDispatchID: d.ID}
+			if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := s.StartFollowupOrRetryDispatch(ctx, d.TaskID, d, d.Kind == protocol.DispatchRetry, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, tc.report, nil, "", "", ""); err != nil || !ok {
+			t.Fatalf("settle %s: %v, %v", d.ID, ok, err)
+		}
+		got, legacy, err := s.PreviousSessionUsage(ctx, d.ID)
+		if err != nil || !reflect.DeepEqual(got, tc.want) || legacy != tc.legacy {
+			t.Fatalf("%s: got (%+v, %t, %v), want (%+v, %t, nil)", d.ID, got, legacy, err, tc.want, tc.legacy)
+		}
+	}
+	missing := protocol.Dispatch{ID: "missing", TaskID: "task", Kind: protocol.DispatchFollowup, AgentID: "codex"}
+	if _, err := s.StartFollowupOrRetryDispatch(ctx, missing.TaskID, missing, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PreviousSessionUsage(ctx, missing.ID); err == nil {
+		t.Fatal("expected error for followup without a session ID")
+	}
+	if _, _, err := s.PreviousSessionUsage(ctx, "unknown"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE dispatches SET report_json = '{' WHERE id = 'reset'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PreviousSessionUsage(ctx, "after-reset"); err == nil {
+		t.Fatal("expected error for invalid baseline JSON")
+	}
+}
+
 func TestListTasksWithMissingDispatch(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))

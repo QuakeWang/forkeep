@@ -29,6 +29,16 @@ func SupportsWritableDirs(d Driver) bool {
 	return ok && c.SupportsWritableDirs()
 }
 
+// CumulativeUsageReporter reports session totals across resumed dispatches.
+type CumulativeUsageReporter interface {
+	ReportsCumulativeUsage() bool
+}
+
+func ReportsCumulativeUsage(d Driver) bool {
+	c, ok := d.(CumulativeUsageReporter)
+	return ok && c.ReportsCumulativeUsage()
+}
+
 type LaunchSpec struct {
 	WorkDir         string
 	Prompt          string

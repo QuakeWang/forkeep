@@ -124,9 +124,10 @@ type Task struct {
 }
 
 type TokenUsage struct {
-	InputTokens       int64 `json:"input_tokens,omitempty"`
-	CachedInputTokens int64 `json:"cached_input_tokens,omitempty"`
-	OutputTokens      int64 `json:"output_tokens,omitempty"`
+	InputTokens           int64 `json:"input_tokens,omitempty"`
+	CachedInputTokens     int64 `json:"cached_input_tokens,omitempty"`
+	OutputTokens          int64 `json:"output_tokens,omitempty"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens,omitempty"`
 }
 
 type WorkerReport struct {
@@ -137,7 +138,12 @@ type WorkerReport struct {
 	ChangedFiles      []string    `json:"changed_files,omitempty"`
 	ChangedFilesTotal int         `json:"changed_files_total,omitempty"`
 	DiffStat          string      `json:"diff_stat,omitempty"`
-	Usage             *TokenUsage `json:"usage,omitempty"`
+	// Usage is the token increment since the previous usage snapshot in the same
+	// session (which may include uncounted work from an interrupted or crashed turn);
+	// nil when a cumulative provider's delta cannot be confirmed.
+	Usage *TokenUsage `json:"usage,omitempty"`
+	// UsageTotal is the raw cumulative session snapshot for cumulative-reporting providers.
+	UsageTotal *TokenUsage `json:"usage_total,omitempty"`
 }
 
 type Dispatch struct {
