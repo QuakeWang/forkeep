@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -796,6 +797,281 @@ func TestParallelWaitAnyBreakerInheritanceAndHistoricalWait(t *testing.T) {
 	}
 }
 
+func tokenUsage(input, cached, output, reasoning int64) *protocol.TokenUsage {
+	return &protocol.TokenUsage{
+		InputTokens: input, CachedInputTokens: cached, OutputTokens: output, ReasoningOutputTokens: reasoning,
+	}
+}
+
+func TestResolveCumulativeUsage(t *testing.T) {
+	prev := tokenUsage(100, 40, 20, 8)
+	for _, tc := range []struct {
+		name          string
+		current, prev *protocol.TokenUsage
+		legacy        bool
+		want          *protocol.TokenUsage
+	}{
+		{"absent", nil, prev, false, nil},
+		{"zero", tokenUsage(0, 0, 0, 0), nil, false, nil},
+		{"first", prev, nil, false, prev},
+		{"first clamped", tokenUsage(5, 10, 2, 4), nil, false, tokenUsage(5, 5, 2, 2)},
+		{"increment", tokenUsage(120, 50, 30, 12), prev, false, tokenUsage(20, 10, 10, 4)},
+		{"duplicate", prev, prev, false, nil},
+		{"input reset", tokenUsage(99, 50, 30, 12), prev, false, nil},
+		{"cache reset", tokenUsage(120, 39, 30, 12), prev, false, nil},
+		{"output reset", tokenUsage(120, 50, 19, 12), prev, false, nil},
+		{"reasoning reset", tokenUsage(120, 50, 30, 7), prev, false, nil},
+		{"legacy", tokenUsage(120, 50, 30, 12), tokenUsage(100, 40, 20, 0), true, tokenUsage(20, 10, 10, 0)},
+		{"legacy ignores reasoning reset", tokenUsage(120, 50, 30, 7), prev, true, tokenUsage(20, 10, 10, 0)},
+		{"clamped", tokenUsage(105, 50, 22, 12), prev, false, tokenUsage(5, 5, 2, 2)},
+		{"clamped to zero", tokenUsage(100, 50, 20, 12), prev, false, nil},
+	} {
+		delta, total := resolveCumulativeUsage(tc.current, tc.prev, tc.legacy)
+		if !reflect.DeepEqual(delta, tc.want) || !reflect.DeepEqual(total, tc.current) {
+			t.Errorf("%s: got (%+v, %+v), want (%+v, %+v)", tc.name, delta, total, tc.want, tc.current)
+		}
+		if total != nil && (total == tc.current || total == delta) {
+			t.Errorf("%s: total must be an independent snapshot", tc.name)
+		}
+	}
+}
+
+type cumulativeDriver struct{ fakeDriver }
+
+func (cumulativeDriver) ReportsCumulativeUsage() bool { return true }
+func (cumulativeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.CodexDriver{}.ParseLine(line)
+}
+
+func TestCumulativeUsageAcrossDispatches(t *testing.T) {
+	ctx := context.Background()
+	// Echo the brief's JSON lines through the actual Codex parser.
+	eng, repo, brief := setupEngineTest(t, cumulativeDriver{fakeDriver{id: "fake", script: "cat"}})
+	var taskID string
+	turn := func(kind protocol.DispatchKind, session string, total, want *protocol.TokenUsage) {
+		t.Helper()
+		raw, err := json.Marshal(total)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := `{"type":"thread.started","thread_id":"` + session + `"}
+{"type":"turn.completed","usage":` + string(raw) + `}`
+		if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var sp protocol.SpawnResponse
+		switch kind {
+		case protocol.DispatchInitial:
+			sp, err = eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeReadonly})
+			taskID = sp.TaskID
+		case protocol.DispatchFollowup:
+			sp, err = eng.Send(ctx, protocol.SendRequest{TaskID: taskID, BodyFile: brief})
+		case protocol.DispatchRetry:
+			sp, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: taskID, SpecFile: brief})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].Report == nil {
+			t.Fatalf("wait: %+v, %v", w, err)
+		}
+		rep := w.Dispatches[0].Report
+		if !reflect.DeepEqual(rep.Usage, want) || !reflect.DeepEqual(rep.UsageTotal, total) {
+			t.Fatalf("got usage=%+v total=%+v, want usage=%+v total=%+v", rep.Usage, rep.UsageTotal, want, total)
+		}
+	}
+	first := tokenUsage(100, 50, 20, 5)
+	turn(protocol.DispatchInitial, "s1", first, first)
+	turn(protocol.DispatchFollowup, "s1", tokenUsage(130, 60, 30, 8), tokenUsage(30, 10, 10, 3))
+	turn(protocol.DispatchFollowup, "s1", tokenUsage(20, 10, 5, 2), nil)
+	turn(protocol.DispatchFollowup, "s1", tokenUsage(45, 20, 12, 6), tokenUsage(25, 10, 7, 4))
+	fresh := tokenUsage(10, 5, 4, 1)
+	turn(protocol.DispatchRetry, "s2", fresh, fresh)
+
+	// Simulate a dispatch settled by an older daemon in the same session.
+	legacy := protocol.Dispatch{ID: "legacy", TaskID: taskID, AgentID: "fake", ProviderSessionID: "s2",
+		Kind: protocol.DispatchFollowup, ExecStatus: protocol.ExecRunning, SandboxPolicy: protocol.SandboxReadonly}
+	if _, err := eng.store.StartFollowupOrRetryDispatch(ctx, taskID, legacy, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	rep := &protocol.WorkerReport{Usage: tokenUsage(30, 12, 10, 0)}
+	if ok, err := eng.store.SettleDispatch(ctx, legacy.ID, protocol.ExecCompleted, rep, nil, "", "", ""); err != nil || !ok {
+		t.Fatalf("settle legacy: %t, %v", ok, err)
+	}
+	turn(protocol.DispatchFollowup, "s2", tokenUsage(40, 15, 20, 8), tokenUsage(10, 3, 10, 0))
+	turn(protocol.DispatchFollowup, "s2", tokenUsage(60, 25, 25, 10), tokenUsage(20, 10, 5, 2))
+}
+
+func TestCumulativeUsageAcrossInterrupts(t *testing.T) {
+	ctx := context.Background()
+	const script = `event=$(grep '^{"type":"turn.completed"')
+		echo '{"type":"thread.started","thread_id":"s1"}'
+		if [ -z "$event" ]; then exec sleep 30; fi
+		[ "$1" = s1 ] || exit 1
+		echo "$event"`
+	eng, repo, brief := setupEngineTest(t, cumulativeDriver{fakeDriver{id: "fake", script: script}})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeReadonly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
+	waitBound(t, eng, sp.TaskID)
+
+	send := func(total *protocol.TokenUsage, interrupt bool) string {
+		t.Helper()
+		body := "block"
+		if total != nil {
+			raw, err := json.Marshal(total)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = `{"type":"turn.completed","usage":` + string(raw) + `}`
+		}
+		if err := os.WriteFile(brief, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		next, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief, Interrupt: interrupt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next.DispatchID
+	}
+	checkStopped := func(id string) {
+		t.Helper()
+		d, err := eng.store.GetDispatch(ctx, id)
+		if err != nil || d.ExecStatus != protocol.ExecStopped || (d.Report != nil && (d.Report.Usage != nil || d.Report.UsageTotal != nil)) {
+			t.Fatalf("expected stopped dispatch without usage: %+v, %v", d, err)
+		}
+	}
+	checkUsage := func(id string, delta, total *protocol.TokenUsage) {
+		t.Helper()
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{id}, BudgetSec: 5})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+			t.Fatalf("wait: %+v, %v", w, err)
+		}
+		r := w.Dispatches[0].Report
+		if r == nil || !reflect.DeepEqual(r.Usage, delta) || !reflect.DeepEqual(r.UsageTotal, total) {
+			t.Fatalf("%s: report=%+v, want usage=%+v total=%+v", id, r, delta, total)
+		}
+	}
+
+	t2 := tokenUsage(100, 40, 20, 5)
+	second := send(t2, true)
+	checkStopped(sp.DispatchID)
+	checkUsage(second, t2, t2)
+
+	third := send(nil, false)
+	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: third})
+	// The task already has s1, so wait for this dispatch's own binding event.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		logs, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: third})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(logs.Events) > 0 && logs.Events[0].ProviderSessionID == "s1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for session binding on %s", third)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t4 := tokenUsage(175, 70, 32, 9)
+	fourth := send(t4, true)
+	checkStopped(third)
+	checkUsage(fourth, tokenUsage(75, 30, 12, 4), t4)
+
+	t5 := tokenUsage(200, 80, 40, 12)
+	checkUsage(send(t5, false), tokenUsage(25, 10, 8, 3), t5)
+}
+
+func TestCumulativeUsageMissingBaselineOnCrash(t *testing.T) {
+	ctx := context.Background()
+	drv := cumulativeDriver{fakeDriver{id: "fake", script: `echo '{"type":"turn.completed","usage":{"input_tokens":42}}'; exit 1`}}
+	eng, repo, _ := setupEngineTest(t, drv)
+	task := protocol.Task{ID: "task", WorktreePath: repo, Mode: protocol.ModeReadonly, Status: protocol.TaskRunning, ActiveDispatchID: "disp_followup"}
+	d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, AgentID: drv.ID(), Kind: protocol.DispatchFollowup,
+		ExecStatus: protocol.ExecRunning, ArtifactDir: t.TempDir()}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.launchBackground(drv, task, d, driver.LaunchSpec{}, 5, nil)
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 5})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCrashed {
+		t.Fatalf("wait: %+v, %v", w, err)
+	}
+	if r := w.Dispatches[0].Report; r == nil || r.Usage != nil || !reflect.DeepEqual(r.UsageTotal, tokenUsage(42, 0, 0, 0)) {
+		t.Fatalf("expected only the cumulative snapshot, got %+v", r)
+	}
+}
+
+func TestCumulativeUsageSurvivesSlowWorkspaceScan(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	marker := filepath.Join(t.TempDir(), "slow-git")
+	hitFile := filepath.Join(t.TempDir(), "slow-git-hit")
+	fakeBin := t.TempDir()
+	gitWrapper := "#!/bin/sh\nif [ -f \"$SLOW_GIT_MARKER\" ]; then\n\tprintf hit > \"$SLOW_GIT_HIT\"\n\texec sleep 2\nfi\nexec \"" + realGit + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte(gitWrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SLOW_GIT_MARKER", marker)
+	t.Setenv("SLOW_GIT_HIT", hitFile)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Turn 2 touches SLOW_GIT_MARKER just before emitting turn.completed so
+	// settlement's workspace.Snapshot exhausts settleWorkspaceTimeout while
+	// usage baseline lookup keeps its own independent context budget.
+	script := `body=$(cat)
+case "$body" in
+*SLOW_TURN*) : > "$SLOW_GIT_MARKER" ;;
+esac
+printf '%s\n' "$body"`
+	eng, repo, brief := setupEngineTest(t, cumulativeDriver{fakeDriver{id: "fake", script: script}})
+	eng.settleWorkspaceTimeout = 50 * time.Millisecond
+
+	turn1Total := tokenUsage(100, 40, 20, 5)
+	raw1, _ := json.Marshal(turn1Total)
+	if err := os.WriteFile(brief, []byte(`{"type":"thread.started","thread_id":"s1"}`+"\n"+`{"type":"turn.completed","usage":`+string(raw1)+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp1, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeReadonly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp1.DispatchID}, BudgetSec: 5})
+	if err != nil || !w1.AllSettled || len(w1.Dispatches) != 1 || w1.Dispatches[0].Report == nil ||
+		!reflect.DeepEqual(w1.Dispatches[0].Report.Usage, turn1Total) {
+		t.Fatalf("turn1: %+v, %v", w1, err)
+	}
+
+	turn2Total := tokenUsage(130, 60, 30, 8)
+	raw2, _ := json.Marshal(turn2Total)
+	if err := os.WriteFile(brief, []byte("SLOW_TURN\n"+`{"type":"turn.completed","usage":`+string(raw2)+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp2, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp1.TaskID, BodyFile: brief})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp2.DispatchID}, BudgetSec: 5})
+	if err != nil || !w2.AllSettled || len(w2.Dispatches) != 1 || w2.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+		t.Fatalf("turn2: %+v, %v", w2, err)
+	}
+	if _, err := os.Stat(hitFile); err != nil {
+		t.Fatalf("expected slow git path to execute during settlement: %v", err)
+	}
+	wantDelta := tokenUsage(30, 20, 10, 3)
+	if r := w2.Dispatches[0].Report; r == nil || !reflect.DeepEqual(r.Usage, wantDelta) || !reflect.DeepEqual(r.UsageTotal, turn2Total) {
+		t.Fatalf("turn2 report=%+v, want usage=%+v total=%+v", r, wantDelta, turn2Total)
+	}
+}
+
 func TestReportTruncationUsageReadonlyDiffCappingAndLogs(t *testing.T) {
 	ctx := context.Background()
 	longFooter := `cat > /dev/null; python3 -c 'import json; print(json.dumps({"type":"session","id":"s-long"})); print(json.dumps({"type":"usage"})); print(json.dumps({"type":"msg","text": "中"*2000 + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?"}))'`
@@ -815,7 +1091,7 @@ func TestReportTruncationUsageReadonlyDiffCappingAndLogs(t *testing.T) {
 	wL, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spL.DispatchID}, BudgetSec: 10})
 	repL := wL.Dispatches[0].Report
 	if repL == nil || repL.Outcome != protocol.OutcomeNeedsClarification || repL.Question != "Proceed?" ||
-		repL.FinalMessagePath == "" || len(repL.ChangedFiles) != 0 || repL.Usage == nil || repL.Usage.InputTokens != 1000 {
+		repL.FinalMessagePath == "" || len(repL.ChangedFiles) != 0 || repL.Usage == nil || repL.Usage.InputTokens != 1000 || repL.UsageTotal != nil {
 		t.Fatalf("unexpected long readonly report: %+v", repL)
 	}
 

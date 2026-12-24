@@ -375,6 +375,47 @@ func TestRunLockFreeReflectsActiveFlock(t *testing.T) {
 	}
 }
 
+func TestFormatUsage(t *testing.T) {
+	for _, tc := range []struct {
+		usage protocol.TokenUsage
+		want  string
+	}{
+		{protocol.TokenUsage{InputTokens: 20, OutputTokens: 6}, "in=20 cached=0 out=6"},
+		{protocol.TokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 6}, "in=20 cached=5 (25.0%) out=6"},
+		{protocol.TokenUsage{InputTokens: 20, OutputTokens: 6, ReasoningOutputTokens: 3}, "in=20 cached=0 out=6 reasoning=3"},
+		{protocol.TokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 6, ReasoningOutputTokens: 3}, "in=20 cached=5 (25.0%) out=6 reasoning=3"},
+	} {
+		if got := formatUsage(&tc.usage); got != tc.want {
+			t.Errorf("formatUsage(%+v) = %q, want %q", tc.usage, got, tc.want)
+		}
+	}
+}
+
+func TestPrintWaitUsage(t *testing.T) {
+	total := protocol.TokenUsage{InputTokens: 20, OutputTokens: 6, ReasoningOutputTokens: 3}
+	first := total
+	delta := protocol.TokenUsage{InputTokens: 5, OutputTokens: 2}
+	const totalText = "in=20 cached=0 out=6 reasoning=3\n"
+	for _, tc := range []struct {
+		usage, total *protocol.TokenUsage
+		want         string
+	}{
+		{&first, &total, "  usage: " + totalText},
+		{&delta, &total, "  usage: in=5 cached=0 out=2\n  usage_total: " + totalText},
+		{nil, &total, "  usage_total: " + totalText},
+		{&delta, nil, "  usage: in=5 cached=0 out=2\n"},
+	} {
+		var stdout bytes.Buffer
+		c := &command{stdout: &stdout}
+		c.printWait(protocol.WaitResponse{Dispatches: []protocol.WaitDispatchItem{{
+			Report: &protocol.WorkerReport{Usage: tc.usage, UsageTotal: tc.total},
+		}}})
+		if _, got, ok := strings.Cut(stdout.String(), "\n"); !ok || got != tc.want {
+			t.Errorf("usage lines = %q, want %q", got, tc.want)
+		}
+	}
+}
+
 func TestPrintWaitIncludesErrorMessage(t *testing.T) {
 	var stdout bytes.Buffer
 	c := &command{stdout: &stdout}

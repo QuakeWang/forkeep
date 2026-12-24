@@ -20,9 +20,10 @@ type CodexDriver struct {
 	DisableMCP bool
 }
 
-func (CodexDriver) ID() string                 { return "codex" }
-func (d CodexDriver) BinaryName() string       { return cmp.Or(d.Binary, d.ID()) }
-func (CodexDriver) SupportsWritableDirs() bool { return true }
+func (CodexDriver) ID() string                   { return "codex" }
+func (d CodexDriver) BinaryName() string         { return cmp.Or(d.Binary, d.ID()) }
+func (CodexDriver) SupportsWritableDirs() bool   { return true }
+func (CodexDriver) ReportsCumulativeUsage() bool { return true }
 
 func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
@@ -243,9 +244,10 @@ func parseCodexUsage(v any) *protocol.TokenUsage {
 		return int64(f)
 	}
 	u := &protocol.TokenUsage{
-		InputTokens:       toInt64("input_tokens"),
-		CachedInputTokens: toInt64("cached_input_tokens"),
-		OutputTokens:      toInt64("output_tokens"),
+		InputTokens:           toInt64("input_tokens"),
+		CachedInputTokens:     toInt64("cached_input_tokens"),
+		OutputTokens:          toInt64("output_tokens"),
+		ReasoningOutputTokens: toInt64("reasoning_output_tokens"),
 	}
 	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 {
 		return nil

@@ -161,6 +161,53 @@ func (s *Store) GetDispatch(ctx context.Context, id string) (protocol.Dispatch, 
 	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE id = ?", id))
 }
 
+// PreviousSessionUsage scans back to the latest earlier usage for the same task,
+// agent and provider session, returning nil, false, nil if none was recorded.
+// Skipping turns interrupted or crashed before reporting lets the next settled
+// turn account for the missing increment exactly once in the session sum.
+func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (prev *protocol.TokenUsage, legacy bool, err error) {
+	var d protocol.Dispatch
+	err = s.db.QueryRowContext(ctx, `SELECT task_id, seq_no, kind, agent_id, provider_session_id
+		FROM dispatches WHERE id = ?`, dispatchID).Scan(&d.TaskID, &d.SeqNo, &d.Kind, &d.AgentID, &d.ProviderSessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if d.ProviderSessionID == "" {
+		if d.Kind == protocol.DispatchFollowup {
+			return nil, false, fmt.Errorf("followup dispatch %s has no provider session ID", dispatchID)
+		}
+		return nil, false, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT report_json FROM dispatches
+		WHERE task_id = ? AND agent_id = ? AND provider_session_id = ? AND seq_no < ? AND report_json != ''
+		ORDER BY seq_no DESC`, d.TaskID, d.AgentID, d.ProviderSessionID, d.SeqNo)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, false, err
+		}
+		var rep protocol.WorkerReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			return nil, false, err
+		}
+		if rep.UsageTotal != nil {
+			return rep.UsageTotal, false, nil
+		}
+		if rep.Usage != nil {
+			return rep.Usage, true, nil
+		}
+	}
+	return nil, false, rows.Err()
+}
+
 func (s *Store) FindActiveEditTask(ctx context.Context, worktreePath string) (*protocol.Task, error) {
 	tasks, err := s.listTasks(ctx, "WHERE mode = 'edit' AND status = 'running'")
 	if err != nil {

@@ -105,6 +105,37 @@ func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	return nil
 }
 
+type usageDriver struct {
+	stubTurnDriver
+	cumulative bool
+}
+
+func (d usageDriver) ReportsCumulativeUsage() bool { return d.cumulative }
+func (usageDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.CodexDriver{}.ParseLine(line)
+}
+
+func TestRunUsageAggregation(t *testing.T) {
+	const script = `echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":5,"output_tokens":4,"reasoning_output_tokens":2}}'
+		echo '{"type":"turn.completed","usage":{"input_tokens":30,"cached_input_tokens":8,"output_tokens":7,"reasoning_output_tokens":3}}'
+		echo '{"type":"turn.completed","usage":{"reasoning_output_tokens":5}}'`
+	for _, tc := range []struct {
+		cumulative bool
+		want       protocol.TokenUsage
+	}{
+		{true, protocol.TokenUsage{InputTokens: 30, CachedInputTokens: 8, OutputTokens: 7, ReasoningOutputTokens: 3}},
+		{false, protocol.TokenUsage{InputTokens: 40, CachedInputTokens: 13, OutputTokens: 11, ReasoningOutputTokens: 5}},
+	} {
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+			Driver: usageDriver{stubTurnDriver{script: script}, tc.cumulative},
+		})
+		if res.ExecStatus != protocol.ExecCompleted || res.Usage == nil || *res.Usage != tc.want {
+			t.Fatalf("cumulative=%t: status=%s usage=%+v, want %+v", tc.cumulative, res.ExecStatus, res.Usage, tc.want)
+		}
+	}
+}
+
 func TestRunIdleWatchdog(t *testing.T) {
 	const idle = 200 * time.Millisecond
 	const wall = 600 * time.Millisecond
