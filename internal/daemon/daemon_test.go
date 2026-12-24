@@ -2,9 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +18,10 @@ import (
 	"time"
 
 	"github.com/QuakeWang/forkeep/internal/config"
+	"github.com/QuakeWang/forkeep/internal/driver"
+	"github.com/QuakeWang/forkeep/internal/engine"
 	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/store"
 )
 
 func testPaths(t *testing.T, prefix string) (string, config.Paths) {
@@ -54,6 +60,57 @@ func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Cli
 	}
 	t.Fatal("daemon failed to become healthy")
 	return nil, nil, nil
+}
+
+func TestPSLimitQuery(t *testing.T) {
+	ctx := context.Background()
+	_, paths := testPaths(t, "sm-ps-*")
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for i := 0; i < 52; i++ {
+		task := protocol.Task{ID: fmt.Sprintf("task_%d", i), Status: protocol.TaskDormant, UpdatedAt: int64(i)}
+		d := protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+		if err := st.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler := handlePS(engine.New(st, driver.NewRegistry(), config.DefaultConfig(), paths))
+	get := func(query string) protocol.Envelope {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest("GET", "/v1/ps"+query, nil))
+		var env protocol.Envelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || rec.Code != 200 {
+			t.Fatalf("query %q: status=%d, err=%v", query, rec.Code, err)
+		}
+		return env
+	}
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{{"", 50}, {"?limit=0", 52}, {"?limit=52", 52}, {"?limit=2", 2}} {
+		env := get(tc.query)
+		var ps protocol.PSResponse
+		err := json.Unmarshal(env.Result, &ps)
+		if !env.OK || err != nil || len(ps.Tasks) != tc.want || ps.TotalTasks != 52 || ps.Truncated != (tc.want < 52) {
+			t.Errorf("query %q: got %d tasks, total=%d, truncated=%t, err=%v", tc.query, len(ps.Tasks), ps.TotalTasks, ps.Truncated, err)
+		}
+	}
+	for _, query := range []string{"?limit=", "?limit=-1", "?limit=abc", "?limit=99999999999999999999", "?limit=0&limit=2", "?limit=2&limit=-1"} {
+		env := get(query)
+		if env.OK || env.Error == nil || env.Error.Code != "invalid_argument" {
+			t.Errorf("query %q: expected invalid_argument, got %v", query, env.Error)
+		}
+	}
+	env := get("?cwd=" + paths.DataDir)
+	var fields map[string]json.RawMessage
+	if !env.OK || json.Unmarshal(env.Result, &fields) != nil || string(fields["tasks"]) != "[]" ||
+		string(fields["total_tasks"]) != "0" || string(fields["truncated"]) != "false" {
+		t.Errorf("empty result: %s, err=%v", env.Result, env.Error)
+	}
 }
 
 func TestEnsureStartedRejectsInvalidConfigBeforeLaunch(t *testing.T) {

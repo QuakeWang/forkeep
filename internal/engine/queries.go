@@ -362,7 +362,10 @@ func (e *Engine) Diff(ctx context.Context, req protocol.DiffRequest) (protocol.D
 	}, nil
 }
 
-func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool) (protocol.PSResponse, error) {
+func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, limit int) (protocol.PSResponse, error) {
+	if limit < 0 {
+		return protocol.PSResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--limit must be >= 0"}
+	}
 	repoRoot := ""
 	if strings.TrimSpace(cwd) != "" {
 		info, err := workspace.InspectRepo(ctx, cwd)
@@ -371,7 +374,7 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool) (pr
 		}
 		repoRoot = info.RepoRoot
 	}
-	tasks, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, 50)
+	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, limit)
 	if err != nil {
 		return protocol.PSResponse{}, err
 	}
@@ -401,6 +404,8 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool) (pr
 		DaemonPID:     os.Getpid(),
 		DaemonUptimeS: e.UptimeSec(),
 		Tasks:         tasks,
+		TotalTasks:    total,
+		Truncated:     total > len(tasks),
 	}, nil
 }
 

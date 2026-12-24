@@ -361,10 +361,14 @@ type CloseResponse struct {
 	Note            string     `json:"note,omitempty"`
 }
 
+const DefaultPSLimit = 50
+
 type PSResponse struct {
 	DaemonPID     int             `json:"daemon_pid"`
 	DaemonUptimeS int64           `json:"daemon_uptime_sec"`
 	Tasks         []PSTaskSummary `json:"tasks"`
+	TotalTasks    int             `json:"total_tasks"`
+	Truncated     bool            `json:"truncated"`
 }
 
 type PSTaskSummary struct {

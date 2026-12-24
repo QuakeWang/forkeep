@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/daemon"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
+	"github.com/QuakeWang/forkeep/internal/store"
 )
 
 func TestDispatchIdleTimeout(t *testing.T) {
@@ -250,6 +254,8 @@ func TestCLIRejectsConflictingFlagsAndUnexpectedPositionals(t *testing.T) {
 		{"gc", "coder", "--dry-run", "--json"},
 		{"install-skill", "codex", "--dry-run", "--json"},
 		{"ps", "--unknown-flag", "--json"},
+		{"ps", "--limit", "-1", "--json"},
+		{"ps", "--limit", "abc", "--json"},
 		{"spawn", "extra", "--agent", "codex", "--json"},
 		{"stop", "disp_1", "disp_2", "--json"},
 		{"stop", "--dispatch", "disp_1", "--dispatch", "disp_2", "--json"},
@@ -270,22 +276,28 @@ func TestCLIRejectsConflictingFlagsAndUnexpectedPositionals(t *testing.T) {
 	}
 }
 
-func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
+func cliTestPaths(t *testing.T) config.Paths {
+	t.Helper()
 	t.Setenv("FORKEEP_HOME", t.TempDir())
 	t.Setenv("FORKEEP_SOCK", "")
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return paths
+}
+
+func startCLITestDaemon(t *testing.T, paths config.Paths) (*daemon.Client, protocol.HealthCheckResponse) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- daemon.Serve(ctx, paths) }()
-	defer func() {
+	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("daemon: %v", err)
 		}
-	}()
+	})
 	client := daemon.NewClient(paths)
 	before, err := client.Health(ctx)
 	for deadline := time.Now().Add(3 * time.Second); err != nil && time.Now().Before(deadline); {
@@ -295,6 +307,157 @@ func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
 	if err != nil || before.PID <= 0 {
 		t.Fatalf("daemon did not start: %+v, %v", before, err)
 	}
+	return client, before
+}
+
+func TestPSLimit(t *testing.T) {
+	paths := cliTestPaths(t)
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := t.TempDir()
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 52; i++ {
+		task := protocol.Task{ID: fmt.Sprintf("task_%02d", i), RepoRoot: repo, Status: protocol.TaskDormant, UpdatedAt: int64(i)}
+		if i == 51 {
+			task.RepoRoot = otherRepo
+		} else if i == 50 {
+			task.Status = protocol.TaskClosed
+		}
+		d := protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+		if err := st.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	startCLITestDaemon(t, paths)
+	run := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := Run(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &stdout, &stderr)
+		}
+		return stdout.String()
+	}
+	emptyRepo := t.TempDir()
+	for _, tc := range []struct {
+		args        []string
+		want, total int
+	}{
+		{[]string{"ps"}, 50, 52},
+		{[]string{"ps", "--limit", "0"}, 52, 52},
+		{[]string{"ps", "--cwd", repo, "--open", "--limit", "2"}, 2, 50},
+		{[]string{"ps", "--cwd", emptyRepo}, 0, 0},
+	} {
+		truncated := tc.want < tc.total
+		raw := run(append(tc.args, "--json")...)
+		var env protocol.Envelope
+		var ps protocol.PSResponse
+		if json.Unmarshal([]byte(raw), &env) != nil || !env.OK || json.Unmarshal(env.Result, &ps) != nil ||
+			len(ps.Tasks) != tc.want || ps.TotalTasks != tc.total || ps.Truncated != truncated {
+			t.Fatalf("%v: unexpected JSON: %s", tc.args, raw)
+		}
+		out := run(tc.args...)
+		notice := fmt.Sprintf("Showing %d of %d tasks (truncated; use --limit 0 to show all).\n", tc.want, tc.total)
+		if strings.Count(out, "\ntask_") != tc.want || strings.Contains(out, "truncated") != truncated ||
+			strings.Contains(out, "No tasks recorded.") != (tc.want == 0) ||
+			(truncated && !strings.HasSuffix(out, notice)) {
+			t.Errorf("%v: unexpected output: %s", tc.args, out)
+		}
+	}
+}
+
+func TestPSOutdatedDaemonCompatibility(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sm-oldps-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "forkeep.sock")
+	t.Setenv("FORKEEP_HOME", dir)
+	t.Setenv("FORKEEP_SOCK", sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1,"version":"0.1.0"}}`)
+	})
+	mux.HandleFunc("/v1/ps", func(w http.ResponseWriter, r *http.Request) {
+		tasks := make([]protocol.PSTaskSummary, count.Load())
+		for i := range tasks {
+			tasks[i].Task.ID = fmt.Sprintf("task_%02d", i)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"daemon_pid": 1, "tasks": tasks}})
+	})
+	srv := &http.Server{Handler: mux}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; err != http.ErrServerClosed {
+			t.Errorf("legacy daemon: %v", err)
+		}
+	})
+
+	const wantStep = "Wait for active dispatches to finish, then run `forkeep daemon restart` and retry."
+	for _, tc := range []struct {
+		count int
+		args  []string
+		fail  bool
+	}{
+		{50, []string{"ps"}, true},
+		{3, []string{"ps", "--limit", "0"}, true},
+		{3, []string{"ps", "--limit", "50"}, true},
+		{3, []string{"ps"}, false},
+	} {
+		count.Store(int32(tc.count))
+		var stdout, stderr bytes.Buffer
+		code := Run(tc.args, &stdout, &stderr)
+		if tc.fail {
+			if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "daemon_outdated") ||
+				!strings.Contains(stderr.String(), wantStep) || strings.Contains(stderr.String(), "--force") {
+				t.Errorf("%v: exit=%d stdout=%s stderr=%s", tc.args, code, &stdout, &stderr)
+			}
+		} else if code != 0 || stderr.Len() != 0 || strings.Count(stdout.String(), "\ntask_") != tc.count ||
+			strings.Contains(stdout.String(), "truncated") {
+			t.Errorf("%v: exit=%d stdout=%s stderr=%s", tc.args, code, &stdout, &stderr)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = Run(append(tc.args, "--json"), &stdout, &stderr)
+		var env protocol.Envelope
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil || stderr.Len() != 0 {
+			t.Fatalf("%v: invalid response: %v stdout=%s stderr=%s", tc.args, err, &stdout, &stderr)
+		}
+		if tc.fail {
+			if code != 1 || env.OK || env.Error == nil || env.Error.Code != "daemon_outdated" ||
+				!strings.Contains(strings.Join(env.Error.NextSteps, " "), wantStep) ||
+				strings.Contains(strings.Join(env.Error.NextSteps, " "), "--force") {
+				t.Errorf("%v: exit=%d stdout=%s", tc.args, code, &stdout)
+			}
+			continue
+		}
+		ps := protocol.PSResponse{Truncated: true}
+		if code != 0 || !env.OK || json.Unmarshal(env.Result, &ps) != nil || len(ps.Tasks) != tc.count ||
+			ps.TotalTasks != tc.count || ps.Truncated {
+			t.Errorf("%v: exit=%d stdout=%s", tc.args, code, &stdout)
+		}
+	}
+}
+
+func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
+	paths := cliTestPaths(t)
+	client, before := startCLITestDaemon(t, paths)
 	if err := os.WriteFile(paths.ConfigPath, []byte(`{"writable_dir":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +468,7 @@ func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
 		env.Error.Code != "invalid_config" || !strings.Contains(env.Error.Message, "writable_dir") {
 		t.Errorf("restart exit=%d stdout=%s stderr=%s", code, &stdout, &stderr)
 	}
-	if after, err := client.Health(ctx); err != nil || after.PID != before.PID || after.Status != "ok" {
+	if after, err := client.Health(context.Background()); err != nil || after.PID != before.PID || after.Status != "ok" {
 		t.Fatalf("daemon changed: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
