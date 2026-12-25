@@ -286,7 +286,7 @@ func TestRecentToolActions(t *testing.T) {
 	}
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
 	waitBound(t, eng, sp.TaskID)
-	ps, err := eng.PS(ctx, repo, true, false)
+	ps, err := eng.PS(ctx, repo, true, false, protocol.DefaultPSLimit)
 	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, []string{"bash: pwd", "file_change: a.go"}) {
 		t.Fatalf("recent actions: %+v, %v", ps, err)
 	}
@@ -627,18 +627,21 @@ func TestCoreLifecycleNamedReusePromoteDeltaAndDepth(t *testing.T) {
 	}
 
 	// PS compact omits report, verbose includes it, close clears resume_command and hides from --open.
-	psCompact, err := eng.PS(ctx, repoA, true, false)
-	if err != nil || len(psCompact.Tasks) != 1 || psCompact.Tasks[0].LatestDispatch.Report != nil || psCompact.Tasks[0].ResumeCommand == "" {
+	psCompact, err := eng.PS(ctx, repoA, true, false, protocol.DefaultPSLimit)
+	if err != nil || len(psCompact.Tasks) != 1 || psCompact.TotalTasks != 1 || psCompact.Truncated || psCompact.Tasks[0].LatestDispatch.Report != nil || psCompact.Tasks[0].ResumeCommand == "" {
 		t.Fatalf("compact ps: %+v err=%v", psCompact, err)
 	}
-	psVerbose, _ := eng.PS(ctx, repoA, true, true)
+	if _, err := eng.PS(ctx, repoA, true, false, -1); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("expected invalid_argument for negative limit, got %v", err)
+	}
+	psVerbose, _ := eng.PS(ctx, repoA, true, true, protocol.DefaultPSLimit)
 	if len(psVerbose.Tasks) != 1 || psVerbose.Tasks[0].LatestDispatch.Report == nil {
 		t.Fatalf("verbose ps missing report: %+v", psVerbose)
 	}
 	if _, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: "coder", Cwd: repoA}); err != nil {
 		t.Fatal(err)
 	}
-	if psOpen, _ := eng.PS(ctx, repoA, true, false); len(psOpen.Tasks) != 0 {
+	if psOpen, _ := eng.PS(ctx, repoA, true, false, protocol.DefaultPSLimit); len(psOpen.Tasks) != 0 {
 		t.Fatalf("expected closed task excluded from --open: %+v", psOpen)
 	}
 	if wClosed, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spP.DispatchID}, BudgetSec: 2}); wClosed.Dispatches[0].ResumeCommand != "" {
@@ -1152,7 +1155,7 @@ func TestWorktreeSetupConcurrencyInUseAndGC(t *testing.T) {
 	}
 
 	// Active task inside worktree blocks close --cleanup-worktree.
-	ps, _ := eng.PS(ctx, repo, true, false)
+	ps, _ := eng.PS(ctx, repo, true, false, protocol.DefaultPSLimit)
 	wtPath := ps.Tasks[0].Task.WorktreePath
 	spInside, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: wtPath})
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spInside.DispatchID})

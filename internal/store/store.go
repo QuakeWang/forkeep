@@ -453,9 +453,9 @@ func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit
 	return out, rows.Err()
 }
 
-func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string, openOnly bool, limit int) ([]protocol.PSTaskSummary, error) {
-	if limit <= 0 {
-		limit = 50
+func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string, openOnly bool, limit int) ([]protocol.PSTaskSummary, int, error) {
+	if limit < 0 {
+		return nil, 0, fmt.Errorf("invalid limit %d: must be >= 0", limit)
 	}
 	var (
 		clauses []string
@@ -468,33 +468,41 @@ func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string
 	if openOnly {
 		clauses = append(clauses, "status != 'closed'")
 	}
-	suffix := "ORDER BY updated_at DESC LIMIT ?"
+	where := ""
 	if len(clauses) > 0 {
-		suffix = "WHERE " + strings.Join(clauses, " AND ") + " " + suffix
+		where = " WHERE " + strings.Join(clauses, " AND ")
 	}
-	args = append(args, limit)
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks "+suffix, args...)
+	var total int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks"+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	query := "SELECT " + taskColumns + " FROM tasks" + where + " ORDER BY updated_at DESC"
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var tasks []protocol.Task
 	for rows.Next() {
 		t, err := scanTask(rows)
 		if err != nil {
 			_ = rows.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		tasks = append(tasks, t)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, err
+		return nil, 0, err
 	}
 	_ = rows.Close()
 
@@ -506,11 +514,11 @@ func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, protocol.PSTaskSummary{Task: t, LatestDispatch: &d})
 	}
-	return out, nil
+	return out, total, nil
 }
 
 func (s *Store) ListGCTargetTasks(ctx context.Context, olderThanUnix int64) ([]protocol.Task, error) {

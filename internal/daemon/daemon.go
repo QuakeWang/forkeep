@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -200,15 +201,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	mux.HandleFunc("/v1/diff", touch(handleJSON(eng.Diff)))
 	mux.HandleFunc("/v1/stop", touch(handleJSON(eng.Stop)))
 	mux.HandleFunc("/v1/close", touch(handleJSON(eng.CloseTask)))
-	mux.HandleFunc("/v1/ps", touch(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		res, err := eng.PS(r.Context(), q.Get("cwd"), q.Get("open") == "1", q.Get("verbose") == "1")
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		writeOK(w, res)
-	}))
+	mux.HandleFunc("/v1/ps", touch(handlePS(eng)))
 	mux.HandleFunc("/v1/models", touch(handleJSON(eng.Models)))
 	mux.HandleFunc("/v1/doctor", touch(func(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, eng.Doctor(r.Context()))
@@ -376,6 +369,31 @@ func removeStaleSocket(sockPath string) error {
 		return fmt.Errorf("daemon already listening on %s", sockPath)
 	}
 	return os.Remove(sockPath)
+}
+
+func handlePS(eng *engine.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit := protocol.DefaultPSLimit
+		if vals, ok := q["limit"]; ok {
+			if len(vals) != 1 {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_argument", Message: "limit must be specified at most once"})
+				return
+			}
+			n, err := strconv.Atoi(vals[0])
+			if err != nil || n < 0 {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_argument", Message: "limit must be a non-negative integer"})
+				return
+			}
+			limit = n
+		}
+		res, err := eng.PS(r.Context(), q.Get("cwd"), q.Get("open") == "1", q.Get("verbose") == "1", limit)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeOK(w, res)
+	}
 }
 
 func handleJSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {

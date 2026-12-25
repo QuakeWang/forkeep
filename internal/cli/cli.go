@@ -341,11 +341,21 @@ func (c *command) ps() int {
 	cwd := c.String("cwd", "", "filter tasks by repository containing directory")
 	openOnly := c.Bool("open", false, "show only non-closed tasks")
 	verbose := c.Bool("verbose", false, "include latest dispatch reports in JSON output")
+	limit := c.Int("limit", protocol.DefaultPSLimit, "max tasks to return (0 for unlimited)")
 	if err := c.parseNoPositional(); err != nil {
 		return c.parseError(err)
 	}
-	path := "/v1/ps"
+	if *limit < 0 {
+		return c.invalid("--limit must be >= 0")
+	}
+	var limitSet bool
+	c.Visit(func(f *flag.Flag) {
+		if f.Name == "limit" {
+			limitSet = true
+		}
+	})
 	q := url.Values{}
+	q.Set("limit", strconv.Itoa(*limit))
 	if strings.TrimSpace(*cwd) != "" {
 		abs, err := filepath.Abs(*cwd)
 		if err != nil {
@@ -359,12 +369,23 @@ func (c *command) ps() int {
 	if *verbose {
 		q.Set("verbose", "1")
 	}
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	var resp protocol.PSResponse
-	if err := c.client.Get(context.Background(), path, &resp); err != nil {
+	resp := protocol.PSResponse{TotalTasks: -1}
+	if err := c.client.Get(context.Background(), "/v1/ps?"+q.Encode(), &resp); err != nil {
 		return c.fail(err)
+	}
+	if resp.TotalTasks < 0 {
+		// Older daemons always cap results at 50 and ignore the limit query.
+		if limitSet || len(resp.Tasks) >= protocol.DefaultPSLimit {
+			return c.fail(&protocol.ErrorBody{
+				Code:    "daemon_outdated",
+				Message: "Running forkeepd does not support ps --limit or truncation metadata.",
+				NextSteps: []string{
+					"Wait for active dispatches to finish, then run `forkeep daemon restart` and retry.",
+				},
+			})
+		}
+		resp.TotalTasks = len(resp.Tasks)
+		resp.Truncated = false
 	}
 	if c.asJSON {
 		return c.success(resp)
@@ -658,6 +679,9 @@ func (c *command) printPS(resp protocol.PSResponse) {
 		}
 		fmt.Fprintf(c.stdout, "%-18s %-14s %-9s %-7s %-18s %-10s %-16s %s\n",
 			row.Task.ID, name, row.Task.Status, row.Task.SessionAgentID, dispID, execSt, age, row.Task.Title)
+	}
+	if resp.Truncated {
+		fmt.Fprintf(c.stdout, "Showing %d of %d tasks (truncated; use --limit 0 to show all).\n", len(resp.Tasks), resp.TotalTasks)
 	}
 }
 

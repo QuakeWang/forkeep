@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -73,6 +74,53 @@ func TestPreviousSessionUsage(t *testing.T) {
 	}
 }
 
+func TestListTasksWithLatestDispatchLimit(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := 0; i < 52; i++ {
+		task := protocol.Task{ID: fmt.Sprintf("task_%d", i), RepoRoot: "/repoA", Status: protocol.TaskDormant, UpdatedAt: int64(i)}
+		switch i {
+		case 0:
+			task.RepoRoot = "/repoB"
+		case 1:
+			task.Status = protocol.TaskClosed
+		}
+		d := protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+		if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ limit, want int }{{50, 50}, {52, 52}, {0, 52}, {10, 10}} {
+		rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, tc.limit)
+		if err != nil || len(rows) != tc.want || total != 52 {
+			t.Fatalf("limit %d: got %d rows, total=%d, err=%v", tc.limit, len(rows), total, err)
+		}
+		for i, row := range rows {
+			if row.Task.UpdatedAt != int64(51-i) {
+				t.Fatalf("limit %d: row %d has updated_at=%d", tc.limit, i, row.Task.UpdatedAt)
+			}
+		}
+	}
+	if _, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, -1); err == nil {
+		t.Fatal("negative limit accepted")
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM dispatches WHERE task_id = 'task_51'"); err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 1)
+	if err != nil || total != 50 || len(rows) != 1 || rows[0].Task.ID != "task_51" || rows[0].LatestDispatch != nil {
+		t.Fatalf("filtered rows=%+v, total=%d, err=%v", rows, total, err)
+	}
+	rows, total, err = s.ListTasksWithLatestDispatch(ctx, "/missing", true, 0)
+	if err != nil || total != 0 || rows == nil || len(rows) != 0 {
+		t.Fatalf("empty rows=%#v, total=%d, err=%v", rows, total, err)
+	}
+}
+
 func TestListTasksWithMissingDispatch(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
@@ -90,8 +138,8 @@ func TestListTasksWithMissingDispatch(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM dispatches WHERE task_id = 'missing'"); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.ListTasksWithLatestDispatch(ctx, "", false, 10)
-	if err != nil || len(rows) != 2 || rows[0].Task.ID != "missing" || rows[0].LatestDispatch != nil ||
+	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, 10)
+	if err != nil || total != 2 || len(rows) != 2 || rows[0].Task.ID != "missing" || rows[0].LatestDispatch != nil ||
 		rows[1].LatestDispatch == nil || rows[1].LatestDispatch.ID != "disp_complete" {
 		t.Fatalf("unexpected summaries: %+v, err=%v", rows, err)
 	}
@@ -129,12 +177,12 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	}
 
 	// Repo-filtered listing only returns /repoB rows; openOnly hides closed task_a1 in /repoA.
-	rowsB, err := s.ListTasksWithLatestDispatch(ctx, "/repoB", false, 10)
-	if err != nil || len(rowsB) != 1 || rowsB[0].Task.ID != "task_b1" {
+	rowsB, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoB", false, 10)
+	if err != nil || total != 1 || len(rowsB) != 1 || rowsB[0].Task.ID != "task_b1" {
 		t.Fatalf("filtered list = %+v err=%v", rowsB, err)
 	}
-	rowsAOpen, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 10)
-	if err != nil || len(rowsAOpen) != 1 || rowsAOpen[0].Task.ID != "task_a2" {
+	rowsAOpen, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 10)
+	if err != nil || total != 1 || len(rowsAOpen) != 1 || rowsAOpen[0].Task.ID != "task_a2" {
 		t.Fatalf("openOnly /repoA = %+v err=%v", rowsAOpen, err)
 	}
 
