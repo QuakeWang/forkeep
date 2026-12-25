@@ -35,6 +35,133 @@ func initTempGitRepo(t *testing.T) string {
 	return dir
 }
 
+func TestResolveExistingDir(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	sub := filepath.Join(b, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(a, "deleted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sub, filepath.Join(a, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(a, "missing"), filepath.Join(a, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want, err := CanonicalPath(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(a); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	for _, dir := range []string{a + "/link/..", "link/.."} {
+		if got, err := ResolveExistingDir(dir); err != nil || got != want {
+			t.Errorf("ResolveExistingDir(%q) = %q, %v, want %q", dir, got, err, want)
+		}
+		if got, err := CanonicalPath(dir); err != nil || got != want {
+			t.Errorf("CanonicalPath(%q) = %q, %v, want %q", dir, got, err, want)
+		}
+	}
+	// Missing tails must preserve longest existing physical prefix (B/deleted, not A/deleted).
+	wantDeleted := filepath.Join(want, "deleted")
+	for _, dir := range []string{filepath.Join(b, "deleted"), a + "/link/../deleted", "link/../deleted"} {
+		if got, err := CanonicalPath(dir); err != nil || got != wantDeleted {
+			t.Errorf("CanonicalPath(%q) = %q, %v, want %q", dir, got, err, wantDeleted)
+		}
+	}
+	for _, dir := range []string{a + "/missing/..", a + "/missing/../deleted", a + "/file/..", a + "/file/child", a + "/broken", a + "/broken/sub"} {
+		if got, err := CanonicalPath(dir); err == nil {
+			t.Errorf("CanonicalPath(%q) = %q, want error", dir, got)
+		}
+	}
+	for _, dir := range []string{"", "   ", a + "/missing/..", a + "/file/..", a + "/file", a + "/broken"} {
+		if got, err := ResolveExistingDir(dir); err == nil {
+			t.Errorf("ResolveExistingDir(%q) = %q, want error", dir, got)
+		}
+	}
+	briefA, briefB := filepath.Join(a, "brief.md"), filepath.Join(want, "brief.md")
+	_ = os.WriteFile(briefA, []byte("from A"), 0o644)
+	_ = os.WriteFile(briefB, []byte("from B"), 0o644)
+	for _, p := range []string{a + "/link/../brief.md", "link/../brief.md"} {
+		if got, err := AbsPath(p); err != nil {
+			t.Errorf("AbsPath(%q): %v", p, err)
+		} else if data, rerr := os.ReadFile(got); rerr != nil || string(data) != "from B" {
+			t.Errorf("ReadFile(AbsPath(%q) = %q) = %q, %v; want from B", p, got, data, rerr)
+		}
+	}
+	if got, err := AbsPath(a + "/missing/../brief.md"); err != nil {
+		t.Fatalf("AbsPath missing parent: %v", err)
+	} else if _, rerr := os.ReadFile(got); !os.IsNotExist(rerr) {
+		t.Errorf("AbsPath(%q) = %q should not read %q (err=%v)", a+"/missing/../brief.md", got, briefA, rerr)
+	}
+}
+
+func TestResolveRepoRoot(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	sub := filepath.Join(repo, "sub")
+	_ = os.Mkdir(sub, 0o755)
+	plain := t.TempDir()
+	link := filepath.Join(plain, "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(plain, "linked")
+	if _, err := runGit(ctx, repo, "worktree", "add", "--detach", wt); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(repo, ".git", "index")
+	old := time.Unix(100, 0)
+	if err := os.Chtimes(index, old, old); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+	missing := filepath.Join(plain, "deleted")
+	for _, tc := range []struct{ dir, root string }{
+		{repo, repo}, {sub, repo}, {link, repo}, {wt, wt}, {plain, plain}, {missing, missing},
+	} {
+		want, _ := CanonicalPath(tc.root)
+		if got, err := ResolveRepoRoot(ctx, tc.dir); err != nil || got != want {
+			t.Errorf("ResolveRepoRoot(%q) = %q, %v, want %q", tc.dir, got, err, want)
+		}
+	}
+	if st, err := os.Stat(index); err != nil || !st.ModTime().Equal(old) {
+		t.Fatalf("index changed: %v, %v", st, err)
+	}
+	if got := SanitizeGitEnv([]string{"GIT_DIR=/repo"}); len(got) != 0 {
+		t.Fatalf("SanitizeGitEnv leaked GIT_DIR or injected extra vars: %v", got)
+	}
+	// Trailing space in a repository directory name must not collapse onto a sibling repo.
+	spaced := filepath.Join(plain, "repo ")
+	if _, err := runGit(ctx, plain, "init", "-b", "main", "repo "); err != nil {
+		t.Fatal(err)
+	}
+	wantSpaced, _ := CanonicalPath(spaced)
+	if got, err := ResolveRepoRoot(ctx, spaced); err != nil || got != wantSpaced {
+		t.Errorf("ResolveRepoRoot(%q) = %q, %v, want %q", spaced, got, err, wantSpaced)
+	}
+	if info, err := InspectRepo(ctx, spaced); err != nil || !info.IsGit || info.RepoRoot != wantSpaced {
+		t.Errorf("InspectRepo(%q) = %+v, %v, want %q", spaced, info, err, wantSpaced)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := ResolveRepoRoot(cancelled, sub); got != "" || err != context.Canceled {
+		t.Fatalf("cancelled lookup = %q, %v", got, err)
+	}
+}
+
 func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 	ctx := context.Background()
 	repo := initTempGitRepo(t)

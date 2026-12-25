@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
 
 CREATE INDEX IF NOT EXISTS idx_dispatches_task ON dispatches(task_id, seq_no);
 CREATE INDEX IF NOT EXISTS idx_tasks_worktree_status ON tasks(worktree_path, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_repo_name ON tasks(repo_root, name) WHERE name != '' AND status != 'closed';
 `
 
@@ -118,10 +119,11 @@ const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_mo
 
 type scanner interface{ Scan(...any) error }
 
-func scanTask(row scanner) (protocol.Task, error) {
+func scanTask(row scanner, extra ...any) (protocol.Task, error) {
 	var t protocol.Task
-	err := row.Scan(&t.ID, &t.Name, &t.RepoRoot, &t.Title, &t.Mode, &t.Placement, &t.WorktreePath, &t.BranchName, &t.BaseCommit,
-		&t.Status, &t.ActiveDispatchID, &t.SessionAgentID, &t.ProviderSessionID, &t.LastHeadSHA, &t.LastDirtyHash, &t.CreatedAt, &t.UpdatedAt)
+	dest := []any{&t.ID, &t.Name, &t.RepoRoot, &t.Title, &t.Mode, &t.Placement, &t.WorktreePath, &t.BranchName, &t.BaseCommit,
+		&t.Status, &t.ActiveDispatchID, &t.SessionAgentID, &t.ProviderSessionID, &t.LastHeadSHA, &t.LastDirtyHash, &t.CreatedAt, &t.UpdatedAt}
+	err := row.Scan(append(dest, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -391,6 +393,102 @@ func (s *Store) ReleaseTaskDispatch(ctx context.Context, taskID, dispatchID stri
 
 func (s *Store) ListRunningTasks(ctx context.Context) ([]protocol.Task, error) {
 	return s.listTasks(ctx, "WHERE status = 'running'")
+}
+
+type DormantFilter struct {
+	RepoRoot          string
+	ReadonlyOnly      bool
+	UpdatedBeforeUnix int64
+}
+
+type DormantTask struct {
+	Task        protocol.Task
+	LatestSeqNo int
+}
+
+type DormantCloseTarget struct {
+	ID          string
+	UpdatedAt   int64
+	LatestSeqNo int
+}
+
+const latestSeqNoSQL = `COALESCE((SELECT MAX(d.seq_no) FROM dispatches d WHERE d.task_id = tasks.id), 0)`
+
+func (f DormantFilter) predicate() (string, []any) {
+	where := `placement = 'current' AND status = 'dormant' AND active_dispatch_id = ''
+		AND NOT EXISTS (
+			SELECT 1 FROM dispatches d WHERE d.task_id = tasks.id AND d.exec_status = 'running'
+		)`
+	var args []any
+	if f.RepoRoot != "" {
+		where += " AND repo_root = ?"
+		args = append(args, f.RepoRoot)
+	}
+	if f.ReadonlyOnly {
+		where += " AND mode = 'readonly'"
+	}
+	if f.UpdatedBeforeUnix > 0 {
+		where += " AND updated_at > 0 AND updated_at <= ?"
+		args = append(args, f.UpdatedBeforeUnix)
+	}
+	return where, args
+}
+
+func (s *Store) ListDormantCurrentTasks(ctx context.Context, filter DormantFilter) ([]DormantTask, error) {
+	where, args := filter.predicate()
+	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+", "+latestSeqNoSQL+
+		" FROM tasks WHERE "+where+" ORDER BY updated_at ASC, id ASC", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DormantTask
+	for rows.Next() {
+		var seq int
+		task, err := scanTask(rows, &seq)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, DormantTask{Task: task, LatestSeqNo: seq})
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CloseDormantTasksIfIdle(ctx context.Context, targets []DormantCloseTarget, filter DormantFilter) (map[string]bool, error) {
+	closed := make(map[string]bool, len(targets))
+	if len(targets) == 0 {
+		return closed, nil
+	}
+	where, args := filter.predicate()
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// Preserve updated_at so archival does not push recent tasks out of ps.
+		stmt, err := tx.PrepareContext(ctx, "UPDATE tasks SET status = 'closed' WHERE id = ? AND updated_at = ? AND "+
+			latestSeqNoSQL+" = ? AND "+where)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		params := append([]any{nil, nil, nil}, args...)
+		for _, target := range targets {
+			params[0], params[1], params[2] = target.ID, target.UpdatedAt, target.LatestSeqNo
+			res, err := stmt.ExecContext(ctx, params...)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				closed[target.ID] = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return closed, nil
 }
 
 func (s *Store) UpdateTaskStatus(ctx context.Context, id string, status protocol.TaskStatus) error {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,6 +11,106 @@ import (
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
+
+func TestDormantCurrentTasks(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.CloseDormantTasksIfIdle(ctx, nil, DormantFilter{}); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("empty batch = %v, %v", got, err)
+	}
+
+	ids := []string{"b", "a", "older", "zero", "recent", "edit", "other", "worktree", "running", "closed", "active", "anomaly"}
+	var targets []DormantCloseTarget
+	for _, id := range ids {
+		task := protocol.Task{ID: id, RepoRoot: "/repo", Placement: protocol.PlacementCurrent, Mode: protocol.ModeReadonly, Status: protocol.TaskDormant, UpdatedAt: 10}
+		d := protocol.Dispatch{ID: "disp_" + id, TaskID: id, ExecStatus: protocol.ExecCompleted}
+		switch id {
+		case "older":
+			task.UpdatedAt = 5
+		case "zero":
+			task.UpdatedAt = 0
+		case "recent":
+			task.UpdatedAt = 11
+		case "edit":
+			task.Mode = protocol.ModeEdit
+		case "other":
+			task.RepoRoot = "/other"
+		case "worktree":
+			task.Placement = protocol.PlacementNewWorktree
+		case "running":
+			task.Status = protocol.TaskRunning
+		case "closed":
+			task.Status = protocol.TaskClosed
+		case "active":
+			task.ActiveDispatchID = d.ID
+		case "anomaly":
+			d.ExecStatus = protocol.ExecRunning
+		}
+		if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+		targets = append(targets, DormantCloseTarget{ID: id, UpdatedAt: task.UpdatedAt, LatestSeqNo: d.SeqNo})
+	}
+	check := func(filter DormantFilter, want string) {
+		t.Helper()
+		tasks, err := s.ListDormantCurrentTasks(ctx, filter)
+		var got []string
+		for _, task := range tasks {
+			got = append(got, task.Task.ID)
+		}
+		if err != nil || fmt.Sprint(got) != want {
+			t.Fatalf("filter %+v: got %v, %v, want %s", filter, got, err, want)
+		}
+	}
+	check(DormantFilter{}, "[zero older a b edit other recent]")
+	filter := DormantFilter{RepoRoot: "/repo", ReadonlyOnly: true, UpdatedBeforeUnix: 10}
+	check(filter, "[older a b]")
+
+	// Fail the second update to prove earlier changes roll back with it.
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_close BEFORE UPDATE ON tasks WHEN OLD.id = 'a'
+		BEGIN SELECT RAISE(ABORT, 'test rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if closed, err := s.CloseDormantTasksIfIdle(ctx, targets, filter); err == nil || len(closed) != 0 {
+		t.Fatalf("failed batch = %v, %v", closed, err)
+	}
+	check(filter, "[older a b]")
+	if _, err := s.db.Exec("DROP TRIGGER fail_close"); err != nil {
+		t.Fatal(err)
+	}
+	// A dispatch started after listing must prevent the conditional update.
+	d := protocol.Dispatch{ID: "next", TaskID: "b", ExecStatus: protocol.ExecRunning, StartedAt: 10}
+	if _, err := s.StartFollowupOrRetryDispatch(ctx, "b", d, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := s.CloseDormantTasksIfIdle(ctx, targets, filter)
+	if err != nil || !reflect.DeepEqual(closed, map[string]bool{"older": true, "a": true}) {
+		t.Fatalf("closed = %v, %v", closed, err)
+	}
+	rows, _, err := s.ListTasksWithLatestDispatch(ctx, "", false, protocol.DefaultPSLimit)
+	if err != nil || len(rows) != len(ids) || rows[0].Task.ID != "recent" {
+		t.Fatalf("unexpected ps order: %v, %v", rows, err)
+	}
+	for _, row := range rows {
+		task := row.Task
+		if closed[task.ID] && (task.Status != protocol.TaskClosed || task.UpdatedAt != map[string]int64{"older": 5, "a": 10}[task.ID]) {
+			t.Errorf("unexpected archived task: %+v", task)
+		}
+	}
+	// Same-second completed follow-up advances seq_no and must block stale-snapshot close.
+	sameSec := protocol.Dispatch{ID: "same_sec", TaskID: "recent", Kind: protocol.DispatchFollowup, SeqNo: 2, ExecStatus: protocol.ExecCompleted}
+	if err := s.withTx(ctx, func(tx *sql.Tx) error { return insertDispatchTx(ctx, tx, sameSec) }); err != nil {
+		t.Fatal(err)
+	}
+	staleTarget := DormantCloseTarget{ID: "recent", UpdatedAt: 11, LatestSeqNo: 1}
+	if got, err := s.CloseDormantTasksIfIdle(ctx, []DormantCloseTarget{staleTarget}, DormantFilter{}); err != nil || len(got) != 0 {
+		t.Fatalf("stale seq_no target closed: %v, %v", got, err)
+	}
+}
 
 func TestPreviousSessionUsage(t *testing.T) {
 	ctx := context.Background()

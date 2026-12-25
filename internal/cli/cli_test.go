@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
 func TestDispatchIdleTimeout(t *testing.T) {
@@ -308,6 +310,237 @@ func startCLITestDaemon(t *testing.T, paths config.Paths) (*daemon.Client, proto
 		t.Fatalf("daemon did not start: %+v, %v", before, err)
 	}
 	return client, before
+}
+
+func TestParseOlderThanDuration(t *testing.T) {
+	for raw, want := range map[string]int64{
+		"1m": 60, "24h": 86400, "7d": 604800, "1d12h": 129600, "1h30m": 5400, "3650d": 315360000,
+	} {
+		if got, err := parseOlderThanDuration(raw); err != nil || got != want {
+			t.Errorf("%q = %d, %v, want %d", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{
+		"", "0", "59s", "-1d", "1.5d", "500ms", "1d1d", "1w", "3651d", "9223372036854775807d",
+	} {
+		if got, err := parseOlderThanDuration(raw); err == nil {
+			t.Errorf("accepted %q as %d", raw, got)
+		}
+	}
+}
+
+func TestCloseBulkValidation(t *testing.T) {
+	cliTestPaths(t)
+	for _, flags := range [][]string{
+		{"review", "--missing-workspace"}, {"--task", "", "--missing-workspace"},
+		{"--cleanup-worktree=false", "--older-than", "24h"}, {"review", "--dry-run=false"},
+		{"--missing-workspace=false"}, {"--readonly-only"}, {"--dry-run"},
+		{"--missing-workspace", "--cwd", "."}, {"--older-than", "1h", "--older-than", "2h"},
+		{"--older-than", "1h", "--cwd", ""}, {"--older-than", "1h", "--cwd", "   "},
+		{"--older-than", ""}, {"--older-than", "59s"},
+	} {
+		args := append([]string{"close", "--json"}, flags...)
+		var out, stderr bytes.Buffer
+		code := Run(args, &out, &stderr)
+		var env protocol.Envelope
+		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+			env.Error == nil || env.Error.Code != "invalid_argument" {
+			t.Errorf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		}
+	}
+}
+
+func TestCloseBulkCLI(t *testing.T) {
+	paths := cliTestPaths(t)
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	for _, args := range [][]string{{"close", "--missing-workspace"}, {"close", "--older-than", "24h", "--json"}} {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr)
+		output := stderr.String()
+		if args[len(args)-1] == "--json" {
+			output = stdout.String()
+			var env protocol.Envelope
+			if stderr.Len() != 0 || json.Unmarshal(stdout.Bytes(), &env) != nil || env.Error == nil || env.Error.Code != "daemon_outdated" {
+				t.Fatalf("JSON error: %s, %s", &stdout, &stderr)
+			}
+		}
+		if code == 0 || !strings.Contains(output, "daemon_outdated") || !strings.Contains(output, "forkeep daemon restart") || strings.Contains(output, "--force") {
+			t.Fatalf("%v: exit=%d, output=%s", args, code, output)
+		}
+	}
+
+	cwd, err := workspace.ResolveExistingDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux.HandleFunc("POST /v1/close/bulk", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.CloseBulkRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.MissingWorkspace {
+			fmt.Fprint(w, `{"ok":true,"result":{"items":[]}}`)
+			return
+		}
+		if req.Cwd == nil || *req.Cwd != cwd || req.OlderThanSec == nil || *req.OlderThanSec != 86400 || !req.ReadonlyOnly || !req.DryRun {
+			t.Errorf("unexpected bulk request: %+v", req)
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"items":[
+			{"task_id":"task_a","action":"retained_active","worktree_path":"/a","reason":"live"},
+			{"task_id":"task_b","task_name":"review","action":"skipped_unreadable","worktree_path":"/b","reason":"unreadable"}
+		]}}`)
+	})
+	mux.HandleFunc("POST /v1/close", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.CloseRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID != "review" ||
+			(req.CleanupWorktree && req.Cwd != cwd) || (!req.CleanupWorktree && req.Cwd != "/b") {
+			t.Errorf("unexpected single request: %+v, %v", req, err)
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"task_id":"task_b","status":"closed"}}`)
+	})
+	run := func(flags ...string) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := Run(append([]string{"close"}, flags...), &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", flags, code, &out, &stderr)
+		}
+		return out.String()
+	}
+	args := []string{"--missing-workspace=false", "--older-than", "24h", "--cwd", ".", "--readonly-only", "--dry-run"}
+	if out := run(args...); strings.Join(strings.Fields(out), " ") != "retained_active task_a - /a (live) skipped_unreadable task_b review /b (unreadable)" {
+		t.Errorf("text: %s", out)
+	}
+	var env protocol.Envelope
+	var resp protocol.CloseBulkResponse
+	if out := run(append(args, "--json")...); json.Unmarshal([]byte(out), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil || len(resp.Items) != 2 {
+		t.Errorf("JSON: %s", out)
+	}
+	if out := run("--missing-workspace"); out != "Nothing to close.\n" {
+		t.Errorf("empty: %s", out)
+	}
+	if out := run("review", "--cleanup-worktree"); out != "Closed task_b (worktree_removed=false)\n" {
+		t.Errorf("single: %s", out)
+	}
+	if out := run("--cwd", "/a", "--cwd", "/b", "review"); out != "Closed task_b (worktree_removed=false)\n" {
+		t.Errorf("repeated --cwd: %s", out)
+	}
+	if out := run("--help"); !strings.Contains(out, "across all repos unless --cwd is set") || !strings.Contains(out, "external volumes") {
+		t.Errorf("help: %s", out)
+	}
+}
+
+func TestCloseBulkPhysicalCwd(t *testing.T) {
+	paths := cliTestPaths(t)
+	ctx := context.Background()
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoA, repoB := filepath.Join(base, "A"), filepath.Join(base, "B")
+	for id, repo := range map[string]string{"task_a": repoA, "task_b": repoB} {
+		cmd := exec.Command("git", "init", repo)
+		cmd.Env = workspace.SanitizeGitEnv(os.Environ())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v (%s)", err, out)
+		}
+		task := protocol.Task{ID: id, RepoRoot: repo, WorktreePath: repo, Placement: protocol.PlacementCurrent,
+			Mode: protocol.ModeReadonly, Status: protocol.TaskDormant, UpdatedAt: 1}
+		if err := st.CreateTaskAndDispatch(ctx, task, protocol.Dispatch{ID: "disp_" + id, TaskID: id, ExecStatus: protocol.ExecCompleted}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub := filepath.Join(repoB, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sub, filepath.Join(repoA, "link")); err != nil {
+		t.Fatal(err)
+	}
+	startCLITestDaemon(t, paths)
+	checkStates := func(wantB protocol.TaskStatus) {
+		t.Helper()
+		for id, want := range map[string]protocol.TaskStatus{"task_a": protocol.TaskDormant, "task_b": wantB} {
+			if task, err := st.GetTask(ctx, id); err != nil || task.Status != want {
+				t.Fatalf("%s: status = %q, %v, want %q", id, task.Status, err, want)
+			}
+		}
+	}
+	// ps and bulk close must resolve A/link/.. to repo B (not A), and reject A/missing/...
+	var out, stderr bytes.Buffer
+	if code := Run([]string{"ps", "--cwd", repoA + "/link/..", "--open", "--json"}, &out, &stderr); code != 0 ||
+		!strings.Contains(out.String(), `"task_b"`) || strings.Contains(out.String(), `"task_a"`) {
+		t.Fatalf("ps A/link/..: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	for _, action := range []string{"would_close", "closed"} {
+		out.Reset()
+		stderr.Reset()
+		args := []string{"close", "--cwd", repoA + "/link/..", "--older-than", "24h"}
+		wantB := protocol.TaskClosed
+		if action == "would_close" {
+			args = append(args, "--dry-run")
+			wantB = protocol.TaskDormant
+		}
+		code := Run(args, &out, &stderr)
+		fields := strings.Fields(out.String())
+		if code != 0 || stderr.Len() != 0 || len(fields) < 2 || fields[0] != action || fields[1] != "task_b" {
+			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		}
+		checkStates(wantB)
+	}
+	// Single-task close on deleted B/deleted via A/link/../deleted must not fold onto existing A/deleted.
+	delA, delB := filepath.Join(repoA, "deleted"), filepath.Join(repoB, "deleted")
+	if err := os.Mkdir(delA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ id, root, wt string }{
+		{"task_del_a", repoA, delA},
+		{"task_del_b", delB, delB},
+	} {
+		task := protocol.Task{ID: tc.id, Name: "review", RepoRoot: tc.root, WorktreePath: tc.wt,
+			Placement: protocol.PlacementCurrent, Mode: protocol.ModeReadonly, Status: protocol.TaskDormant, UpdatedAt: 1}
+		if err := st.CreateTaskAndDispatch(ctx, task, protocol.Dispatch{ID: "disp_" + tc.id, TaskID: tc.id, ExecStatus: protocol.ExecCompleted}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	stderr.Reset()
+	if code := Run([]string{"close", "review", "--cwd", repoA + "/link/../deleted"}, &out, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("close deleted via symlink: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	if tk, err := st.GetTask(ctx, "task_del_a"); err != nil || tk.Status != protocol.TaskDormant {
+		t.Fatalf("task_del_a should remain dormant: %+v, %v", tk, err)
+	}
+	if tk, err := st.GetTask(ctx, "task_del_b"); err != nil || tk.Status != protocol.TaskClosed {
+		t.Fatalf("task_del_b should be closed: %+v, %v", tk, err)
+	}
+	for _, args := range [][]string{
+		{"ps", "--cwd", repoA + "/missing/..", "--json"},
+		{"close", "--cwd", repoA + "/missing/..", "--older-than", "24h", "--json"},
+	} {
+		out.Reset()
+		stderr.Reset()
+		var env protocol.Envelope
+		if code := Run(args, &out, &stderr); code != 1 ||
+			stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil || env.Error == nil || env.Error.Code != "invalid_cwd" {
+			t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		}
+	}
 }
 
 func TestPSLimit(t *testing.T) {

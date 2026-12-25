@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -60,6 +61,108 @@ func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Cli
 	}
 	t.Fatal("daemon failed to become healthy")
 	return nil, nil, nil
+}
+
+func TestCloseBulkRPC(t *testing.T) {
+	ctx := context.Background()
+	_, paths := testPaths(t, "sm-close-*")
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	task := protocol.Task{ID: "task_old", Name: "review", RepoRoot: paths.DataDir, WorktreePath: paths.DataDir,
+		Placement: protocol.PlacementCurrent, Mode: protocol.ModeReadonly, Status: protocol.TaskDormant, UpdatedAt: 1}
+	d := protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+	if err := st.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	cancel, client, done := startTestDaemon(t, paths)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	for _, tc := range []struct{ raw, code string }{
+		{`{"older_than_sec":86400,"dryRun":true}`, "invalid_json"},
+		{`{"older_than_sec":86400}{}`, "invalid_json"},
+		{`{"older_than_sec":86400,"cwd":null,"dry_run":null}`, "invalid_json"},
+		{`{"missing_workspace":true,"older_than_sec":null}`, "invalid_json"},
+		{`{"older_than_sec":86400,"dry_run":true,"dry_run":false}`, "invalid_json"},
+		{`{"older_than_sec":86400,"dry_run":true,"DRY_RUN":false}`, "invalid_json"},
+		{`{"older_than_sec":86400,"DRY_RUN":true}`, "invalid_json"},
+		{`null`, "invalid_json"},
+		{`[]`, "invalid_json"},
+		{`{"older_than_sec":86400,"cwd":""}`, "invalid_cwd"},
+	} {
+		resp, err := client.http.Post("http://unix/v1/close/bulk", "application/json", strings.NewReader(tc.raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env protocol.Envelope
+		err = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if err != nil || env.OK || env.Error == nil || env.Error.Code != tc.code {
+			t.Fatalf("POST %s: env=%+v err=%v", tc.raw, env, err)
+		}
+		if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskDormant {
+			t.Fatalf("task changed after invalid request %s: %+v, %v", tc.raw, got, err)
+		}
+	}
+	age := int64(86400)
+	for _, action := range []string{"would_close", "closed"} {
+		req := protocol.CloseBulkRequest{OlderThanSec: &age, ReadonlyOnly: true, DryRun: action == "would_close"}
+		var resp protocol.CloseBulkResponse
+		if err := client.Call(ctx, "/v1/close/bulk", req, &resp); err != nil {
+			t.Fatal(err)
+		}
+		want := protocol.CloseBulkItem{TaskID: task.ID, TaskName: task.Name, RepoRoot: task.RepoRoot,
+			WorktreePath: task.WorktreePath, Mode: task.Mode, Action: action, Reason: "dormant >= 24h"}
+		if len(resp.Items) != 1 || resp.Items[0] != want {
+			t.Fatalf("got %+v, want %+v", resp, want)
+		}
+	}
+	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed || got.UpdatedAt != 1 {
+		t.Fatalf("archived task: %+v, %v", got, err)
+	}
+}
+
+func TestClientOutdatedRoutes(t *testing.T) {
+	_, paths := testPaths(t, "sm-old-*")
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/get-only", func(w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/v1/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"ok":false,"error":{"code":"task_not_found","message":"missing task"}}`)
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+	client := NewClient(paths)
+	for _, path := range []string{"/v1/close/bulk", "/v1/get-only", "/v1/json"} {
+		err := client.do(context.Background(), "POST", path, protocol.CloseBulkRequest{}, nil, false)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if path == "/v1/json" {
+			if body.Code != "task_not_found" {
+				t.Errorf("lost JSON error: %v", body)
+			}
+			continue
+		}
+		steps := strings.Join(body.NextSteps, " ")
+		if body.Code != "daemon_outdated" || !strings.Contains(body.Message, "POST "+path) ||
+			!strings.Contains(steps, "forkeep daemon restart") || strings.Contains(steps, "--force") {
+			t.Errorf("%s: %v, %q", path, body, steps)
+		}
+	}
 }
 
 func TestPSLimitQuery(t *testing.T) {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -1120,6 +1121,287 @@ func TestReportTruncationUsageReadonlyDiffCappingAndLogs(t *testing.T) {
 	spErr, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "err0", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
 	if wErr, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spErr.DispatchID}, BudgetSec: 10}); wErr.Dispatches[0].ExecStatus != protocol.ExecCrashed {
 		t.Fatalf("EventError exit 0 should be crashed, got %+v", wErr.Dispatches[0])
+	}
+}
+
+func seedDormantTask(t *testing.T, eng *Engine, task protocol.Task) {
+	t.Helper()
+	task.Status = protocol.TaskDormant
+	if task.Placement == "" {
+		task.Placement = protocol.PlacementCurrent
+	}
+	if task.Mode == "" {
+		task.Mode = protocol.ModeReadonly
+	}
+	d := protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+	if err := eng.store.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkBulkActions(t *testing.T, eng *Engine, req protocol.CloseBulkRequest, want ...string) {
+	t.Helper()
+	resp, err := eng.CloseBulk(context.Background(), req)
+	if err != nil || resp.Items == nil {
+		t.Fatalf("CloseBulk(%+v) = %#v, %v", req, resp, err)
+	}
+	var got []string
+	for _, item := range resp.Items {
+		if item.Reason == "" {
+			t.Errorf("missing reason: %+v", item)
+		}
+		got = append(got, item.TaskID+"="+item.Action)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CloseBulk(%+v) = %v, want %v", req, got, want)
+	}
+}
+
+func TestCloseBulkMissingWorkspace(t *testing.T) {
+	eng, repo, file := setupEngineTest(t)
+	missing := filepath.Join(repo, "missing")
+	for i, tc := range []struct{ id, path string }{
+		{"existing", repo}, {"empty", ""}, {"missing", missing}, {"relative", "relative"},
+		{"file", file}, {"notdir", filepath.Join(file, "child")}, {"live", missing},
+	} {
+		seedDormantTask(t, eng, protocol.Task{ID: tc.id, RepoRoot: repo, WorktreePath: tc.path, UpdatedAt: int64(i + 1)})
+	}
+	seedDormantTask(t, eng, protocol.Task{ID: "new", Placement: protocol.PlacementNewWorktree, WorktreePath: missing, UpdatedAt: 1})
+	seedDormantTask(t, eng, protocol.Task{ID: "recent", WorktreePath: missing, UpdatedAt: time.Now().Unix()})
+	eng.active["dispatch"] = &activeProcess{taskID: "live"}
+	age := int64(86400)
+	req := protocol.CloseBulkRequest{MissingWorkspace: true, OlderThanSec: &age, DryRun: true}
+	checkBulkActions(t, eng, req, "empty=skipped_unreadable", "missing=would_close", "relative=skipped_unreadable",
+		"file=skipped_unreadable", "notdir=skipped_unreadable", "live=retained_active")
+	req.DryRun = false
+	checkBulkActions(t, eng, req, "empty=skipped_unreadable", "missing=closed", "relative=skipped_unreadable",
+		"file=skipped_unreadable", "notdir=skipped_unreadable", "live=retained_active")
+	req.OlderThanSec = nil
+	checkBulkActions(t, eng, req, "empty=skipped_unreadable", "relative=skipped_unreadable", "file=skipped_unreadable",
+		"notdir=skipped_unreadable", "live=retained_active", "recent=closed")
+	for _, id := range []string{"existing", "empty", "relative", "file", "notdir", "live", "new"} {
+		if task, err := eng.store.GetTask(context.Background(), id); err != nil || task.Status != protocol.TaskDormant {
+			t.Errorf("unexpected task: %+v, %v", task, err)
+		}
+	}
+}
+
+func TestCloseBulkOlderThan(t *testing.T) {
+	eng, repo, _ := setupEngineTest(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := workspace.CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainSub := filepath.Join(plain, "sub")
+	if err := os.Mkdir(plainSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(plainSub, filepath.Join(repo, "to_plain")); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []protocol.Task{
+		{ID: "active", RepoRoot: repo, UpdatedAt: 1},
+		{ID: "old", RepoRoot: repo, Name: "review", WorktreePath: sub, UpdatedAt: 2},
+		{ID: "orphan", RepoRoot: repo, UpdatedAt: 3},
+		{ID: "edit", RepoRoot: repo, Mode: protocol.ModeEdit, UpdatedAt: 4},
+		{ID: "recent", RepoRoot: repo, UpdatedAt: time.Now().Unix()},
+		{ID: "plain", RepoRoot: plain, UpdatedAt: 1},
+	} {
+		seedDormantTask(t, eng, task)
+	}
+	eng.active["disp_active"] = &activeProcess{taskID: "active"}
+	eng.orphans["disp_orphan"] = "orphan"
+	age := int64(86400)
+	// Direct-RPC physical cwd checks: symlink/.. resolves to plain (not repo); missing/.. fails.
+	missingParent := repo + "/missing/.."
+	if _, err := eng.CloseBulk(context.Background(), protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &missingParent}); !isErrorCode(err, "invalid_cwd") {
+		t.Fatalf("missing parent cwd: got %v, want invalid_cwd", err)
+	}
+	linkParent := repo + "/to_plain/.."
+	req := protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &linkParent, ReadonlyOnly: true, DryRun: true}
+	checkBulkActions(t, eng, req, "plain=would_close")
+	for _, cwd := range []string{repo, sub, link} {
+		req.Cwd = &cwd
+		checkBulkActions(t, eng, req, "active=retained_active", "old=would_close", "orphan=retained_active")
+	}
+	req.DryRun = false
+	checkBulkActions(t, eng, req, "active=retained_active", "old=closed", "orphan=retained_active")
+	req.ReadonlyOnly = false
+	checkBulkActions(t, eng, req, "active=retained_active", "orphan=retained_active", "edit=closed")
+	req.Cwd = &linkParent
+	checkBulkActions(t, eng, req, "plain=closed")
+	checkBulkActions(t, eng, req)
+}
+
+func setTaskUpdatedAt(t *testing.T, eng *Engine, id string, updatedAt int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", eng.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE tasks SET updated_at = ? WHERE id = ?", updatedAt, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseBulkReconciliation(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+	recoveredPath := filepath.Join(repo, "recovered")
+	for _, task := range []protocol.Task{
+		{ID: "closed", RepoRoot: repo, WorktreePath: filepath.Join(repo, "closed"), UpdatedAt: 1},
+		{ID: "promoted", RepoRoot: repo, WorktreePath: filepath.Join(repo, "promoted"), UpdatedAt: 2},
+		{ID: "recovered", RepoRoot: repo, WorktreePath: recoveredPath, UpdatedAt: 10},
+		{ID: "eligible", RepoRoot: repo, WorktreePath: filepath.Join(repo, "eligible"), UpdatedAt: 11},
+	} {
+		seedDormantTask(t, eng, task)
+	}
+	filter := store.DormantFilter{ReadonlyOnly: true}
+	candidates, err := eng.missingWorkspaceCandidates(ctx, filter)
+	if err != nil || len(candidates) != 4 {
+		t.Fatalf("candidates = %+v, %v", candidates, err)
+	}
+	// Interleave close, mode promotion, and a same-second follow-up between scan and locked reconciliation.
+	if _, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: "closed"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(recoveredPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id      string
+		promote bool
+	}{{"promoted", true}, {"recovered", false}} {
+		d := protocol.Dispatch{ID: "next_" + tc.id, TaskID: tc.id, Kind: protocol.DispatchFollowup, ExecStatus: protocol.ExecRunning, StartedAt: 10}
+		if _, err := eng.store.StartFollowupOrRetryDispatch(ctx, tc.id, d, false, false, tc.promote); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := eng.store.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
+			t.Fatalf("settle %s: %v, %v", tc.id, ok, err)
+		}
+	}
+	setTaskUpdatedAt(t, eng, "recovered", 10)
+	for _, want := range []string{"would_close", "closed"} {
+		req := protocol.CloseBulkRequest{MissingWorkspace: true, ReadonlyOnly: true, DryRun: want == "would_close"}
+		resp, err := eng.closeBulkCandidates(ctx, req, filter, candidates)
+		if err != nil || len(resp.Items) != 1 || resp.Items[0].TaskID != "eligible" || resp.Items[0].Action != want {
+			t.Fatalf("want=%s reconciliation = %+v, %v", want, resp, err)
+		}
+	}
+	if task, err := eng.store.GetTask(ctx, "recovered"); err != nil || task.Status != protocol.TaskDormant {
+		t.Fatalf("recovered task should remain dormant: %+v, %v", task, err)
+	}
+}
+
+func TestCloseBulkLifecycle(t *testing.T) {
+	ctx := context.Background()
+	slow := fakeDriver{id: "slow", script: `cat >/dev/null; echo '{"type":"session","id":"live"}'; sleep 30`}
+	eng, repo, brief := setupEngineTest(t, slow, fakeDriver{id: "quick", script: "cat >/dev/null"})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Name: "active", Cwd: repo, SpecFile: brief})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	ap := eng.active[sp.DispatchID]
+	eng.mu.Unlock()
+	defer terminateDispatch(ap, 0, 0)
+	waitBound(t, eng, sp.TaskID)
+	// Exercise the window where SQLite has settled but the worker is still tracked.
+	if ok, err := eng.store.SettleDispatch(ctx, sp.DispatchID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
+		t.Fatalf("settle: %v, %v", ok, err)
+	}
+	setTaskUpdatedAt(t, eng, sp.TaskID, 1)
+	old := protocol.Task{ID: "task_old", Name: "review", RepoRoot: repo, WorktreePath: repo, UpdatedAt: 2}
+	seedDormantTask(t, eng, old)
+	age := int64(86400)
+	checkBulkActions(t, eng, protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &repo}, sp.TaskID+"=retained_active", old.ID+"=closed")
+	if ps, err := eng.PS(ctx, repo, true, false, 0); err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].Task.ID != sp.TaskID {
+		t.Fatalf("open tasks: %+v, %v", ps, err)
+	}
+	if _, err := eng.Send(ctx, protocol.SendRequest{TaskID: old.ID, BodyFile: brief}); !isErrorCode(err, "task_closed") {
+		t.Fatalf("send to closed task: %v", err)
+	}
+	replacement, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "quick", Name: old.Name, Cwd: repo, SpecFile: brief})
+	if err != nil || replacement.TaskID == old.ID || replacement.TaskName != old.Name {
+		t.Fatalf("reuse name: %+v, %v", replacement, err)
+	}
+	if w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{replacement.DispatchID}, BudgetSec: 5}); err != nil || !w.AllSettled || w.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+		t.Fatalf("replacement: %+v, %v", w, err)
+	}
+}
+
+func TestCloseBulkValidationBeforeLock(t *testing.T) {
+	eng, repo, file := setupEngineTest(t)
+	age, short := int64(60), int64(59)
+	empty, relative, missing := "", ".", filepath.Join(repo, "missing")
+	// Hold lifecycle lock to verify invalid inputs fail before acquiring it.
+	eng.lifecycle.Lock()
+	defer eng.lifecycle.Unlock()
+	for _, tc := range []struct {
+		req  protocol.CloseBulkRequest
+		code string
+	}{
+		{protocol.CloseBulkRequest{}, "invalid_argument"},
+		{protocol.CloseBulkRequest{OlderThanSec: &short}, "invalid_argument"},
+		{protocol.CloseBulkRequest{MissingWorkspace: true, Cwd: &repo}, "invalid_argument"},
+		{protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &empty}, "invalid_cwd"},
+		{protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &relative}, "invalid_cwd"},
+		{protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &missing}, "invalid_cwd"},
+		{protocol.CloseBulkRequest{OlderThanSec: &age, Cwd: &file}, "invalid_cwd"},
+	} {
+		if _, err := eng.CloseBulk(context.Background(), tc.req); !isErrorCode(err, tc.code) {
+			t.Errorf("%+v: got %v, want %s", tc.req, err, tc.code)
+		}
+	}
+}
+
+func TestRepoRootCancellationAndDeletedWorkspace(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	age := int64(60)
+	if _, err := eng.PS(cancelled, repo, false, false, 0); err != context.Canceled {
+		t.Errorf("ps: %v", err)
+	}
+	if _, err := eng.resolveTask(cancelled, "review", repo); err != context.Canceled {
+		t.Errorf("resolveTask: %v", err)
+	}
+	for _, req := range []protocol.CloseBulkRequest{{OlderThanSec: &age, Cwd: &repo}, {OlderThanSec: &age}, {MissingWorkspace: true}} {
+		if _, err := eng.CloseBulk(cancelled, req); err != context.Canceled {
+			t.Errorf("CloseBulk(%+v): %v", req, err)
+		}
+	}
+	gone := filepath.Join(repo, "deleted")
+	seedDormantTask(t, eng, protocol.Task{ID: "task_review", Name: "review", RepoRoot: gone, WorktreePath: gone})
+	if ps, err := eng.PS(ctx, gone, true, false, 0); err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].Task.ID != "task_review" {
+		t.Fatalf("ps: %+v, %v", ps, err)
+	}
+	closed, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: "review", Cwd: gone, CleanupWorktree: true})
+	if err != nil || closed.Status != protocol.TaskClosed || closed.WorktreeRemoved || closed.Note == "" {
+		t.Fatalf("close: %+v, %v", closed, err)
+	}
+	// readBriefFile must preserve trailing spaces in file paths and symlinks pointing to them.
+	plainBrief, spacedBrief := filepath.Join(repo, "brief.md"), filepath.Join(repo, "brief.md ")
+	_ = os.WriteFile(plainBrief, []byte("plain"), 0o600)
+	_ = os.WriteFile(spacedBrief, []byte("spaced"), 0o600)
+	linkBrief := filepath.Join(repo, "brief-link")
+	if err := os.Symlink(spacedBrief, linkBrief); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{spacedBrief, linkBrief} {
+		if got, err := readBriefFile(p, "--spec-file"); err != nil || string(got) != "spaced" {
+			t.Fatalf("readBriefFile(%q) = %q, %v; want spaced", p, got, err)
+		}
 	}
 }
 

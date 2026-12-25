@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
@@ -97,6 +99,14 @@ func (e *Engine) resumeHint(task protocol.Task, agentID, sessionID string) strin
 	return drv.ResumeHint(sessionID, task.WorktreePath)
 }
 
+func resolveRepoRoot(ctx context.Context, cwd string) (string, error) {
+	root, err := workspace.ResolveRepoRoot(ctx, cwd)
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return root, err
+	}
+	return "", &protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()}
+}
+
 func (e *Engine) resolveTask(ctx context.Context, selector, cwd string) (protocol.Task, error) {
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
@@ -110,11 +120,11 @@ func (e *Engine) resolveTask(ctx context.Context, selector, cwd string) (protoco
 		return protocol.Task{}, err
 	}
 	if strings.TrimSpace(cwd) != "" {
-		info, ierr := workspace.InspectRepo(ctx, cwd)
+		root, ierr := resolveRepoRoot(ctx, cwd)
 		if ierr != nil {
-			return protocol.Task{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: ierr.Error()}
+			return protocol.Task{}, ierr
 		}
-		t, err = e.store.FindOpenTaskByName(ctx, info.RepoRoot, sel)
+		t, err = e.store.FindOpenTaskByName(ctx, root, sel)
 		if err == nil {
 			return t, nil
 		}
@@ -124,7 +134,7 @@ func (e *Engine) resolveTask(ctx context.Context, selector, cwd string) (protoco
 		if others, oerr := e.store.FindOpenTasksByName(ctx, sel); oerr == nil && len(others) > 0 {
 			return protocol.Task{}, &protocol.ErrorBody{
 				Code:      "task_not_found",
-				Message:   fmt.Sprintf("Task %q not found in repository %s (found in %s).", sel, info.RepoRoot, others[0].RepoRoot),
+				Message:   fmt.Sprintf("Task %q not found in repository %s (found in %s).", sel, root, others[0].RepoRoot),
 				NextSteps: []string{fmt.Sprintf("Pass --cwd %s or specify task id %s.", others[0].RepoRoot, others[0].ID)},
 			}
 		}
@@ -145,6 +155,194 @@ func (e *Engine) resolveTask(ctx context.Context, selector, cwd string) (protoco
 		}
 	}
 	return protocol.Task{}, notFoundErr("task", sel)
+}
+
+func (e *Engine) CloseBulk(ctx context.Context, req protocol.CloseBulkRequest) (protocol.CloseBulkResponse, error) {
+	if !req.MissingWorkspace && req.OlderThanSec == nil {
+		return protocol.CloseBulkResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "Specify --missing-workspace or --older-than."}
+	}
+	filter := store.DormantFilter{ReadonlyOnly: req.ReadonlyOnly}
+	if req.OlderThanSec != nil {
+		seconds := *req.OlderThanSec
+		if seconds < 60 || seconds > 3650*86400 {
+			return protocol.CloseBulkResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--older-than must be between 1m and 3650d."}
+		}
+		filter.UpdatedBeforeUnix = time.Now().Unix() - seconds
+	}
+	if req.Cwd != nil {
+		if req.MissingWorkspace {
+			return protocol.CloseBulkResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--cwd cannot be combined with --missing-workspace"}
+		}
+		if !filepath.IsAbs(*req.Cwd) {
+			return protocol.CloseBulkResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: "--cwd must be an absolute path."}
+		}
+		dir, err := workspace.ResolveExistingDir(*req.Cwd)
+		if err != nil {
+			return protocol.CloseBulkResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: "--cwd must be an existing directory."}
+		}
+		root, err := resolveRepoRoot(ctx, dir)
+		if err != nil {
+			return protocol.CloseBulkResponse{}, err
+		}
+		filter.RepoRoot = root
+	}
+
+	// os.Stat and SQLite COMMIT are deliberately non-atomic so a hung mount cannot block lifecycle.
+	var candidates []missingWorkspaceCandidate
+	if req.MissingWorkspace {
+		var err error
+		candidates, err = e.missingWorkspaceCandidates(ctx, filter)
+		if err != nil {
+			return protocol.CloseBulkResponse{}, err
+		}
+	}
+	return e.closeBulkCandidates(ctx, req, filter, candidates)
+}
+
+type missingWorkspaceCandidate struct {
+	item        protocol.CloseBulkItem
+	updatedAt   int64
+	latestSeqNo int
+}
+
+func (e *Engine) missingWorkspaceCandidates(ctx context.Context, filter store.DormantFilter) ([]missingWorkspaceCandidate, error) {
+	tasks, err := e.store.ListDormantCurrentTasks(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []missingWorkspaceCandidate
+	for _, row := range tasks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		task := row.Task
+		item := closeBulkItem(task)
+		if strings.TrimSpace(task.WorktreePath) == "" || !filepath.IsAbs(task.WorktreePath) {
+			item.Reason = "non-absolute or empty workspace path"
+		} else {
+			st, err := os.Stat(task.WorktreePath)
+			switch {
+			case err == nil && st.IsDir():
+				continue
+			case err == nil:
+				item.Reason = "workspace path is not a directory"
+			case !errors.Is(err, os.ErrNotExist):
+				item.Reason = err.Error()
+			}
+		}
+		if item.Reason != "" {
+			item.Action = "skipped_unreadable"
+		}
+		candidates = append(candidates, missingWorkspaceCandidate{item: item, updatedAt: task.UpdatedAt, latestSeqNo: row.LatestSeqNo})
+	}
+	return candidates, nil
+}
+
+func closeBulkItem(task protocol.Task) protocol.CloseBulkItem {
+	return protocol.CloseBulkItem{
+		TaskID: task.ID, TaskName: task.Name, RepoRoot: task.RepoRoot,
+		WorktreePath: task.WorktreePath, Mode: task.Mode,
+	}
+}
+
+func bulkCloseReason(req protocol.CloseBulkRequest) string {
+	var reasons []string
+	if req.MissingWorkspace {
+		reasons = append(reasons, "workspace missing")
+	}
+	if req.OlderThanSec != nil {
+		d := time.Duration(*req.OlderThanSec) * time.Second
+		age := d.String()
+		if d%time.Minute == 0 {
+			age = strings.TrimSuffix(age, "0s")
+			if d%time.Hour == 0 {
+				age = strings.TrimSuffix(age, "0m")
+			}
+		}
+		reasons = append(reasons, "dormant >= "+age)
+	}
+	return strings.Join(reasons, "; ")
+}
+
+func (e *Engine) closeBulkCandidates(ctx context.Context, req protocol.CloseBulkRequest, filter store.DormantFilter, candidates []missingWorkspaceCandidate) (protocol.CloseBulkResponse, error) {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return protocol.CloseBulkResponse{}, err
+	}
+	liveTasks := e.liveTaskIDs()
+	currentDormant, err := e.store.ListDormantCurrentTasks(ctx, filter)
+	if err != nil {
+		return protocol.CloseBulkResponse{}, err
+	}
+	reason := bulkCloseReason(req)
+	items := make([]protocol.CloseBulkItem, 0, len(currentDormant))
+	var toClose []store.DormantCloseTarget
+	collect := func(cur store.DormantTask) {
+		item := closeBulkItem(cur.Task)
+		item.Action, item.Reason = "would_close", reason
+		toClose = append(toClose, store.DormantCloseTarget{
+			ID: cur.Task.ID, UpdatedAt: cur.Task.UpdatedAt, LatestSeqNo: cur.LatestSeqNo,
+		})
+		items = append(items, item)
+	}
+	retain := func(item protocol.CloseBulkItem) {
+		item.Action, item.Reason = "retained_active", "live process still tracked"
+		items = append(items, item)
+	}
+	if req.MissingWorkspace {
+		stillDormant := make(map[string]store.DormantTask, len(currentDormant))
+		for _, cur := range currentDormant {
+			stillDormant[cur.Task.ID] = cur
+		}
+		for _, c := range candidates {
+			cur, dormant := stillDormant[c.item.TaskID]
+			// A follow-up can start and settle within the same Unix second.
+			unchanged := dormant && cur.Task.UpdatedAt == c.updatedAt && cur.LatestSeqNo == c.latestSeqNo
+			_, live := liveTasks[c.item.TaskID]
+			switch {
+			case c.item.Action == "skipped_unreadable":
+				if unchanged {
+					items = append(items, c.item)
+				}
+			case live:
+				if dormant {
+					retain(closeBulkItem(cur.Task))
+				} else {
+					retain(c.item)
+				}
+			case unchanged:
+				collect(cur)
+			}
+		}
+	} else {
+		for _, cur := range currentDormant {
+			if _, live := liveTasks[cur.Task.ID]; live {
+				retain(closeBulkItem(cur.Task))
+			} else {
+				collect(cur)
+			}
+		}
+	}
+	if !req.DryRun && len(toClose) > 0 {
+		closed, err := e.store.CloseDormantTasksIfIdle(ctx, toClose, filter)
+		if err != nil {
+			return protocol.CloseBulkResponse{}, err
+		}
+		// Keep interleaved skips in order and omit rows that lost the update race.
+		result := items[:0]
+		for _, item := range items {
+			if item.Action == "would_close" {
+				if !closed[item.TaskID] {
+					continue
+				}
+				item.Action = "closed"
+			}
+			result = append(result, item)
+		}
+		items = result
+	}
+	return protocol.CloseBulkResponse{Items: items}, nil
 }
 
 func (e *Engine) checkRetryBreaker(ctx context.Context, task protocol.Task) error {
@@ -274,32 +472,32 @@ func validateReuseCompat(existing protocol.Task, existingSandbox protocol.Sandbo
 }
 
 func readBriefFile(path, flagName string) ([]byte, error) {
-	p := strings.TrimSpace(path)
-	if p == "" {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
 		return nil, &protocol.ErrorBody{
 			Code:      "missing_brief_file",
 			Message:   fmt.Sprintf("%s <path> is required.", flagName),
 			NextSteps: []string{"Write the multiline brief to a file using your file tool, then pass " + flagName + " <path>. Never use shell heredocs."},
 		}
 	}
-	if p == "-" {
+	if trimmed == "-" {
 		return nil, &protocol.ErrorBody{
 			Code:      "stdin_brief_disallowed",
 			Message:   fmt.Sprintf("%s - (stdin) is disallowed to avoid shell heredoc hangs.", flagName),
 			NextSteps: []string{"Write the brief to a file (e.g. .forkeep/tmp/brief.md) and pass " + flagName + " <path>."},
 		}
 	}
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, &protocol.ErrorBody{
 			Code:    "brief_file_unreadable",
-			Message: fmt.Sprintf("Cannot read %s %q: %v", flagName, p, err),
+			Message: fmt.Sprintf("Cannot read %s %q: %v", flagName, path, err),
 		}
 	}
 	if strings.TrimSpace(string(b)) == "" {
 		return nil, &protocol.ErrorBody{
 			Code:    "empty_brief_file",
-			Message: fmt.Sprintf("%s %q is empty.", flagName, p),
+			Message: fmt.Sprintf("%s %q is empty.", flagName, path),
 		}
 	}
 	return b, nil
