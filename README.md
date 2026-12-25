@@ -68,11 +68,15 @@ forkeep ps --cwd . --open
 forkeep stop "$dispatch_id"
 forkeep retry --task coder --spec-file /tmp/retry.md --json
 forkeep close --task coder --cleanup-worktree
+forkeep close --older-than 24h --cwd . --readonly-only --dry-run
+forkeep close --missing-workspace --dry-run
 forkeep gc --dry-run
 forkeep daemon status
 ```
 
 Stop targets a dispatch's process group. Check `confirmed` before reusing the workspace. Wait for the last dispatch to settle before closing. Closing is permanent. Cleanup refuses dirty worktrees and unmerged commits by default. Review `gc --dry-run` before running `gc`.
+
+By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`), `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
 
 ## Local state
 

@@ -368,11 +368,11 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 	}
 	repoRoot := ""
 	if strings.TrimSpace(cwd) != "" {
-		info, err := workspace.InspectRepo(ctx, cwd)
+		root, err := resolveRepoRoot(ctx, cwd)
 		if err != nil {
-			return protocol.PSResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()}
+			return protocol.PSResponse{}, err
 		}
-		repoRoot = info.RepoRoot
+		repoRoot = root
 	}
 	tasks, total, err := e.store.ListTasksWithLatestDispatch(ctx, repoRoot, openOnly, limit)
 	if err != nil {

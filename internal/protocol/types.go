@@ -361,6 +361,28 @@ type CloseResponse struct {
 	Note            string     `json:"note,omitempty"`
 }
 
+type CloseBulkRequest struct {
+	MissingWorkspace bool    `json:"missing_workspace,omitempty"`
+	OlderThanSec     *int64  `json:"older_than_sec,omitempty"`
+	Cwd              *string `json:"cwd,omitempty"`
+	ReadonlyOnly     bool    `json:"readonly_only,omitempty"`
+	DryRun           bool    `json:"dry_run,omitempty"`
+}
+
+type CloseBulkItem struct {
+	TaskID       string   `json:"task_id"`
+	TaskName     string   `json:"task_name,omitempty"`
+	RepoRoot     string   `json:"repo_root"`
+	WorktreePath string   `json:"worktree_path"`
+	Mode         TaskMode `json:"mode"`
+	Action       string   `json:"action"` // "closed" | "would_close" | "retained_active" | "skipped_unreadable"
+	Reason       string   `json:"reason,omitempty"`
+}
+
+type CloseBulkResponse struct {
+	Items []CloseBulkItem `json:"items"`
+}
+
 const DefaultPSLimit = 50
 
 type PSResponse struct {

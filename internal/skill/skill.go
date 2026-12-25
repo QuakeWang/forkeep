@@ -63,6 +63,7 @@ const CoreGuide = `# Forkeep coordinator guide
    forkeep retry --task <id|name> --spec-file /tmp/brief.md --json
    forkeep stop <dispatch_id>
    forkeep close --task <id|name> --cleanup-worktree
+   Reuse stable --name partners (coder, reviewer), close finished one-off reviews with forkeep close <name>, and preview bulk archival with forkeep close --older-than 24h --cwd . --readonly-only --dry-run or forkeep close --missing-workspace --dry-run.
    Keep the task dormant for follow-ups. Close is final. On errors or retry_circuit_open, inspect logs and follow next_steps instead of creating a duplicate task.
 `
 

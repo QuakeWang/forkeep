@@ -21,6 +21,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/daemon"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
+	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
 const rootHelp = `forkeep - Fork local CLI coding agents, keep their sessions and workspaces under control.
@@ -40,7 +41,7 @@ Orchestration:
   wait <id|name>...                 Wait by dispatch id, task id, or name (default 180s)
   diff                              Show changed files and diff for a Task workspace
   stop <disp_id>                    Stop dispatch and terminate its process group
-  close                             Close a dormant Task (optional safe worktree cleanup)
+  close                             Close one dormant Task or archive dormant in-place (--worktree current) Tasks in bulk
 
 Operator & Daemon:
   ps                                List tasks, latest dispatches, and active status
@@ -169,13 +170,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
 		})
 	case "close":
-		var req protocol.CloseRequest
-		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
-		c.BoolVar(&req.CleanupWorktree, "cleanup-worktree", false, "remove temporary worktree if clean")
-		c.BoolVar(&req.DiscardChanges, "discard-changes", false, "force remove even with unmerged changes")
-		return runTaskIDRPC(c, &req.TaskID, &req.Cwd, &req, func(resp protocol.CloseResponse) {
-			fmt.Fprintf(stdout, "Closed %s (worktree_removed=%v)\n", resp.TaskID, resp.WorktreeRemoved)
-		})
+		return c.close()
 	case "logs":
 		return c.logs()
 	case "gc":
@@ -271,6 +266,10 @@ func (c *command) bindSingleTarget(name string, flagVal *singleStringFlag) error
 	if err != nil {
 		return err
 	}
+	return c.bindParsedTarget(name, flagVal, pos)
+}
+
+func (c *command) bindParsedTarget(name string, flagVal *singleStringFlag, pos []string) error {
 	if flagVal.set {
 		if len(pos) > 0 {
 			return fmt.Errorf("unexpected positional arguments with --%s: %s", name, strings.Join(pos, " "))
@@ -304,7 +303,7 @@ func resolveWaitCwd(selectors []string, cwd *string) error {
 			return nil
 		}
 	}
-	abs, err := filepath.Abs(*cwd)
+	abs, err := workspace.CanonicalPath(*cwd)
 	if err != nil {
 		return err
 	}
@@ -329,12 +328,120 @@ func resolveBriefPath(p *string) error {
 	if trimmed == "" || trimmed == "-" {
 		return nil
 	}
-	abs, err := filepath.Abs(trimmed)
+	abs, err := workspace.AbsPath(*p)
 	if err != nil {
 		return err
 	}
 	*p = abs
 	return nil
+}
+
+func (c *command) close() int {
+	var single protocol.CloseRequest
+	var bulk protocol.CloseBulkRequest
+	var olderThan string
+	taskFlag := &singleStringFlag{target: &single.TaskID}
+	olderThanFlag := &singleStringFlag{target: &olderThan}
+	c.Var(taskFlag, "task", "task id or name (also accepted as a positional argument)")
+	c.StringVar(&single.Cwd, "cwd", "", "repo directory for name lookup or to restrict --older-than")
+	c.BoolVar(&single.CleanupWorktree, "cleanup-worktree", false, "remove a single task's temporary worktree if clean")
+	c.BoolVar(&single.DiscardChanges, "discard-changes", false, "force removal of a single worktree even with unmerged changes")
+	c.BoolVar(&bulk.MissingWorkspace, "missing-workspace", false, "archive dormant in-place (--worktree current) tasks with missing workspaces across all repos (ANDs with --older-than; use --dry-run first, especially for unmounted external volumes)")
+	c.Var(olderThanFlag, "older-than", "archive dormant in-place (--worktree current) tasks across all repos unless --cwd is set (includes readonly and edit; 1m to 3650d, e.g. 24h or 1d12h; use --dry-run first)")
+	c.BoolVar(&bulk.ReadonlyOnly, "readonly-only", false, "restrict bulk close to readonly tasks")
+	c.BoolVar(&bulk.DryRun, "dry-run", false, "preview bulk close without changing tasks")
+	pos, err := c.parsePositionals()
+	if err != nil {
+		return c.parseError(err)
+	}
+	visited := make(map[string]bool)
+	c.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	bulkVisited := visited["missing-workspace"] || visited["older-than"] || visited["readonly-only"] || visited["dry-run"]
+	singleVisited := taskFlag.set || len(pos) > 0 || visited["cleanup-worktree"] || visited["discard-changes"]
+	if bulkVisited && singleVisited {
+		return c.invalid("Bulk close flags cannot be combined with a task target or worktree cleanup flags.")
+	}
+	if !bulkVisited {
+		if err := c.bindParsedTarget("task", taskFlag, pos); err != nil {
+			return c.parseError(err)
+		}
+		if err := resolveTaskCwd(single.TaskID, &single.Cwd); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		return runRPC(c, &single, func(resp protocol.CloseResponse) {
+			fmt.Fprintf(c.stdout, "Closed %s (worktree_removed=%v)\n", resp.TaskID, resp.WorktreeRemoved)
+		})
+	}
+
+	if !bulk.MissingWorkspace && !olderThanFlag.set {
+		return c.invalid("Specify --missing-workspace or --older-than.")
+	}
+	if visited["cwd"] {
+		if bulk.MissingWorkspace {
+			return c.invalid("--cwd cannot be combined with --missing-workspace")
+		}
+		if strings.TrimSpace(single.Cwd) == "" {
+			return c.invalid("--cwd cannot be empty")
+		}
+		abs, err := workspace.ResolveExistingDir(single.Cwd)
+		if err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		bulk.Cwd = &abs
+	}
+	if olderThanFlag.set {
+		seconds, err := parseOlderThanDuration(olderThan)
+		if err != nil {
+			return c.invalid(err.Error())
+		}
+		bulk.OlderThanSec = &seconds
+	}
+	var resp protocol.CloseBulkResponse
+	if err := c.client.Call(context.Background(), "/v1/close/bulk", bulk, &resp); err != nil {
+		return c.fail(err)
+	}
+	if c.asJSON {
+		return c.success(resp)
+	}
+	if len(resp.Items) == 0 {
+		fmt.Fprintln(c.stdout, "Nothing to close.")
+	}
+	for _, item := range resp.Items {
+		name := item.TaskName
+		if name == "" {
+			name = "-"
+		}
+		fmt.Fprintf(c.stdout, "%-18s %-18s %-24s %s (%s)\n", item.Action, item.TaskID, name, item.WorktreePath, item.Reason)
+	}
+	return 0
+}
+
+func parseOlderThanDuration(raw string) (int64, error) {
+	const maxSeconds = 3650 * 86400
+	units := map[byte]int64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+	invalid := errors.New("--older-than requires positive d/h/m/s components with no repeated units and a total between 1m and 3650d")
+	var total int64
+	for raw != "" {
+		i := 0
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		if i == 0 || i == len(raw) {
+			return 0, invalid
+		}
+		unit := units[raw[i]]
+		n, err := strconv.ParseInt(raw[:i], 10, 64)
+		if err != nil || n == 0 || unit == 0 || n > (maxSeconds-total)/unit {
+			return 0, invalid
+		}
+		total += n * unit
+		delete(units, raw[i])
+		raw = raw[i+1:]
+	}
+	if total < 60 {
+		return 0, invalid
+	}
+	return total, nil
 }
 
 func (c *command) ps() int {
@@ -357,7 +464,7 @@ func (c *command) ps() int {
 	q := url.Values{}
 	q.Set("limit", strconv.Itoa(*limit))
 	if strings.TrimSpace(*cwd) != "" {
-		abs, err := filepath.Abs(*cwd)
+		abs, err := workspace.CanonicalPath(*cwd)
 		if err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
@@ -460,7 +567,11 @@ func (c *command) spawn() int {
 		return c.invalid("--worktree must be current or new")
 	}
 	// Resolve against the caller's directory before crossing the daemon boundary.
-	cwd, err := filepath.Abs(req.Cwd)
+	cwdArg := req.Cwd
+	if cwdArg == "" {
+		cwdArg = "."
+	}
+	cwd, err := workspace.ResolveExistingDir(cwdArg)
 	if err != nil {
 		return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 	}

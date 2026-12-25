@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,6 +202,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	mux.HandleFunc("/v1/diff", touch(handleJSON(eng.Diff)))
 	mux.HandleFunc("/v1/stop", touch(handleJSON(eng.Stop)))
 	mux.HandleFunc("/v1/close", touch(handleJSON(eng.CloseTask)))
+	mux.HandleFunc("POST /v1/close/bulk", touch(handleStrictJSON(eng.CloseBulk)))
 	mux.HandleFunc("/v1/ps", touch(handlePS(eng)))
 	mux.HandleFunc("/v1/models", touch(handleJSON(eng.Models)))
 	mux.HandleFunc("/v1/doctor", touch(func(w http.ResponseWriter, r *http.Request) {
@@ -397,11 +399,45 @@ func handlePS(eng *engine.Engine) http.HandlerFunc {
 }
 
 func handleJSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {
+	return decodeJSONHandler(fn, false)
+}
+
+func handleStrictJSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {
+	return decodeJSONHandler(fn, true)
+}
+
+func decodeJSONHandler[Req, Resp any](fn func(context.Context, Req) (Resp, error), strict bool) http.HandlerFunc {
+	var allowed map[string]struct{}
+	if strict {
+		allowed = strictJSONFields(reflect.TypeOf((*Req)(nil)).Elem())
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
 		if r.Body != nil {
-			dec := json.NewDecoder(r.Body)
-			if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			if strict {
+				const maxBody = 1 << 20
+				raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+				if err != nil {
+					writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+					return
+				}
+				if len(raw) > maxBody {
+					writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: "Request body too large."})
+					return
+				}
+				if len(bytes.TrimSpace(raw)) > 0 {
+					if err := validateStrictJSONObject(raw, allowed); err != nil {
+						writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+						return
+					}
+					dec := json.NewDecoder(bytes.NewReader(raw))
+					dec.DisallowUnknownFields()
+					if err := dec.Decode(&req); err != nil {
+						writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+						return
+					}
+				}
+			} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
 				return
 			}
@@ -413,6 +449,68 @@ func handleJSON[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http
 		}
 		writeOK(w, res)
 	}
+}
+
+func strictJSONFields(t reflect.Type) map[string]struct{} {
+	fields := make(map[string]struct{}, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = struct{}{}
+	}
+	return fields
+}
+
+func validateStrictJSONObject(raw []byte, allowed map[string]struct{}) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return errors.New("expected a JSON object")
+	}
+	seen := make(map[string]struct{}, len(allowed))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected string JSON key")
+		}
+		if _, known := allowed[key]; !known {
+			return fmt.Errorf("unknown JSON field %q", key)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate JSON field %q", key)
+		}
+		seen[key] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return err
+		}
+		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			return fmt.Errorf("field %q cannot be null", key)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("expected a single JSON value")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -647,6 +745,16 @@ func (c *Client) do(ctx context.Context, method, path string, reqBody any, out a
 		_ = resp.Body.Close()
 	}()
 
+	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) &&
+		!strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		return &protocol.ErrorBody{
+			Code:    "daemon_outdated",
+			Message: fmt.Sprintf("Running forkeepd does not support %s %s.", method, path),
+			NextSteps: []string{
+				"Wait for active dispatches to finish, then run `forkeep daemon restart` and retry.",
+			},
+		}
+	}
 	var env protocol.Envelope
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
 		return fmt.Errorf("decode daemon response: %w", err)

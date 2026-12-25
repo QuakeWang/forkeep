@@ -23,6 +23,7 @@ import (
 )
 
 type activeProcess struct {
+	taskID         string
 	cancel         context.CancelFunc
 	lastActivityAt atomic.Int64
 	done           chan struct{}
@@ -45,7 +46,7 @@ type Engine struct {
 	lifeCtx      context.Context
 	initializing atomic.Int64
 	active       map[string]*activeProcess
-	orphans      map[string]struct{}
+	orphans      map[string]string // dispatch ID -> task ID
 	pendingNames map[string]struct{}
 	waiters      map[string][]chan struct{}
 	logSubs      map[string][]chan protocol.NormalizedEvent
@@ -61,7 +62,7 @@ func New(st *store.Store, reg *driver.Registry, cfg config.Config, paths config.
 		startedAt:    time.Now(),
 		lifeCtx:      context.Background(),
 		active:       make(map[string]*activeProcess),
-		orphans:      make(map[string]struct{}),
+		orphans:      make(map[string]string),
 		pendingNames: make(map[string]struct{}),
 		waiters:      make(map[string][]chan struct{}),
 		logSubs:      make(map[string][]chan protocol.NormalizedEvent),
@@ -76,6 +77,23 @@ func (e *Engine) ActiveCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.active) + len(e.orphans)
+}
+
+func (e *Engine) liveTaskIDs() map[string]struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ids := make(map[string]struct{}, len(e.active)+len(e.orphans))
+	for _, ap := range e.active {
+		if ap.taskID != "" {
+			ids[ap.taskID] = struct{}{}
+		}
+	}
+	for _, id := range e.orphans {
+		if id != "" {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
 }
 
 func (e *Engine) BusyCount() int {
@@ -162,7 +180,7 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 		e.mu.Unlock()
 		return
 	}
-	e.orphans[d.ID] = struct{}{}
+	e.orphans[d.ID] = d.TaskID
 	e.mu.Unlock()
 
 	go func() {
@@ -440,14 +458,11 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	if cwd == "" {
 		cwd = "."
 	}
-	cwd, err = workspace.CanonicalPath(cwd)
+	cwd, err = workspace.ResolveExistingDir(cwd)
 	if err != nil {
-		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()}
-	}
-	if st, serr := os.Stat(cwd); serr != nil || !st.IsDir() {
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{
 			Code:    "invalid_cwd",
-			Message: fmt.Sprintf("Working directory %s does not exist or is not a directory.", cwd),
+			Message: fmt.Sprintf("Working directory %s does not exist or is not a directory: %v", req.Cwd, err),
 		}
 	}
 	repoInfo, err := workspace.InspectRepo(ctx, cwd)
@@ -985,7 +1000,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	launchSpec.ResumeSessionID = disp.ProviderSessionID
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	ap := &activeProcess{cancel: cancel, done: make(chan struct{})}
+	ap := &activeProcess{taskID: task.ID, cancel: cancel, done: make(chan struct{})}
 	ap.lastActivityAt.Store(disp.StartedAt)
 	e.mu.Lock()
 	e.active[disp.ID] = ap

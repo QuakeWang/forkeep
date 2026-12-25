@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,16 +27,98 @@ const (
 
 var ErrNotGitRepo = errors.New("workspace is not a git repository")
 
-// CanonicalPath resolves a directory to its cleaned physical path (following symlinks when present).
-func CanonicalPath(dir string) (string, error) {
-	abs, err := filepath.Abs(dir)
+// AbsPath converts p to an absolute path without lexically collapsing ".." or following symlinks.
+func AbsPath(p string) (string, error) {
+	if p == "" {
+		p = "."
+	}
+	if filepath.IsAbs(p) {
+		return p, nil
+	}
+	wd, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
+	// Join and Abs would collapse ".." before checking the preceding component.
+	sep := string(filepath.Separator)
+	return strings.TrimRight(wd, sep) + sep + p, nil
+}
+
+// CanonicalPath resolves a path to its cleaned physical path.
+// Existing paths follow symlinks before ".."; missing tails resolve their longest existing
+// physical prefix without lexically collapsing ".." across nonexistent or broken components.
+func CanonicalPath(dir string) (string, error) {
+	raw, err := AbsPath(dir)
+	if err != nil {
+		return "", err
 	}
-	return filepath.Clean(abs), nil
+	if resolved, err := filepath.EvalSymlinks(raw); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	sep := string(filepath.Separator)
+	cur := raw
+	var tail []string
+	for {
+		trimmed := strings.TrimRight(cur, sep)
+		if trimmed == "" {
+			return "", os.ErrNotExist
+		}
+		if _, lerr := os.Lstat(trimmed); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			return "", fmt.Errorf("cannot resolve %q", dir)
+		}
+		idx := strings.LastIndexByte(trimmed, filepath.Separator)
+		base := trimmed[idx+1:]
+		if base == "" || base == "." || base == ".." {
+			return "", fmt.Errorf("cannot resolve %q", dir)
+		}
+		tail = append(tail, base)
+		cur = strings.TrimRight(trimmed[:idx], sep)
+		if cur == "" {
+			cur = sep
+		}
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			st, serr := os.Stat(resolved)
+			if serr != nil || !st.IsDir() {
+				return "", fmt.Errorf("%q is not a directory", cur)
+			}
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
+// ResolveExistingDir resolves an existing directory, following symlinks before processing "..".
+func ResolveExistingDir(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", errors.New("directory cannot be empty")
+	}
+	raw, err := AbsPath(dir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", err
+	}
+	resolved = filepath.Clean(resolved)
+	st, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", dir)
+	}
+	return resolved, nil
 }
 
 // PathWithin reports whether child equals parent or lies inside parent.
@@ -102,18 +185,43 @@ type DiffResult struct {
 	Truncated    bool
 }
 
+// ResolveRepoRoot looks up a repository without refreshing its index or scanning files.
+// Keep the canonical directory for non-Git and deleted workspaces.
+func ResolveRepoRoot(ctx context.Context, dir string) (string, error) {
+	abs, err := CanonicalPath(dir)
+	if err != nil {
+		return "", err
+	}
+	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return abs, nil
+	}
+	return cleanGitTopLevel(out, abs), nil
+}
+
+func cleanGitTopLevel(out, fallback string) string {
+	root := strings.TrimSuffix(out, "\n")
+	if root == "" || !filepath.IsAbs(root) {
+		return fallback
+	}
+	if canonical, err := CanonicalPath(root); err == nil {
+		return canonical
+	}
+	return root
+}
+
 func InspectRepo(ctx context.Context, dir string) (RepoInfo, error) {
 	abs, err := CanonicalPath(dir)
 	if err != nil {
 		return RepoInfo{}, err
 	}
-	root, err := runGit(ctx, abs, "rev-parse", "--show-toplevel")
-	if err != nil {
+	out, err := runGit(ctx, abs, "rev-parse", "--show-toplevel")
+	root := cleanGitTopLevel(out, "")
+	if err != nil || root == "" {
 		return RepoInfo{IsGit: false, RepoRoot: abs}, nil
-	}
-	root = strings.TrimSpace(root)
-	if canonicalRoot, cerr := CanonicalPath(root); cerr == nil {
-		root = canonicalRoot
 	}
 	head, _ := runGit(ctx, root, "rev-parse", "HEAD")
 	head = strings.TrimSpace(head)
@@ -539,6 +647,17 @@ func SanitizeGitEnv(env []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	env := slices.DeleteFunc(SanitizeGitEnv(os.Environ()), func(kv string) bool {
+		return strings.HasPrefix(kv, "GIT_OPTIONAL_LOCKS=")
+	})
+	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	out, err := cmd.Output()
+	return string(out), err
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
