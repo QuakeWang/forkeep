@@ -41,6 +41,8 @@ type Engine struct {
 	startedAt              time.Time
 	settleWorkspaceTimeout time.Duration
 
+	artifactGCMu sync.Mutex
+
 	lifecycle    sync.Mutex // Serialize workspace admission, stopping, and cleanup.
 	mu           sync.Mutex
 	lifeCtx      context.Context
@@ -50,6 +52,8 @@ type Engine struct {
 	pendingNames map[string]struct{}
 	waiters      map[string][]chan struct{}
 	logSubs      map[string][]chan protocol.NormalizedEvent
+	gcDispatchID string        // Dispatch currently unlinking artifacts.
+	gcDone       chan struct{} // Closed when gcDispatchID finishes unlinking.
 }
 
 func New(st *store.Store, reg *driver.Registry, cfg config.Config, paths config.Paths) *Engine {
@@ -1297,9 +1301,17 @@ func removeSub[T comparable](m map[string][]T, key string, target T) {
 
 func (e *Engine) SubscribeLogs(dispatchID string) (<-chan protocol.NormalizedEvent, func()) {
 	ch := make(chan protocol.NormalizedEvent, 64)
-	e.mu.Lock()
-	e.logSubs[dispatchID] = append(e.logSubs[dispatchID], ch)
-	e.mu.Unlock()
+	for {
+		e.mu.Lock()
+		if e.gcDone == nil || e.gcDispatchID != dispatchID {
+			e.logSubs[dispatchID] = append(e.logSubs[dispatchID], ch)
+			e.mu.Unlock()
+			break
+		}
+		done := e.gcDone
+		e.mu.Unlock()
+		<-done
+	}
 	return ch, func() {
 		e.mu.Lock()
 		removeSub(e.logSubs, dispatchID, ch)

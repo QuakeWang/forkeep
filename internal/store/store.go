@@ -622,3 +622,38 @@ func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string
 func (s *Store) ListGCTargetTasks(ctx context.Context, olderThanUnix int64) ([]protocol.Task, error) {
 	return s.listTasks(ctx, "WHERE placement = 'new_worktree' AND status IN ('dormant', 'closed') AND updated_at <= ? ORDER BY updated_at ASC", olderThanUnix)
 }
+
+type GCArtifactCandidate struct {
+	DispatchID  string
+	TaskID      string
+	ArtifactDir string
+}
+
+func (s *Store) ListGCArtifactCandidates(ctx context.Context, olderThanUnix *int64) ([]GCArtifactCandidate, error) {
+	const timestamps = `NULLIF(d.ended_at, 0), NULLIF(d.last_activity_at, 0), NULLIF(d.started_at, 0), NULLIF(t.updated_at, 0)`
+	query := `SELECT d.id, d.task_id, d.artifact_dir
+		FROM dispatches d JOIN tasks t ON t.id = d.task_id
+		WHERE t.status = 'closed' AND t.active_dispatch_id = ''
+		AND d.exec_status IN ('completed', 'start_failed', 'timed_out', 'stopped', 'crashed')`
+	var args []any
+	if olderThanUnix != nil {
+		const effective = "COALESCE(" + timestamps + ")"
+		query += " AND " + effective + " > 0 AND " + effective + " <= ?"
+		args = append(args, *olderThanUnix)
+	}
+	query += " ORDER BY COALESCE(" + timestamps + ", 0) ASC, d.id ASC"
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []GCArtifactCandidate
+	for rows.Next() {
+		var c GCArtifactCandidate
+		if err := rows.Scan(&c.DispatchID, &c.TaskID, &c.ArtifactDir); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	return candidates, rows.Err()
+}

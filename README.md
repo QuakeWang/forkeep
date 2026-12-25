@@ -71,12 +71,17 @@ forkeep close --task coder --cleanup-worktree
 forkeep close --older-than 24h --cwd . --readonly-only --dry-run
 forkeep close --missing-workspace --dry-run
 forkeep gc --dry-run
+forkeep gc --artifacts --older-than 7d --dry-run
 forkeep daemon status
 ```
 
 Stop targets a dispatch's process group. Check `confirmed` before reusing the workspace. Wait for the last dispatch to settle before closing. Closing is permanent. Cleanup refuses dirty worktrees and unmerged commits by default. Review `gc --dry-run` before running `gc`.
 
 By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`), `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
+
+`forkeep gc --artifacts [--older-than <dur>] [--dry-run]` removes `raw.stdout.log`, `raw.stderr.log`, and `events.ndjson` for terminal dispatches of `closed` tasks across all repositories (default 24h since dispatch completion, independent of `worktree_ttl_hours`; use `0` or `0s`/`0m`/`0h`/`0d` for immediate cleanup). Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.
+
+Preview first. Cleanup preserves `final_message.md` and `prompt.txt`, but raw logs cannot be recovered once deleted (including truncated stderr pointers and dispatches without `final_message.md`, such as >16 MiB stdout events). Automation should inspect `result.items[].action` under `--json` even on exit 0.
 
 ## Local state
 

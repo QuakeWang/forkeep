@@ -209,6 +209,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 		writeOK(w, eng.Doctor(r.Context()))
 	}))
 	mux.HandleFunc("/v1/gc", touch(handleJSON(eng.GC)))
+	mux.HandleFunc("POST /v1/gc/artifacts", touch(handleStrictJSON(eng.GCArtifacts)))
 	mux.HandleFunc("POST /v1/logs", touch(handleJSON(eng.Logs)))
 	mux.HandleFunc("GET /v1/logs", touch(func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.URL.Query().Get("dispatch"))
@@ -413,31 +414,37 @@ func decodeJSONHandler[Req, Resp any](fn func(context.Context, Req) (Resp, error
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
-		if r.Body != nil {
-			if strict {
-				const maxBody = 1 << 20
-				raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-				if err != nil {
-					writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
-					return
-				}
-				if len(raw) > maxBody {
-					writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: "Request body too large."})
-					return
-				}
-				if len(bytes.TrimSpace(raw)) > 0 {
-					if err := validateStrictJSONObject(raw, allowed); err != nil {
-						writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
-						return
-					}
-					dec := json.NewDecoder(bytes.NewReader(raw))
-					dec.DisallowUnknownFields()
-					if err := dec.Decode(&req); err != nil {
-						writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
-						return
-					}
-				}
-			} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		if strict {
+			const maxBody = 1 << 20
+			body := r.Body
+			if body == nil {
+				body = http.NoBody
+			}
+			raw, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+			if err != nil {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+				return
+			}
+			if len(raw) > maxBody {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: "Request body too large."})
+				return
+			}
+			if len(bytes.TrimSpace(raw)) == 0 {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: "expected a JSON object"})
+				return
+			}
+			if err := validateStrictJSONObject(raw, allowed); err != nil {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+				return
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
+				return
+			}
+		} else if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 				writeErr(w, &protocol.ErrorBody{Code: "invalid_json", Message: err.Error()})
 				return
 			}

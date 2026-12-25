@@ -47,7 +47,7 @@ Operator & Daemon:
   ps                                List tasks, latest dispatches, and active status
   logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
                                     Page events or stdout, or follow live events
-  gc                                Safely reclaim clean expired worktrees
+  gc                                Reclaim clean expired worktrees, or closed dispatch logs with --artifacts
   daemon <serve|status|stop|restart> Manage local background daemon
   install-skill                     Install global SKILL.md discovery stub
 `
@@ -174,17 +174,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "logs":
 		return c.logs()
 	case "gc":
-		var req protocol.GCRequest
-		c.BoolVar(&req.DryRun, "dry-run", false, "preview cleanup")
-		c.IntVar(&req.MaxAgeHr, "max-age-hours", 0, "override worktree TTL in hours")
-		return runRPC(c, &req, func(resp protocol.GCResponse) {
-			if len(resp.Items) == 0 {
-				fmt.Fprintln(stdout, "Nothing to reclaim.")
-			}
-			for _, it := range resp.Items {
-				fmt.Fprintf(stdout, "%-16s %-18s %s (%s)\n", it.Action, it.TaskID, it.WorktreePath, it.Reason)
-			}
-		})
+		return c.gc()
 	default:
 		c.asJSON = hasJSONFlag(c.args)
 		return c.fail(&protocol.ErrorBody{
@@ -417,9 +407,22 @@ func (c *command) close() int {
 }
 
 func parseOlderThanDuration(raw string) (int64, error) {
-	const maxSeconds = 3650 * 86400
-	units := map[byte]int64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+	return parseDurationSeconds(raw, 60, 3650*86400)
+}
+
+func parseDurationSeconds(raw string, minSec, maxSec int64) (int64, error) {
 	invalid := errors.New("--older-than requires positive d/h/m/s components with no repeated units and a total between 1m and 3650d")
+	if minSec == 0 {
+		invalid = errors.New("--older-than requires 0, 0s/0m/0h/0d, or positive d/h/m/s components with no repeated units up to 3650d")
+		switch raw {
+		case "0", "0s", "0m", "0h", "0d":
+			return 0, nil
+		}
+	}
+	if raw == "" {
+		return 0, invalid
+	}
+	units := map[byte]int64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
 	var total int64
 	for raw != "" {
 		i := 0
@@ -431,17 +434,124 @@ func parseOlderThanDuration(raw string) (int64, error) {
 		}
 		unit := units[raw[i]]
 		n, err := strconv.ParseInt(raw[:i], 10, 64)
-		if err != nil || n == 0 || unit == 0 || n > (maxSeconds-total)/unit {
+		if err != nil || n == 0 || unit == 0 || n > (maxSec-total)/unit {
 			return 0, invalid
 		}
 		total += n * unit
 		delete(units, raw[i])
 		raw = raw[i+1:]
 	}
-	if total < 60 {
+	if total < minSec {
 		return 0, invalid
 	}
 	return total, nil
+}
+
+func (c *command) gc() int {
+	var worktrees protocol.GCRequest
+	var olderThan string
+	c.BoolVar(&worktrees.DryRun, "dry-run", false, "preview cleanup")
+	c.IntVar(&worktrees.MaxAgeHr, "max-age-hours", 0, "override worktree TTL in hours")
+	artifacts := c.Bool("artifacts", false, "permanently remove closed tasks' logs across all repos (inspect result.items[].action even on success)")
+	c.Var(&singleStringFlag{target: &olderThan}, "older-than", "minimum dispatch age for --artifacts (default 24h, 0 for immediate cleanup)")
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	visited := make(map[string]bool)
+	c.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	switch {
+	case visited["artifacts"] && !*artifacts:
+		return c.invalid("Omit --artifacts for worktree cleanup instead of specifying --artifacts=false.")
+	case *artifacts && visited["max-age-hours"]:
+		return c.invalid("--max-age-hours cannot be combined with --artifacts.")
+	case !*artifacts && visited["older-than"]:
+		return c.invalid("--older-than requires --artifacts.")
+	}
+	if !*artifacts {
+		return runRPC(c, &worktrees, func(resp protocol.GCResponse) {
+			if len(resp.Items) == 0 {
+				fmt.Fprintln(c.stdout, "Nothing to reclaim.")
+			}
+			for _, it := range resp.Items {
+				fmt.Fprintf(c.stdout, "%-16s %-18s %s (%s)\n", it.Action, it.TaskID, it.WorktreePath, it.Reason)
+			}
+		})
+	}
+
+	req := protocol.GCArtifactsRequest{DryRun: worktrees.DryRun}
+	if visited["older-than"] {
+		seconds, err := parseDurationSeconds(olderThan, 0, 3650*86400)
+		if err != nil {
+			return c.invalid(err.Error())
+		}
+		req.OlderThanSec = &seconds
+	}
+	var resp protocol.GCArtifactsResponse
+	if err := c.client.Call(context.Background(), "/v1/gc/artifacts", req, &resp); err != nil {
+		return c.fail(err)
+	}
+	if c.asJSON {
+		return c.success(resp)
+	}
+	c.printGCArtifacts(resp)
+	return 0
+}
+
+func (c *command) printGCArtifacts(resp protocol.GCArtifactsResponse) {
+	if len(resp.Items) == 0 {
+		fmt.Fprintln(c.stdout, "Nothing to reclaim.")
+		return
+	}
+	var affected, retained, failed int
+	for _, item := range resp.Items {
+		if len(item.Files) > 0 {
+			affected++
+		}
+		switch item.Action {
+		case "retained_active", "retained_unsafe":
+			retained++
+		case "remove_failed":
+			failed++
+		}
+		detail := strings.Join(item.Files, ", ")
+		if item.Reason != "" {
+			detail = strings.TrimSpace(detail + " (" + item.Reason + ")")
+		}
+		fmt.Fprintf(c.stdout, "%-16s %-18s %-18s %9s  %s\n", item.Action, item.DispatchID, item.TaskID, formatBytes(item.ReclaimedBytes), detail)
+	}
+	verb := "Reclaimed"
+	if resp.DryRun {
+		verb = "Would reclaim"
+	}
+	noun := "dispatches"
+	if affected == 1 {
+		noun = "dispatch"
+	}
+	fmt.Fprintf(c.stdout, "%s %s across %d %s", verb, formatBytes(resp.ReclaimedBytes), affected, noun)
+	var counts []string
+	if retained > 0 {
+		counts = append(counts, fmt.Sprintf("%d retained", retained))
+	}
+	if failed > 0 {
+		counts = append(counts, fmt.Sprintf("%d failed", failed))
+	}
+	if len(counts) > 0 {
+		fmt.Fprintf(c.stdout, " (%s)", strings.Join(counts, ", "))
+	}
+	fmt.Fprintln(c.stdout)
+}
+
+func formatBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	size := float64(n)
+	unit := 0
+	for size >= 1024 {
+		size /= 1024
+		unit++
+	}
+	return fmt.Sprintf("%.1f %ciB", size, " KMGTPE"[unit])
 }
 
 func (c *command) ps() int {
@@ -616,6 +726,9 @@ func (c *command) logs() int {
 		return 0
 	}
 	return runRPC(c, req, func(resp protocol.LogsResponse) {
+		if resp.Note != "" {
+			fmt.Fprintf(c.stderr, "note: %s\n", resp.Note)
+		}
 		for _, line := range resp.RawLines {
 			fmt.Fprintln(c.stdout, line)
 		}

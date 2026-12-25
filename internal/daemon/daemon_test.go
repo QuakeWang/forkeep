@@ -85,6 +85,8 @@ func TestCloseBulkRPC(t *testing.T) {
 		}
 	}()
 	for _, tc := range []struct{ raw, code string }{
+		{"", "invalid_json"},
+		{" \t\n", "invalid_json"},
 		{`{"older_than_sec":86400,"dryRun":true}`, "invalid_json"},
 		{`{"older_than_sec":86400}{}`, "invalid_json"},
 		{`{"older_than_sec":86400,"cwd":null,"dry_run":null}`, "invalid_json"},
@@ -126,6 +128,134 @@ func TestCloseBulkRPC(t *testing.T) {
 	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed || got.UpdatedAt != 1 {
 		t.Fatalf("archived task: %+v, %v", got, err)
 	}
+}
+
+func TestGCArtifactsRPC(t *testing.T) {
+	ctx := context.Background()
+	_, paths := testPaths(t, "sm-gc-*")
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	task := protocol.Task{ID: "task_old", Status: protocol.TaskClosed, Placement: protocol.PlacementCurrent}
+	dir := filepath.Join(paths.DispatchesDir, "disp_old")
+	d := protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ExecStatus: protocol.ExecCompleted, ArtifactDir: dir, EndedAt: 1}
+	if err := st.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "events.ndjson")
+	if err := os.WriteFile(log, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cancel, client, done := startTestDaemon(t, paths)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	for _, raw := range []string{"", " \t\n", "null", "[]", "{}{}", `{"older_than_sec":null}`,
+		`{"dry_run":null}`, `{"dryRun":true}`, `{"dry_run":true,"dry_run":false}`, `{"older_than_sec":0,"older_than_sec":1}`} {
+		resp, err := client.http.Post("http://unix/v1/gc/artifacts", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env protocol.Envelope
+		err = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
+			t.Fatalf("POST %q: env=%+v err=%v", raw, env, err)
+		}
+		if data, err := os.ReadFile(log); err != nil || string(data) != "{}\n" {
+			t.Fatalf("log changed after invalid request %q: %q, %v", raw, data, err)
+		}
+	}
+	var result protocol.GCArtifactsResponse
+	if err := client.Call(ctx, "/v1/gc/artifacts", protocol.GCArtifactsRequest{}, &result); err != nil ||
+		len(result.Items) != 1 || result.Items[0].Action != "removed" || result.ReclaimedBytes != 3 {
+		t.Fatalf("default cleanup: %+v, %v", result, err)
+	}
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("log still present: %v", err)
+	}
+	resp, err := client.http.Get("http://unix/v1/logs?dispatch=disp_old&follow=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || len(data) != 0 || resp.Header.Get("Content-Type") != "application/x-ndjson" {
+		t.Fatalf("unexpected log stream: %q, %v", data, err)
+	}
+
+	// Concurrent GET /v1/logs?follow=1 replay across >1 page (201 events) vs POST /v1/gc/artifacts
+	// must observe either all 201 events or 0 events, never a truncated partial replay.
+	const numEvents = 201
+	payload := strings.Repeat(`{"seq":1,"kind":"message","text":"ok"}`+"\n", numEvents)
+	ids := make([]string, 8)
+	for i := range ids {
+		id := fmt.Sprintf("disp_conc_%d", i)
+		ids[i] = id
+		dDir := filepath.Join(paths.DispatchesDir, id)
+		if err := os.MkdirAll(dDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dDir, "raw.stdout.log"), []byte("out"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dDir, "events.ndjson"), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tk := protocol.Task{ID: "task_" + id, Status: protocol.TaskClosed, Placement: protocol.PlacementCurrent}
+		disp := protocol.Dispatch{ID: id, TaskID: tk.ID, ExecStatus: protocol.ExecCompleted, ArtifactDir: dDir, EndedAt: 1}
+		if err := st.CreateTaskAndDispatch(ctx, tk, disp, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		var res protocol.GCArtifactsResponse
+		if err := client.Call(ctx, "/v1/gc/artifacts", protocol.GCArtifactsRequest{}, &res); err != nil {
+			t.Errorf("GCArtifacts RPC: %v", err)
+		}
+	}()
+	for _, id := range ids {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			<-start
+			r, err := client.http.Get("http://unix/v1/logs?dispatch=" + id + "&follow=1")
+			if err != nil {
+				t.Errorf("GET logs %s: %v", id, err)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Errorf("read logs %s: %v", id, err)
+				return
+			}
+			lines := 0
+			for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+				if line != "" {
+					lines++
+				}
+			}
+			if lines != 0 && lines != numEvents {
+				t.Errorf("GET /v1/logs %s truncated: got %d events, want 0 or %d", id, lines, numEvents)
+			}
+		}(id)
+	}
+	close(start)
+	wg.Wait()
 }
 
 func TestClientOutdatedRoutes(t *testing.T) {

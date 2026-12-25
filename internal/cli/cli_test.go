@@ -329,6 +329,164 @@ func TestParseOlderThanDuration(t *testing.T) {
 	}
 }
 
+func TestGCArtifactsValidation(t *testing.T) {
+	cliTestPaths(t)
+	for _, flags := range [][]string{
+		{"--artifacts=false"}, {"--artifacts", "--max-age-hours", "0"}, {"--older-than", "1h"},
+		{"--artifacts", "--older-than", ""}, {"--artifacts", "--older-than", "00"},
+		{"--artifacts", "--older-than", "0h0m"}, {"--artifacts", "--older-than", "1h0s"},
+		{"--artifacts", "--older-than", "1h", "--older-than", "2h"},
+		{"--artifacts", "--older-than", "3650d1s"}, {"--artifacts", "--older-than", "00s"},
+		{"--artifacts", "--older-than", "1m1m"}, {"--artifacts", "--older-than", "9223372036854775807d"},
+	} {
+		args := append([]string{"gc", "--json"}, flags...)
+		var out, stderr bytes.Buffer
+		code := Run(args, &out, &stderr)
+		var env protocol.Envelope
+		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+			env.Error == nil || env.Error.Code != "invalid_argument" {
+			t.Errorf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		}
+	}
+	for _, raw := range []string{"0", "0s", "0m", "0h", "0d"} {
+		if _, err := parseOlderThanDuration(raw); err == nil || !strings.Contains(err.Error(), "between 1m and 3650d") {
+			t.Errorf("close accepted or misreported %q: %v", raw, err)
+		}
+	}
+	if _, err := parseDurationSeconds("", 0, 3650*86400); err == nil || !strings.Contains(err.Error(), "0s/0m/0h/0d") {
+		t.Errorf("unexpected artifact age error: %v", err)
+	}
+}
+
+func TestGCArtifactsCLI(t *testing.T) {
+	paths := cliTestPaths(t)
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
+	})
+	var worktreeCalls atomic.Int32
+	mux.HandleFunc("POST /v1/gc", func(w http.ResponseWriter, r *http.Request) {
+		worktreeCalls.Add(1)
+		var req protocol.GCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.DryRun || req.MaxAgeHr != 7 {
+			t.Errorf("unexpected worktree request: %+v, %v", req, err)
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"items":[]}}`)
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+	var out, stderr bytes.Buffer
+	code := Run([]string{"gc", "--artifacts", "--json"}, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), `"daemon_outdated"`) || stderr.Len() != 0 || worktreeCalls.Load() != 0 {
+		t.Fatalf("old daemon: exit=%d stdout=%s stderr=%s worktree calls=%d", code, &out, &stderr, worktreeCalls.Load())
+	}
+
+	requests := make(chan protocol.GCArtifactsRequest, 1)
+	mux.HandleFunc("POST /v1/gc/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.GCArtifactsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		requests <- req
+		fmt.Fprint(w, `{"ok":true,"result":{"dry_run":true,"items":[],"reclaimed_bytes":0}}`)
+	})
+	run := func(flags ...string) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := Run(append([]string{"gc"}, flags...), &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", flags, code, &out, &stderr)
+		}
+		return out.String()
+	}
+	for raw, want := range map[string]int64{"": -1, "0": 0, "0s": 0, "0m": 0, "0h": 0, "0d": 0, "1s": 1, "12h": 43200, "3650d": 315360000} {
+		flags := []string{"--artifacts", "--dry-run", "--json"}
+		if raw != "" {
+			flags = append(flags, "--older-than", raw)
+		}
+		var env protocol.Envelope
+		var result protocol.GCArtifactsResponse
+		if got := run(flags...); json.Unmarshal([]byte(got), &env) != nil || !env.OK ||
+			json.Unmarshal(env.Result, &result) != nil || result.Items == nil || len(result.Items) != 0 {
+			t.Fatalf("empty JSON: %s", got)
+		}
+		req := <-requests
+		if !req.DryRun || (want == -1 && req.OlderThanSec != nil) || (want >= 0 && (req.OlderThanSec == nil || *req.OlderThanSec != want)) {
+			t.Errorf("%q: unexpected request %+v", raw, req)
+		}
+	}
+	if got := run("--artifacts", "--dry-run"); got != "Nothing to reclaim.\n" {
+		t.Fatalf("empty text: %q", got)
+	}
+	<-requests
+	if got := run("--max-age-hours", "7", "--dry-run"); got != "Nothing to reclaim.\n" || worktreeCalls.Load() != 1 {
+		t.Fatalf("worktree cleanup: %q, calls=%d", got, worktreeCalls.Load())
+	}
+}
+
+func TestGCArtifactsSummary(t *testing.T) {
+	for _, tc := range []struct {
+		dry   bool
+		items []protocol.GCArtifactItem
+		total int64
+		want  string
+	}{
+		{true, []protocol.GCArtifactItem{{Action: "would_remove", DispatchID: "disp_a", TaskID: "task_a", Files: []string{"raw.stdout.log"}, ReclaimedBytes: 1536}}, 1536,
+			"Would reclaim 1.5 KiB across 1 dispatch"},
+		{false, []protocol.GCArtifactItem{{Action: "retained_active", Reason: "active"}}, 0,
+			"Reclaimed 0 B across 0 dispatches (1 retained)"},
+		{false, []protocol.GCArtifactItem{{Action: "remove_failed", Reason: "failed"}}, 0,
+			"Reclaimed 0 B across 0 dispatches (1 failed)"},
+		{false, []protocol.GCArtifactItem{
+			{Action: "removed", Files: []string{"raw.stderr.log"}},
+			{Action: "retained_active"}, {Action: "retained_unsafe"},
+			{Action: "remove_failed", Files: []string{"events.ndjson"}, ReclaimedBytes: 5, Reason: "failed"},
+			{Action: "remove_failed", Reason: "failed"},
+		}, 5, "Reclaimed 5 B across 2 dispatches (2 retained, 2 failed)"},
+	} {
+		var out bytes.Buffer
+		c := command{stdout: &out}
+		c.printGCArtifacts(protocol.GCArtifactsResponse{DryRun: tc.dry, Items: tc.items, ReclaimedBytes: tc.total})
+		if tc.dry && !strings.HasPrefix(out.String(), "would_remove     disp_a             task_a               1.5 KiB  raw.stdout.log\n") {
+			t.Errorf("misaligned artifact row: %q", out.String())
+		}
+		if strings.Count(out.String(), "\n") != len(tc.items)+1 || !strings.HasSuffix(out.String(), tc.want+"\n") {
+			t.Errorf("got %q, want footer %q", out.String(), tc.want)
+		}
+	}
+}
+
+func TestLogsMissingNoteCLI(t *testing.T) {
+	paths := cliTestPaths(t)
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	task := protocol.Task{ID: "task_old", Status: protocol.TaskClosed}
+	d := protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ArtifactDir: filepath.Join(paths.DispatchesDir, "disp_old"), ExecStatus: protocol.ExecCompleted}
+	if err := st.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	startCLITestDaemon(t, paths)
+	var out, stderr bytes.Buffer
+	if code := Run([]string{"logs", d.ID, "--raw"}, &out, &stderr); code != 0 || out.Len() != 0 || !strings.HasPrefix(stderr.String(), "note: Log file is not present") {
+		t.Fatalf("text: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	note := stderr.String()
+	stderr.Reset()
+	var env protocol.Envelope
+	var resp protocol.LogsResponse
+	if code := Run([]string{"logs", d.ID, "--json"}, &out, &stderr); code != 0 || stderr.Len() != 0 ||
+		json.Unmarshal(out.Bytes(), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil || "note: "+resp.Note+"\n" != note {
+		t.Fatalf("JSON: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
 func TestCloseBulkValidation(t *testing.T) {
 	cliTestPaths(t)
 	for _, flags := range [][]string{
