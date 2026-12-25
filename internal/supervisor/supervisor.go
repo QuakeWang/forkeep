@@ -258,6 +258,8 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			if strings.TrimSpace(ev.Text) != "" {
 				lastMsg = ev.Text
 				terminalErr = false
+				lastErr = ""
+				fallbackErr = ""
 				oversizedAfterLastMsg = false
 			}
 		case protocol.EventError:
