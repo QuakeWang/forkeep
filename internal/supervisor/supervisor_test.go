@@ -550,3 +550,73 @@ sleep 30`,
 		t.Fatalf("expected teardown grace timeout after EventError to preserve error cause, got %+v", resC)
 	}
 }
+
+func TestRunClearsTransientErrorOnRecoveryMessage(t *testing.T) {
+	// Case A: Transient Codex reconnect error followed by recovery message and clean turn completion clears ErrorMessage.
+	resA := Run(context.Background(), RunParams{
+		TaskID:      "task_recover_codex",
+		DispatchID:  "disp_recover_codex",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"error","message":"Reconnecting... 3/5 (stream disconnected before completion: error sending request)"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"All checks passed.\nOUTCOME: done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'`,
+		}},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resA.ExecStatus != protocol.ExecCompleted || resA.ErrorMessage != "" || resA.LastMessage != "All checks passed.\nOUTCOME: done" {
+		t.Fatalf("expected recovered completed turn to clear transient error, got %+v", resA)
+	}
+
+	// Case B: Transient error cleared by recovery message must not mask a later crash's stderr.
+	resB := Run(context.Background(), RunParams{
+		TaskID:      "task_recover_then_crash",
+		DispatchID:  "disp_recover_then_crash",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo ERR_MSG; echo MSG; echo "real crash cause" >&2; exit 1`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resB.ExecStatus != protocol.ExecCrashed || resB.ErrorMessage != "real crash cause" {
+		t.Fatalf("expected post-recovery crash to surface stderr instead of stale error, got %+v", resB)
+	}
+
+	// Case C: Transient fallback error cleared by recovery message must not mask a later fallback error.
+	resC := Run(context.Background(), RunParams{
+		TaskID:      "task_recover_fallback",
+		DispatchID:  "disp_recover_fallback",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubAgyDriver{
+			script: `printf '%s\n' '{"event":"error","error":{"code":"UNAVAILABLE"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Recovered"}}'
+printf '%s\n' '{"event":"result","result":{"status":"CANCELLED"}}'`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resC.ExecStatus != protocol.ExecCrashed || resC.ErrorMessage != "agy reported status CANCELLED" {
+		t.Fatalf("expected post-recovery fallback error to replace stale fallback error, got %+v", resC)
+	}
+
+	// Case D: Error arriving after a valid message is still reported as a crash.
+	resD := Run(context.Background(), RunParams{
+		TaskID:      "task_msg_then_err",
+		DispatchID:  "disp_msg_then_err",
+		ArtifactDir: t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Driver: stubTurnDriver{
+			script: `echo MSG; echo ERR_MSG`,
+		},
+		WallTimeout: 10 * time.Second,
+		IdleTimeout: 10 * time.Second,
+	})
+	if resD.ExecStatus != protocol.ExecCrashed || resD.ErrorMessage != "flush failed" {
+		t.Fatalf("expected error after message to settle as crashed, got %+v", resD)
+	}
+}
