@@ -130,6 +130,42 @@ func TestCloseBulkRPC(t *testing.T) {
 	}
 }
 
+func TestWorktreeGCRPC(t *testing.T) {
+	_, paths := testPaths(t, "sm-wt-gc-*")
+	cancel, client, done := startTestDaemon(t, paths)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	const url = "http://unix/v1/gc"
+	resp, err := client.http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /v1/gc: %s", resp.Status)
+	}
+	for _, raw := range []string{"", `{"unknown":true}`} {
+		resp, err := client.http.Post(url, "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env protocol.Envelope
+		err = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
+			t.Fatalf("POST %q: env=%+v err=%v", raw, env, err)
+		}
+	}
+	var result protocol.GCResponse
+	if err := client.Call(context.Background(), "/v1/gc", protocol.GCRequest{}, &result); err != nil || result.Items == nil || len(result.Items) != 0 {
+		t.Fatalf("expected empty GC array, got %#v, %v", result, err)
+	}
+}
+
 func TestGCArtifactsRPC(t *testing.T) {
 	ctx := context.Background()
 	_, paths := testPaths(t, "sm-gc-*")

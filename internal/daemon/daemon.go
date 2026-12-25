@@ -208,7 +208,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	mux.HandleFunc("/v1/doctor", touch(func(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, eng.Doctor(r.Context()))
 	}))
-	mux.HandleFunc("/v1/gc", touch(handleJSON(eng.GC)))
+	mux.HandleFunc("POST /v1/gc", touch(handleStrictJSON(eng.GC)))
 	mux.HandleFunc("POST /v1/gc/artifacts", touch(handleStrictJSON(eng.GCArtifacts)))
 	mux.HandleFunc("POST /v1/logs", touch(handleJSON(eng.Logs)))
 	mux.HandleFunc("GET /v1/logs", touch(func(w http.ResponseWriter, r *http.Request) {

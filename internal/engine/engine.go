@@ -556,6 +556,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	}
 	var branchName, baseCommit string
 	var warnings []string
+	rollback := func(lifecycleLocked bool) {}
 
 	if placement == protocol.PlacementNewWorktree && mode == protocol.ModeEdit {
 		wt, werr := workspace.CreateWorktree(ctx, repoInfo.RepoRoot, e.paths.WorktreesDir, taskID, req.BaseRef, req.SetupCmd)
@@ -569,8 +570,22 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		branchName = wt.BranchName
 		baseCommit = wt.BaseCommit
 		warnings = append(warnings, wt.Warnings...)
+		rollback = func(lifecycleLocked bool) {
+			if !lifecycleLocked {
+				e.lifecycle.Lock()
+				defer e.lifecycle.Unlock()
+			}
+			cleanupCtx := context.Background()
+			if active, err := e.findRunningTaskInPath(cleanupCtx, taskID, wt.WorktreePath); err != nil {
+				fmt.Fprintf(os.Stderr, "skipping rollback of %s: cannot verify running tasks: %v\n", wt.WorktreePath, err)
+			} else if active != nil {
+				fmt.Fprintf(os.Stderr, "skipping rollback of %s: in use by running task %s\n", wt.WorktreePath, active.ID)
+			} else if err := wt.Rollback(cleanupCtx); err != nil {
+				fmt.Fprintf(os.Stderr, "rollback worktree %s: %v\n", wt.WorktreePath, err)
+			}
+		}
 		if ctx.Err() != nil {
-			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
+			rollback(false)
 			return protocol.SpawnResponse{}, ctx.Err()
 		}
 	} else if repoInfo.IsGit {
@@ -582,9 +597,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 
 	launchSpec, err := e.prepareLaunchSpec(ctx, drv, worktreePath, sandbox, "")
 	if err != nil {
-		if branchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
-		}
+		rollback(false)
 		return protocol.SpawnResponse{}, err
 	}
 
@@ -607,6 +620,9 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	disp.Kind, disp.SeqNo, disp.Depth, disp.SandboxPolicy = protocol.DispatchInitial, 1, depth, sandbox
 	e.lifecycle.Lock()
 	resp, err := e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
+	if err != nil {
+		rollback(true)
+	}
 	if req.Reuse && isErrorCode(err, "task_name_exists") {
 		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
 		e.lifecycle.Unlock()
@@ -920,9 +936,6 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
 	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
 	if err != nil {
-		if disp.Kind == protocol.DispatchInitial && task.BranchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
-		}
 		return protocol.SpawnResponse{}, err
 	}
 	launchSpec.WritableDirs = dirs
@@ -932,9 +945,6 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	acquireLease := task.Mode == protocol.ModeEdit && !allowSharedEdit
 	if disp.Kind == protocol.DispatchInitial {
 		err = e.store.CreateTaskAndDispatch(ctx, task, disp, acquireLease)
-		if err != nil && task.BranchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
-		}
 	} else {
 		_, err = e.store.StartFollowupOrRetryDispatch(ctx, task.ID, disp, disp.Kind == protocol.DispatchRetry, acquireLease, promoteToEdit)
 	}
@@ -1228,7 +1238,14 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 				NextSteps: []string{fmt.Sprintf("Wait for or stop %s before cleaning up %s.", active.ActiveDispatchID, task.ID)},
 			}
 		}
-		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BaseCommit)
+		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, task.BaseCommit)
+		if !safe && reason != "uncommitted_changes" && !strings.HasPrefix(reason, "unmerged_commits(") {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{
+				Code:      "worktree_cleanup_blocked",
+				Message:   fmt.Sprintf("Refusing to remove worktree %s: %s.", task.WorktreePath, reason),
+				NextSteps: []string{"Check the worktree path, lock and branch with `git worktree list --porcelain` in the source repository, or close without --cleanup-worktree."},
+			}
+		}
 		if !safe && !req.DiscardChanges {
 			return protocol.CloseResponse{}, &protocol.ErrorBody{
 				Code:      "worktree_has_unmerged_changes",

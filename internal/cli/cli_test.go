@@ -329,9 +329,10 @@ func TestParseOlderThanDuration(t *testing.T) {
 	}
 }
 
-func TestGCArtifactsValidation(t *testing.T) {
+func TestGCValidation(t *testing.T) {
 	cliTestPaths(t)
 	for _, flags := range [][]string{
+		{"--max-age-hours", "-1"}, {"--max-age-hours", "0"}, {"--max-age-hours", "87601"}, {"--max-age-hours", "3000000"},
 		{"--artifacts=false"}, {"--artifacts", "--max-age-hours", "0"}, {"--older-than", "1h"},
 		{"--artifacts", "--older-than", ""}, {"--artifacts", "--older-than", "00"},
 		{"--artifacts", "--older-than", "0h0m"}, {"--artifacts", "--older-than", "1h0s"},
