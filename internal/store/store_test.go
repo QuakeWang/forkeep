@@ -12,6 +12,74 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
+func TestListGCArtifactCandidates(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, id := range []string{"b", "a", "activity", "start", "task", "zero", "negative", "recent", "dormant", "running", "active", "live", "empty", "unknown"} {
+		task := protocol.Task{ID: "task_" + id, RepoRoot: "/repo", Placement: protocol.PlacementCurrent, Status: protocol.TaskClosed, UpdatedAt: 99}
+		d := protocol.Dispatch{ID: id, TaskID: task.ID, ExecStatus: protocol.ExecCompleted, ArtifactDir: "/logs/" + id, EndedAt: 10}
+		switch id {
+		case "b":
+			task.RepoRoot, task.Placement = "/other", protocol.PlacementNewWorktree
+			d.ExecStatus = protocol.ExecStartFailed
+		case "activity":
+			d.ExecStatus, d.EndedAt, d.LastActivityAt, d.StartedAt = protocol.ExecTimedOut, 0, 3, 2
+		case "start":
+			d.ExecStatus, d.EndedAt, d.StartedAt = protocol.ExecStopped, 0, 4
+		case "task":
+			d.ExecStatus, d.EndedAt, task.UpdatedAt = protocol.ExecCrashed, 0, 5
+		case "zero":
+			d.EndedAt, task.UpdatedAt = 0, 0
+		case "negative":
+			d.EndedAt, d.LastActivityAt = -1, 5
+		case "recent":
+			d.EndedAt, d.LastActivityAt = 11, 1
+		case "dormant":
+			task.Status = protocol.TaskDormant
+		case "running":
+			task.Status = protocol.TaskRunning
+		case "active":
+			task.ActiveDispatchID = "other"
+		case "live":
+			d.ExecStatus = protocol.ExecRunning
+		case "empty":
+			d.ExecStatus = ""
+		case "unknown":
+			d.ExecStatus = "future_status"
+		}
+		if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("UPDATE dispatches SET report_json = '{' WHERE id = 'a'"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(cutoff *int64, want string) {
+		t.Helper()
+		rows, err := s.ListGCArtifactCandidates(ctx, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, c := range rows {
+			if c.TaskID != "task_"+c.DispatchID || c.ArtifactDir != "/logs/"+c.DispatchID {
+				t.Errorf("unexpected candidate: %+v", c)
+			}
+			ids = append(ids, c.DispatchID)
+		}
+		if fmt.Sprint(ids) != want {
+			t.Fatalf("got %v, want %s", ids, want)
+		}
+	}
+	cutoff := int64(10)
+	check(&cutoff, "[activity start task a b]")
+	check(nil, "[negative zero activity start task a b recent]")
+}
+
 func TestDormantCurrentTasks(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))

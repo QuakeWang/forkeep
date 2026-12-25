@@ -316,6 +316,7 @@ type LogsResponse struct {
 	RawLines   []string          `json:"raw_lines,omitempty"`
 	NextCursor int64             `json:"next_cursor"`
 	HasMore    bool              `json:"has_more"`
+	Note       string            `json:"note,omitempty"`
 }
 
 type DiffRequest struct {
@@ -450,6 +451,26 @@ type GCItem struct {
 
 type GCResponse struct {
 	Items []GCItem `json:"items"`
+}
+
+type GCArtifactsRequest struct {
+	DryRun       bool   `json:"dry_run,omitempty"`
+	OlderThanSec *int64 `json:"older_than_sec,omitempty"`
+}
+
+type GCArtifactItem struct {
+	DispatchID     string   `json:"dispatch_id"`
+	TaskID         string   `json:"task_id"`
+	Action         string   `json:"action"` // "removed" | "would_remove" | "retained_active" | "retained_unsafe" | "remove_failed"
+	Files          []string `json:"files,omitempty"`
+	ReclaimedBytes int64    `json:"reclaimed_bytes,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+}
+
+type GCArtifactsResponse struct {
+	DryRun         bool             `json:"dry_run,omitempty"`
+	Items          []GCArtifactItem `json:"items"`
+	ReclaimedBytes int64            `json:"reclaimed_bytes"`
 }
 
 type HealthCheckResponse struct {

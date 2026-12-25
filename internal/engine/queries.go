@@ -324,6 +324,9 @@ func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.L
 		return protocol.LogsResponse{}, &protocol.ErrorBody{Code: "read_failed", Message: err.Error()}
 	}
 	resp := protocol.LogsResponse{DispatchID: d.ID, ExecStatus: d.ExecStatus, NextCursor: next, HasMore: more}
+	if errors.Is(err, os.ErrNotExist) && d.ExecStatus.IsTerminal() {
+		resp.Note = "Log file is not present on disk (may have been reclaimed by `forkeep gc --artifacts` or never written)."
+	}
 	if req.Raw {
 		resp.RawLines = lines
 	} else {
