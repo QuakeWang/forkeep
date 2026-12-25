@@ -1039,7 +1039,10 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			DisableIdleTimeout: disableIdleTimeout,
 			OnStarted: func(pid, pgid int) {
 				ap.pgid = pgid
-				_ = e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid)
+				if err := e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid); err != nil {
+					fmt.Fprintf(os.Stderr, "%s [engine] warning: update_dispatch_process dispatch=%s pid=%d pgid=%d error=%q\n",
+						time.Now().UTC().Format(time.RFC3339), disp.ID, pid, pgid, err)
+				}
 			},
 			OnSessionBound: func(sessionID string) {
 				_ = e.store.BindDispatchSession(context.Background(), disp.ID, task.ID, sessionID)
@@ -1124,6 +1127,8 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		}
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
+		}
+		if report != nil && len(res.LastMessage) > supervisor.MaxSummaryBytes {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(res.LastMessage)) {
 				report.FinalMessagePath = path

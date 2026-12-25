@@ -19,6 +19,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/driver"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/supervisor"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -1073,6 +1074,66 @@ printf '%s\n' "$body"`
 	wantDelta := tokenUsage(30, 20, 10, 3)
 	if r := w2.Dispatches[0].Report; r == nil || !reflect.DeepEqual(r.Usage, wantDelta) || !reflect.DeepEqual(r.UsageTotal, turn2Total) {
 		t.Fatalf("turn2 report=%+v, want usage=%+v total=%+v", r, wantDelta, turn2Total)
+	}
+}
+
+func TestResumeCommandGating(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t, fakeDriver{id: "test"})
+	for _, task := range []protocol.Task{{}, {Status: protocol.TaskRunning}, {Status: protocol.TaskDormant, ActiveDispatchID: "disp_1"}} {
+		if hint := eng.resumeHint(task, "test", "s1"); hint != "" {
+			t.Errorf("task %+v exposed %q", task, hint)
+		}
+	}
+	task := protocol.Task{ID: "task_1", Status: protocol.TaskRunning, ActiveDispatchID: "disp_1", WorktreePath: repo,
+		SessionAgentID: "test", ProviderSessionID: "s1"}
+	d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, AgentID: "test", ProviderSessionID: "s1", ExecStatus: protocol.ExecRunning}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	check := func(status protocol.TaskStatus, want string) {
+		t.Helper()
+		w, waitErr := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 1})
+		ps, psErr := eng.PS(ctx, "", true, false, protocol.DefaultPSLimit)
+		if waitErr != nil || psErr != nil || len(w.Dispatches) != 1 || len(ps.Tasks) != 1 ||
+			ps.Tasks[0].Task.Status != status || w.Dispatches[0].ResumeCommand != want || ps.Tasks[0].ResumeCommand != want {
+			t.Errorf("want %s resume %q: wait=%+v (%v), ps=%+v (%v)", status, want, w, waitErr, ps, psErr)
+		}
+	}
+	check(protocol.TaskRunning, "")
+	if ok, err := eng.store.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
+		t.Fatalf("settle: %v, %v", ok, err)
+	}
+	check(protocol.TaskDormant, "cd "+repo+" && test -r s1")
+
+	// Settlement can commit between the dispatch and task reads.
+	task.ID, task.Status, task.ActiveDispatchID = "task_race", protocol.TaskDormant, ""
+	d.ID, d.TaskID = "disp_race", task.ID
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	w, _, err := eng.buildWaitResponse(ctx, []string{d.ID}, false)
+	if err != nil || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecRunning || w.Dispatches[0].ResumeCommand != "" {
+		t.Errorf("running dispatch with dormant task: %+v, %v", w, err)
+	}
+}
+
+func TestFinalMessagePathIncludesFooterBytes(t *testing.T) {
+	ctx := context.Background()
+	body := strings.Repeat("a", supervisor.MaxSummaryBytes)
+	script := `printf '%s\n' '{"type":"msg","text":"` + body + `\nOUTCOME: done"}'`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "test", script: script})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "test", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 {
+		t.Fatalf("wait: %+v, %v", w, err)
+	}
+	report := w.Dispatches[0].Report
+	if report == nil || report.Summary != body || report.FinalMessagePath == "" {
+		t.Fatal("expected the intact summary and a full message path")
 	}
 }
 

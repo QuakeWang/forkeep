@@ -116,8 +116,26 @@ func (out *probeOutput) firstLine() string {
 	return strings.TrimSpace(line)
 }
 
+// SanitizeParentEnv keeps independent workers from inheriting an agent session.
+func SanitizeParentEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+			"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_CI":
+			continue
+		}
+		if !strings.HasPrefix(key, "ORCA_") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 func probeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = SanitizeParentEnv(cmd.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

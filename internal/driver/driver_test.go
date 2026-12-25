@@ -64,6 +64,19 @@ esac`)
 	}
 }
 
+func TestSanitizeParentEnv(t *testing.T) {
+	keep := []string{"PATH=/bin", "CODEX_HOME=/codex", "CLAUDE_CONFIG_DIR=/claude", "HTTPS_PROXY=http://proxy",
+		"OPENAI_API_KEY=a=b", "CLAUDECODE_EXTRA=1", "CODEX_CI_EXTRA=2", "ORCA=3"}
+	env := append([]string{
+		"CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=id", "CLAUDE_CODE_ENTRYPOINT=cli",
+		"CODEX_THREAD_ID=id", "CODEX_SESSION_ID=id", "CODEX_TOOL_CALL_ID=id", "CODEX_CI=",
+		"ORCA_TASK_ID=id", "ORCA_OTHER=value",
+	}, keep...)
+	if got := SanitizeParentEnv(env); !slices.Equal(got, keep) {
+		t.Fatalf("sanitized environment = %q, want %q", got, keep)
+	}
+}
+
 func TestProbeBinaryVersionFailure(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	if r := probeBinaryVersion(context.Background(), "test", missing); r.Installed || !strings.Contains(r.Note, missing) {
@@ -142,8 +155,9 @@ func TestCodexPreparedCommands(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("EXPECTED_DIR", dir)
 	t.Setenv("GIT_DIR", "/wrong/repo")
+	t.Setenv("CODEX_THREAD_ID", "parent")
 	d := CodexDriver{DisableMCP: true, Binary: fakeBinary(t, `
-[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] || exit 1
+[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] && [ -z "$CODEX_THREAD_ID" ] || exit 1
 [ "$*" = "-c features.plugins=false -c features.apps=false mcp list --json" ] || exit 2
 printf '%s\n' '[{"name":"foo.bar","env":{"key":"secret"}},{"name":"a\\b"},{"name":"a\"b"},{"name":"foo-bar"},{"name":"foo.bar"}]'`)}
 	spec, err := d.PrepareLaunch(context.Background(), LaunchSpec{WorkDir: dir, WritableDirs: []string{"/one", "/two words"}})
@@ -208,9 +222,28 @@ func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
 	}
 }
 
+func TestCodexMCPProbeRedactsStderr(t *testing.T) {
+	d := CodexDriver{Binary: fakeBinary(t, "echo stderr-secret >&2; exit 2"), DisableMCP: true}
+	log, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	original := os.Stderr
+	os.Stderr = log
+	defer func() { os.Stderr = original }()
+	if _, err := d.PrepareLaunch(context.Background(), LaunchSpec{}); err == nil {
+		t.Fatal("expected probe failure")
+	}
+	raw, err := os.ReadFile(log.Name())
+	if err != nil || strings.Contains(string(raw), "stderr-secret") || !strings.Contains(string(raw), "exit status 2") {
+		t.Fatalf("expected only safe failure details, got %q, %v", raw, err)
+	}
+}
+
 func TestCodexMCPProbeFailsClosed(t *testing.T) {
 	for _, tc := range []struct{ name, script, hint string }{
-		{"exit", "echo stdout-secret; echo stderr-secret >&2; exit 2", "daemon.log"},
+		{"exit", "echo stdout-secret; echo stderr-secret >&2; exit 2", "command exited with error (exit status 2)"},
 		{"invalid_json", "echo null", "JSON array"},
 		{"invalid_name", `printf '%s' '[{"name":"secret\u007f"}]'`, "invalid MCP server name"},
 		{"timeout", "sleep 10 & wait", "deadline exceeded"},
@@ -224,7 +257,7 @@ func TestCodexMCPProbeFailsClosed(t *testing.T) {
 		_, err := d.PrepareLaunch(ctx, LaunchSpec{})
 		cancel()
 		body, ok := err.(*protocol.ErrorBody)
-		if !ok || body.Code != "mcp_probe_failed" || !strings.Contains(body.Message, tc.hint) ||
+		if !ok || body.Code != "mcp_probe_failed" || !strings.Contains(body.Message, tc.hint) || strings.Contains(body.Message, "daemon.log") ||
 			len(body.NextSteps) == 0 || strings.Contains(body.Error()+strings.Join(body.NextSteps, ""), "secret") {
 			t.Errorf("%s: missing safe probe error or hint", tc.name)
 		}

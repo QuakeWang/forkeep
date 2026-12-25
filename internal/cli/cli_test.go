@@ -945,6 +945,37 @@ func TestFormatUsage(t *testing.T) {
 	}
 }
 
+func TestStopExitCode(t *testing.T) {
+	for confirmed, want := range map[bool]int{false: 1, true: 0} {
+		ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/health" {
+				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"dispatch_id":"disp_1","exec_status":"stopped","confirmed":%t}}`, confirmed)
+		})}
+		go srv.Serve(ln)
+		defer srv.Close()
+
+		var out, stderr bytes.Buffer
+		line := fmt.Sprintf("Stopped disp_1 (exec=stopped confirmed=%t)\n", confirmed)
+		if code := Run([]string{"stop", "disp_1"}, &out, &stderr); code != want || out.String() != line {
+			t.Errorf("text: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+		}
+		out.Reset()
+		var env protocol.Envelope
+		resp := protocol.StopResponse{Confirmed: !confirmed}
+		if code := Run([]string{"stop", "disp_1", "--json"}, &out, &stderr); code != want || json.Unmarshal(out.Bytes(), &env) != nil ||
+			!env.OK || json.Unmarshal(env.Result, &resp) != nil || resp.Confirmed != confirmed || stderr.Len() != 0 {
+			t.Errorf("json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+		}
+	}
+}
+
 func TestPrintWaitUsage(t *testing.T) {
 	total := protocol.TokenUsage{InputTokens: 20, OutputTokens: 6, ReasoningOutputTokens: 3}
 	first := total
@@ -961,11 +992,12 @@ func TestPrintWaitUsage(t *testing.T) {
 	} {
 		var stdout bytes.Buffer
 		c := &command{stdout: &stdout}
-		c.printWait(protocol.WaitResponse{Dispatches: []protocol.WaitDispatchItem{{
+		c.printWait(protocol.WaitResponse{NextSteps: []string{"Inspect logs."}, Dispatches: []protocol.WaitDispatchItem{{
 			Report: &protocol.WorkerReport{Usage: tc.usage, UsageTotal: tc.total},
 		}}})
-		if _, got, ok := strings.Cut(stdout.String(), "\n"); !ok || got != tc.want {
-			t.Errorf("usage lines = %q, want %q", got, tc.want)
+		want := tc.want + "Next: Inspect logs.\n"
+		if _, got, ok := strings.Cut(stdout.String(), "\n"); !ok || got != want {
+			t.Errorf("wait lines = %q, want %q", got, want)
 		}
 	}
 }

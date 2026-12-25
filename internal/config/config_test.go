@@ -114,6 +114,19 @@ func TestWritableDirsPolicy(t *testing.T) {
 	}
 }
 
+func TestWritableDirsProtectCustomProviderState(t *testing.T) {
+	home, p := configFixture(t)
+	for _, key := range []string{"CODEX_SQLITE_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR"} {
+		state := filepath.Join(home, key, "state")
+		t.Setenv(key, state)
+		for _, dir := range []string{filepath.Dir(state), state, filepath.Join(state, "cache")} {
+			if _, err := loadJSON(t, p, fmt.Sprintf(`{"writable_dirs":[%q]}`, dir)); err == nil {
+				t.Errorf("accepted %q overlapping %s", dir, key)
+			}
+		}
+	}
+}
+
 func TestWritableDirsProtectLinkChains(t *testing.T) {
 	for _, target := range []string{"cache/config-link", "cache/dir-link/forkeep.json"} {
 		home, p := configFixture(t)
