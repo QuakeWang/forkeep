@@ -138,12 +138,16 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 }
 
 var cursorANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
-var cursorEffort = regexp.MustCompile(`-(none|minimal|low|medium|high|xhigh|max|ultra)(-fast)?$`)
+var cursorEffort = regexp.MustCompile(`(?i)-(extra-high|none|minimal|low|medium|high|xhigh|max|ultra)(?:-(?:fast|thinking))*$`)
 
 // CursorModelEfforts also works for explicit model IDs when discovery is unavailable.
 func CursorModelEfforts(id string) []string {
 	if match := cursorEffort.FindStringSubmatch(id); match != nil {
-		return []string{match[1]}
+		effort := strings.ToLower(match[1])
+		if effort == "extra-high" {
+			effort = "xhigh"
+		}
+		return []string{effort}
 	}
 	return nil
 }

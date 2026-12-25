@@ -355,11 +355,14 @@ func (e *Engine) Models(ctx context.Context, req protocol.ModelsRequest) (protoc
 	resp := protocol.ModelsResponse{Models: models, Warnings: warnings}
 	if req.Query != "" {
 		agent := req.Agent
-		if agent == "" {
+		if strings.TrimSpace(agent) == "" {
 			return protocol.ModelsResponse{}, &protocol.ErrorBody{
 				Code:    "invalid_argument",
 				Message: "--query requires --agent.",
 			}
+		}
+		if drv, ok := e.registry.Get(agent); ok {
+			agent = drv.ID()
 		}
 		res, err := catalog.ResolveModels(models, agent, req.Query, req.Effort)
 		if err != nil {

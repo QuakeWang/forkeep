@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -153,6 +154,7 @@ func TestCursorModelResolution(t *testing.T) {
 	for _, tc := range []struct{ query, effort, id, resolvedEffort string }{
 		{"claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
 		{"claude-opus-5-6-high", "high", "claude-opus-5-6-high", "high"},
+		{"CLAUDE-OPUS-5-6-HIGH", "", "claude-opus-5-6-high", "high"},
 		{"Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
 		{"Opus 5.6", "medium", "claude-opus-5-6-medium", "medium"},
 		{"Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
@@ -165,15 +167,20 @@ func TestCursorModelResolution(t *testing.T) {
 		{"claude-opus-4-8[context=1m]", "low", "claude-opus-4-8[context=1m,effort=low]", "low"},
 		{"claude-opus-4-8[context=1m]", "extra high", "claude-opus-4-8[context=1m,effort=xhigh]", "xhigh"},
 	} {
-		got, err := ResolveModels(models, "cursor", tc.query, tc.effort)
-		if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
-			t.Errorf("%q effort %q: %+v, %v", tc.query, tc.effort, got, err)
+		for _, agent := range []string{"cursor", "Cursor"} {
+			got, err := ResolveModels(models, agent, tc.query, tc.effort)
+			if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
+				t.Errorf("agent=%q %q effort %q: %+v, %v", agent, tc.query, tc.effort, got, err)
+			}
 		}
 	}
 	for _, tc := range []struct{ query, effort, code string }{
 		{"claude-opuz-5-6-high", "", "model_not_found"},
 		{"Claude Opus 5.5", "medium", "invalid_effort"},
 		{"claude-opus-5-5-medium", "", "model_not_found"},
+		{"claude-opus-5-5-high", "", "model_not_found"},
+		{"claude-opus-5-5-high", "high", "model_not_found"},
+		{"CLAUDE-OPUS-5-5-HIGH", "", "model_not_found"},
 		{"Opus 6.5", "medium", "model_not_found"},
 		{parameterized, "low", "invalid_effort"},
 		{"claude-opus-4-8[effort=high,context=1m]", "low", "invalid_effort"},
@@ -187,10 +194,30 @@ func TestCursorModelResolution(t *testing.T) {
 		{"claude-opus-5-5-high-fast", "low", "invalid_effort"},
 		{"Claude Opus 5.6", "", "model_ambiguous"},
 	} {
-		_, err := ResolveModels(models, "cursor", tc.query, tc.effort)
-		var body *protocol.ErrorBody
-		if !errors.As(err, &body) || body.Code != tc.code {
-			t.Errorf("%q effort %q: want %s, got %v", tc.query, tc.effort, tc.code, err)
+		for _, agent := range []string{"cursor", "Cursor"} {
+			_, err := ResolveModels(models, agent, tc.query, tc.effort)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != tc.code {
+				t.Errorf("agent=%q %q effort %q: want %s, got %v", agent, tc.query, tc.effort, tc.code, err)
+			}
+		}
+	}
+
+	// Missing explicit effort-qualified Cursor IDs must return model_not_found
+	// instead of silently substituting xhigh ("Extra High") or -fast variants.
+	for _, omitted := range [][]string{
+		{"gpt-5.3-codex-high", "gpt-5.3-codex-high-fast"},
+		{"gpt-5.3-codex-high"},
+	} {
+		filtered := slices.DeleteFunc(slices.Clone(models), func(m protocol.ModelInfo) bool {
+			return slices.Contains(omitted, m.ID)
+		})
+		for _, eff := range []string{"", "high"} {
+			_, err := ResolveModels(filtered, "cursor", "gpt-5.3-codex-high", eff)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != "model_not_found" {
+				t.Errorf("omitted=%v effort=%q: want model_not_found, got %v", omitted, eff, err)
+			}
 		}
 	}
 	if got, err := ResolveModels(nil, "cursor", "unlisted-medium", ""); err != nil || got.ModelID != "unlisted-medium" {
@@ -203,15 +230,17 @@ func TestCursorModelResolution(t *testing.T) {
 
 func TestCursorEffortWithoutDiscovery(t *testing.T) {
 	res := NewResolver(driver.NewRegistry(stubDriver{id: "cursor"}), config.DefaultConfig())
-	for _, model := range []string{"", "unlisted", "unlisted-high"} {
-		_, err := res.Resolve(context.Background(), "cursor", model, "low", false)
-		var body *protocol.ErrorBody
-		if !errors.As(err, &body) || body.Code != "invalid_effort" {
-			t.Errorf("%q effort low: want invalid_effort, got %v", model, err)
+	for _, agent := range []string{"cursor", "Cursor"} {
+		for _, model := range []string{"", "unlisted", "unlisted-high"} {
+			_, err := res.Resolve(context.Background(), agent, model, "low", false)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != "invalid_effort" {
+				t.Errorf("agent=%q %q effort low: want invalid_effort, got %v", agent, model, err)
+			}
 		}
-	}
-	got, err := res.Resolve(context.Background(), "cursor", "unlisted-high-fast", "high", false)
-	if err != nil || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
-		t.Errorf("cursor without discovery: %+v, %v", got, err)
+		got, err := res.Resolve(context.Background(), agent, "unlisted-high-fast", "high", false)
+		if err != nil || got.AgentID != "cursor" || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
+			t.Errorf("agent=%q cursor without discovery: %+v, %v", agent, got, err)
+		}
 	}
 }

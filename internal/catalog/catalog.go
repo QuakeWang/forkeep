@@ -93,6 +93,7 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 }
 
 func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
+	agentID = normalizeAgentID(agentID)
 	if strings.TrimSpace(rawModel) == "" {
 		return validateEffort(agentID, protocol.ModelInfo{}, normalizeEffort(rawEffort))
 	}
@@ -106,11 +107,24 @@ func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort str
 // Cursor advertises composite model IDs, but accepts explicit overrides on unlisted base IDs.
 var cursorParameterizedID = regexp.MustCompile(`^[\w.-]+\[[\w-]+=[\w.-]+(,[\w-]+=[\w.-]+)*\]$`)
 
+func isCursorEffortID(query string) bool {
+	return query != "" && strings.IndexFunc(query, unicode.IsSpace) < 0 && len(driver.CursorModelEfforts(query)) > 0
+}
+
 func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort string) (protocol.ResolvedModelInfo, error) {
+	agentID = normalizeAgentID(agentID)
 	query := strings.TrimSpace(rawModel)
 	effort := normalizeEffort(rawEffort)
 	if agentID == "cursor" && cursorParameterizedID.MatchString(query) {
 		return resolveCursorParameters(query, effort)
+	}
+	if agentID == "cursor" && len(models) > 0 && isCursorEffortID(query) {
+		for _, m := range models {
+			if strings.EqualFold(m.ID, query) {
+				return validateEffort(agentID, m, effort)
+			}
+		}
+		return resolutionError(scoreCandidates(models, agentID, query, effort), agentID, rawModel, effort, false)
 	}
 	if agentID == "cursor" && effort != "" {
 		if variant, ok := cursorVariant(models, query, effort); ok {
@@ -147,9 +161,13 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 
+	return resolutionError(scored, agentID, rawModel, effort, true)
+}
+
+func resolutionError(scored []scoredModel, agentID, rawModel, effort string, allowAmbiguous bool) (protocol.ResolvedModelInfo, error) {
 	code := "model_not_found"
 	msg := fmt.Sprintf("No %s model matched %q.", agentID, rawModel)
-	if len(scored) > 1 && scored[1].score >= 100 {
+	if allowAmbiguous && len(scored) > 1 && scored[1].score >= 100 {
 		code = "model_ambiguous"
 		msg = fmt.Sprintf("Model query %q matched multiple %s models.", rawModel, agentID)
 	}
@@ -174,6 +192,10 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 			fmt.Sprintf("Or run `forkeep models --agent %s --refresh --json` to inspect all live models.", agentID),
 		},
 	}
+}
+
+func normalizeAgentID(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 // Cursor receives effort through --model, so the ID and the reported effort must agree.

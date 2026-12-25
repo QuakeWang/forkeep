@@ -740,3 +740,35 @@ func TestProcessReapStopAllActiveAndOrphanReconciliation(t *testing.T) {
 		t.Fatalf("expected nested repo losing .git to refuse retry, got %v", err)
 	}
 }
+
+func TestModelsQueryNormalizesCursorAgentAndRequiresExactEffortID(t *testing.T) {
+	ctx := context.Background()
+	fakeAgent := filepath.Join(t.TempDir(), "fake-cursor-agent")
+	script := "#!/bin/sh\n" +
+		"cat <<'EOF'\n" +
+		"Available models\n\n" +
+		"auto - Auto (default)\n" +
+		"claude-opus-5-6-medium - Claude Opus 5.6 Medium\n" +
+		"claude-opus-5-6-high - Claude Opus 5.6 High\n" +
+		"claude-opus-5-5-high-fast - Claude Opus 5.5 1M High Fast\n" +
+		"gpt-5.3-codex - Codex 5.3\n" +
+		"gpt-5.3-codex-xhigh - Codex 5.3 Extra High\n" +
+		"EOF\n"
+	if err := os.WriteFile(fakeAgent, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	eng, _, _ := setupEngineTest(t, driver.CursorDriver{Binary: fakeAgent})
+
+	if _, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: "Claude Opus 5.5", Effort: "medium"}); !isErrorCode(err, "invalid_effort") {
+		t.Fatalf("expected invalid_effort for mixed-case Cursor query, got %v", err)
+	}
+	for _, q := range []string{"claude-opus-5-5-high", "gpt-5.3-codex-high"} {
+		if _, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: q}); !isErrorCode(err, "model_not_found") {
+			t.Fatalf("expected model_not_found for %q, got %v", q, err)
+		}
+	}
+	resp, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: "Claude Opus 5.6", Effort: "medium"})
+	if err != nil || resp.Resolved == nil || resp.Resolved.AgentID != "cursor" || resp.Resolved.ModelID != "claude-opus-5-6-medium" {
+		t.Fatalf("unexpected resolved response: %+v, %v", resp.Resolved, err)
+	}
+}

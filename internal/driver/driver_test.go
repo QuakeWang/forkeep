@@ -513,6 +513,8 @@ claude-opus-5-6-high - Claude Opus 5.6 High
 claude-opus-5-6-xhigh - Claude Opus 5.6 Extra High
 claude-opus-5-6-max - Claude Opus 5.6 Max
 claude-opus-5-5-high-fast - Claude Opus 5.5 1M High Fast
+gpt-5.5-extra-high - GPT-5.5 Extra High
+claude-4.6-opus-high-thinking - Claude 4.6 Opus High Thinking
 auto - Duplicate
 composer-2.5 - Composer - 2.5
 
@@ -526,6 +528,8 @@ MODELS`)}
 		{AgentID: "cursor", ID: "claude-opus-5-6-xhigh", DisplayName: "Claude Opus 5.6 Extra High", SupportedEfforts: []string{"xhigh"}},
 		{AgentID: "cursor", ID: "claude-opus-5-6-max", DisplayName: "Claude Opus 5.6 Max", SupportedEfforts: []string{"max"}},
 		{AgentID: "cursor", ID: "claude-opus-5-5-high-fast", DisplayName: "Claude Opus 5.5 1M High Fast", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.5-extra-high", DisplayName: "GPT-5.5 Extra High", SupportedEfforts: []string{"xhigh"}},
+		{AgentID: "cursor", ID: "claude-4.6-opus-high-thinking", DisplayName: "Claude 4.6 Opus High Thinking", SupportedEfforts: []string{"high"}},
 		{AgentID: "cursor", ID: "composer-2.5", DisplayName: "Composer - 2.5"},
 	}
 	if got, err := d.ListModels(context.Background()); err != nil || !reflect.DeepEqual(got, want) {
