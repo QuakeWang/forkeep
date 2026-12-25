@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +29,7 @@ func TestDriverBinaryOverrides(t *testing.T) {
 	path := fakeBinary(t, `
 case "$*" in
   --version) echo warning >&2; printf '\n  test version  \nextra\n' ;;
-  models) printf 'agy-model\tTest model\n' ;;
+  models) printf 'agy-model\tTest model\ncursor-model - Test model\n' ;;
   "$EXPECTED_CODEX_ARGS")
     read -r init; echo '{"id":1,"result":{}}'
     read -r ready; read -r list; echo '{"id":2,"result":{"data":[{"id":"codex-model"}]}}' ;;
@@ -50,8 +51,11 @@ esac`)
 		if rep := d.ProbeHealth(ctx); !rep.Installed || rep.Binary != path || rep.Version != "test version" || rep.Note != "" {
 			t.Errorf("%s health: %+v", d.ID(), rep)
 		}
-		if models, err := d.ListModels(ctx); err != nil || len(models) == 0 || models[0].AgentID != d.ID() {
+		models, err := d.ListModels(ctx)
+		if err != nil || len(models) == 0 || models[0].AgentID != d.ID() {
 			t.Errorf("%s models: %+v, %v", d.ID(), models, err)
+		} else if d.ID() != "claude" && (len(models) != 1 || models[0].ID != d.ID()+"-model") {
+			t.Errorf("%s ignored binary override: %+v", d.ID(), models)
 		}
 	}
 	t.Setenv("EXPECTED_CODEX_ARGS", `-c approval_policy="never" -c features.plugins=false -c features.apps=false app-server`)
@@ -90,7 +94,7 @@ sleep 30 >/dev/null 2>&1 &
 echo $! > "$PIDFILE"
 case "$1" in
   --version) echo v1 ;;
-  models) printf 'model\tModel\n' ;;
+  models) printf 'model\tModel\nmodel - Model\n' ;;
   -c) echo '[]' ;;
 esac`)
 	checkChild := func() {
@@ -122,6 +126,10 @@ esac`)
 	checkChild()
 	if models, err := (AgyDriver{Binary: path}).ListModels(ctx); err != nil || len(models) != 1 {
 		t.Errorf("models: %+v, %v", models, err)
+	}
+	checkChild()
+	if models, err := (CursorDriver{Binary: path}).ListModels(ctx); err != nil || len(models) != 1 {
+		t.Errorf("cursor models: %+v, %v", models, err)
 	}
 	checkChild()
 	if _, err := (CodexDriver{Binary: path, DisableMCP: true}).PrepareLaunch(ctx, LaunchSpec{}); err != nil {
@@ -603,5 +611,124 @@ func TestAgyDeniedActionsParsing(t *testing.T) {
 		if len(got) != 1 || got[0].Kind != protocol.EventTurnCompleted || !got[0].TurnCompleted {
 			t.Fatalf("expected EventTurnCompleted for %s, got %+v", line, got)
 		}
+	}
+}
+
+func TestCursorCommand(t *testing.T) {
+	d := CursorDriver{}
+	if !SupportsWritableDirs(d) {
+		t.Fatal("cursor must accept writable directories")
+	}
+	spec := LaunchSpec{
+		WorkDir: "/my repo", ResumeSessionID: "chat-1", Prompt: "review\nthis",
+		Model: "claude-opus-5-6-high", Effort: "high", WritableDirs: []string{"/one", "/two words"},
+	}
+	prefix := []string{"-p", "--output-format", "stream-json", "--workspace", spec.WorkDir, "--resume", spec.ResumeSessionID, "--model", spec.Model}
+	for _, tc := range []struct {
+		sandbox protocol.SandboxPolicy
+		flags   []string
+	}{
+		{protocol.SandboxReadonly, []string{"--mode", "plan", "--trust"}},
+		{protocol.SandboxWorkspaceWrite, []string{"--trust", "--force", "--sandbox", "enabled", "--add-dir", "/one", "--add-dir", "/two words"}},
+		{protocol.SandboxFullAccess, []string{"--trust", "--force", "--sandbox", "disabled"}},
+	} {
+		spec.Sandbox = tc.sandbox
+		cmd, err := d.BuildCommand(spec)
+		if err != nil || cmd.Binary != "agent" || !slices.Equal(cmd.Args, slices.Concat(prefix, tc.flags)) || cmd.Stdin != spec.Prompt {
+			t.Errorf("%s: %+v, %v", tc.sandbox, cmd, err)
+		}
+	}
+	cmd, err := d.BuildCommand(LaunchSpec{Sandbox: protocol.SandboxReadonly})
+	if err != nil || !slices.Equal(cmd.Args, []string{"-p", "--output-format", "stream-json", "--mode", "plan", "--trust"}) {
+		t.Errorf("fresh command: %+v, %v", cmd, err)
+	}
+	if got := d.ResumeHint("chat's id", "/my repo"); got != `cd '/my repo' && agent --resume 'chat'\''s id'` {
+		t.Errorf("resume hint: %q", got)
+	}
+}
+
+func TestCursorListModels(t *testing.T) {
+	d := CursorDriver{Binary: fakeBinary(t, `
+[ "$*" = models ] || exit 2
+printf 'Loading... - please wait\n\033[1mAvailable models\033[0m\n\n'
+printf '\033[32mauto\033[0m - Auto \033[2m(default)\033[0m\n'
+cat <<'MODELS'
+claude-opus-5-6-low - Claude Opus 5.6 Low
+claude-opus-5-6-medium - Claude Opus 5.6 Medium
+claude-opus-5-6-high - Claude Opus 5.6 High
+claude-opus-5-6-xhigh - Claude Opus 5.6 Extra High
+claude-opus-5-6-max - Claude Opus 5.6 Max
+claude-opus-5-5-high-fast - Claude Opus 5.5 1M High Fast
+gpt-5.5-extra-high - GPT-5.5 Extra High
+claude-4.6-opus-high-thinking - Claude 4.6 Opus High Thinking
+auto - Duplicate
+composer-2.5 - Composer - 2.5
+
+Tip: use --model <id> - switch models
+MODELS`)}
+	want := []protocol.ModelInfo{
+		{AgentID: "cursor", ID: "auto", DisplayName: "Auto", IsDefault: true},
+		{AgentID: "cursor", ID: "claude-opus-5-6-low", DisplayName: "Claude Opus 5.6 Low", SupportedEfforts: []string{"low"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-medium", DisplayName: "Claude Opus 5.6 Medium", SupportedEfforts: []string{"medium"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-high", DisplayName: "Claude Opus 5.6 High", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-xhigh", DisplayName: "Claude Opus 5.6 Extra High", SupportedEfforts: []string{"xhigh"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-max", DisplayName: "Claude Opus 5.6 Max", SupportedEfforts: []string{"max"}},
+		{AgentID: "cursor", ID: "claude-opus-5-5-high-fast", DisplayName: "Claude Opus 5.5 1M High Fast", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.5-extra-high", DisplayName: "GPT-5.5 Extra High", SupportedEfforts: []string{"xhigh"}},
+		{AgentID: "cursor", ID: "claude-4.6-opus-high-thinking", DisplayName: "Claude 4.6 Opus High Thinking", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "composer-2.5", DisplayName: "Composer - 2.5"},
+	}
+	if got, err := d.ListModels(context.Background()); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("cursor models: %+v, %v", got, err)
+	}
+	for _, script := range []string{"echo 'auto - Auto'; exit 1", "echo 'Available models'; echo 'Tip: - no models'", "exit 0"} {
+		d.Binary = fakeBinary(t, script)
+		if models, err := d.ListModels(context.Background()); err == nil || len(models) != 0 {
+			t.Errorf("script %q: %+v, %v", script, models, err)
+		}
+	}
+}
+
+func TestCursorParseLine(t *testing.T) {
+	d := CursorDriver{}
+	init := d.ParseLine([]byte(`{"type":"system","subtype":"init","session_id":"s1","model":"auto"}`))
+	if len(init) != 1 || init[0].Kind != protocol.EventSessionBound || init[0].ProviderSessionID != "s1" {
+		t.Fatalf("init: %+v", init)
+	}
+	for _, line := range []string{
+		`{"type":"thinking","subtype":"delta","session_id":"s1","text":"..."}`,
+		`{"type":"tool_call","subtype":"completed","session_id":"s1","tool_call":{"readToolCall":{}}}`,
+		`{"type":"tool_call","subtype":"completed","name":"legacy"}`,
+	} {
+		if got := d.ParseLine([]byte(line)); len(got) != 0 {
+			t.Errorf("%s: unexpected events %+v", line, got)
+		}
+	}
+	for _, tc := range []struct {
+		line string
+		kind protocol.EventKind
+		text string
+		done bool
+	}{
+		{`{"type":"tool_call","subtype":"started","tool_call":{"readToolCall":{"args":{"path":"a"}}}}`, protocol.EventToolCall, "readToolCall", false},
+		{`{"type":"tool_call","tool_call":{"shellToolCall":{}}}`, protocol.EventToolCall, "shellToolCall", false},
+		{`{"type":"tool_call","name":"legacy"}`, protocol.EventToolCall, "legacy", false},
+		{`{"type":"result","is_error":true,"result":"denied"}`, protocol.EventError, "denied", false},
+		{`{"type":"result","subtype":"error","error":"offline"}`, protocol.EventError, "offline", false},
+		{`{"type":"result","is_error":true,"result":" ","message":"failed"}`, protocol.EventError, "failed", false},
+		{`{"type":"result","result":"  "}`, protocol.EventTurnCompleted, "", true},
+		{`{"type":"error","message":"failure"}`, protocol.EventError, "failure", false},
+		{`{"type":"error","error":{"message":"nested"}}`, protocol.EventError, "nested", false},
+	} {
+		got := d.ParseLine([]byte(tc.line))
+		if len(got) != 1 || got[0].Kind != tc.kind || got[0].Text != tc.text || got[0].TurnCompleted != tc.done {
+			t.Errorf("%s: %+v", tc.line, got)
+		}
+	}
+	got := d.ParseLine([]byte(`{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"s1","usage":{"inputTokens":25894,"outputTokens":1,"cacheReadTokens":500,"cacheWriteTokens":42}}`))
+	want := protocol.TokenUsage{InputTokens: 25894, OutputTokens: 1, CachedInputTokens: 500}
+	if len(got) != 2 || got[0].Kind != protocol.EventSessionBound || got[0].ProviderSessionID != "s1" || got[0].Usage != nil ||
+		got[1].Kind != protocol.EventMessage || got[1].Text != "OK" || !got[1].TurnCompleted || got[1].Usage == nil || *got[1].Usage != want {
+		t.Fatalf("success: %+v", got)
 	}
 }

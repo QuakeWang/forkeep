@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -134,5 +135,112 @@ func TestCatalogCacheFallback(t *testing.T) {
 	}
 	if got, err := res.Resolve(ctx, "codex", "later", "", false); err != nil || got.ModelID != "later" {
 		t.Fatalf("cached second-page model lost after partial timeout: %+v, %v", got, err)
+	}
+}
+
+func TestCursorModelResolution(t *testing.T) {
+	models := []protocol.ModelInfo{
+		{AgentID: "cursor", ID: "auto", DisplayName: "Auto"},
+		{AgentID: "cursor", ID: "claude-opus-5-6-medium", DisplayName: "Claude Opus 5.6 Medium", SupportedEfforts: []string{"medium"}},
+		{AgentID: "cursor", ID: "claude-opus-5-6-high", DisplayName: "Claude Opus 5.6 High", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "claude-opus-5-5-high-fast", DisplayName: "Claude Opus 5.5 1M High Fast", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex", DisplayName: "Codex 5.3"},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-high", DisplayName: "Codex 5.3 High", SupportedEfforts: []string{"high"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-xhigh", DisplayName: "Codex 5.3 Extra High", SupportedEfforts: []string{"xhigh"}},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-fast", DisplayName: "Codex 5.3 Fast"},
+		{AgentID: "cursor", ID: "gpt-5.3-codex-high-fast", DisplayName: "Codex 5.3 High Fast", SupportedEfforts: []string{"high"}},
+	}
+	const parameterized = "claude-opus-4-8[context=1m,effort=high]"
+	for _, tc := range []struct{ query, effort, id, resolvedEffort string }{
+		{"claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
+		{"claude-opus-5-6-high", "high", "claude-opus-5-6-high", "high"},
+		{"CLAUDE-OPUS-5-6-HIGH", "", "claude-opus-5-6-high", "high"},
+		{"Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
+		{"Opus 5.6", "medium", "claude-opus-5-6-medium", "medium"},
+		{"Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
+		{"Codex 5.3", "high", "gpt-5.3-codex-high", "high"},
+		{"Codex 5.3", "extra high", "gpt-5.3-codex-xhigh", "xhigh"},
+		{"Codex 5.3 Fast", "high", "gpt-5.3-codex-high-fast", "high"},
+		{parameterized, "", parameterized, "high"},
+		{parameterized, "high", parameterized, "high"},
+		{"claude-opus-4-8[context=1m]", "", "claude-opus-4-8[context=1m]", ""},
+		{"claude-opus-4-8[context=1m]", "low", "claude-opus-4-8[context=1m,effort=low]", "low"},
+		{"claude-opus-4-8[context=1m]", "extra high", "claude-opus-4-8[context=1m,effort=xhigh]", "xhigh"},
+	} {
+		for _, agent := range []string{"cursor", "Cursor"} {
+			got, err := ResolveModels(models, agent, tc.query, tc.effort)
+			if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
+				t.Errorf("agent=%q %q effort %q: %+v, %v", agent, tc.query, tc.effort, got, err)
+			}
+		}
+	}
+	for _, tc := range []struct{ query, effort, code string }{
+		{"claude-opuz-5-6-high", "", "model_not_found"},
+		{"Claude Opus 5.5", "medium", "invalid_effort"},
+		{"claude-opus-5-5-medium", "", "model_not_found"},
+		{"claude-opus-5-5-high", "", "model_not_found"},
+		{"claude-opus-5-5-high", "high", "model_not_found"},
+		{"CLAUDE-OPUS-5-5-HIGH", "", "model_not_found"},
+		{"Opus 6.5", "medium", "model_not_found"},
+		{parameterized, "low", "invalid_effort"},
+		{"claude-opus-4-8[effort=high,context=1m]", "low", "invalid_effort"},
+		{"claude-opus-4-8[effort=low,effort=high]", "low", "invalid_effort"},
+		{"claude-opus-4-8[context=1m]", "unknown", "invalid_effort"},
+		{"auto", "low", "invalid_effort"},
+		{"unknown[typo]", "", "model_not_found"},
+		{"unknown[effort=]", "", "model_not_found"},
+		{"claude-opus-5-6-medium", "high", "invalid_effort"},
+		{"Claude Opus 5.6", "ultra", "invalid_effort"},
+		{"claude-opus-5-5-high-fast", "low", "invalid_effort"},
+		{"Claude Opus 5.6", "", "model_ambiguous"},
+	} {
+		for _, agent := range []string{"cursor", "Cursor"} {
+			_, err := ResolveModels(models, agent, tc.query, tc.effort)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != tc.code {
+				t.Errorf("agent=%q %q effort %q: want %s, got %v", agent, tc.query, tc.effort, tc.code, err)
+			}
+		}
+	}
+
+	// Missing explicit effort-qualified Cursor IDs must return model_not_found
+	// instead of silently substituting xhigh ("Extra High") or -fast variants.
+	for _, omitted := range [][]string{
+		{"gpt-5.3-codex-high", "gpt-5.3-codex-high-fast"},
+		{"gpt-5.3-codex-high"},
+	} {
+		filtered := slices.DeleteFunc(slices.Clone(models), func(m protocol.ModelInfo) bool {
+			return slices.Contains(omitted, m.ID)
+		})
+		for _, eff := range []string{"", "high"} {
+			_, err := ResolveModels(filtered, "cursor", "gpt-5.3-codex-high", eff)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != "model_not_found" {
+				t.Errorf("omitted=%v effort=%q: want model_not_found, got %v", omitted, eff, err)
+			}
+		}
+	}
+	if got, err := ResolveModels(nil, "cursor", "unlisted-medium", ""); err != nil || got.ModelID != "unlisted-medium" {
+		t.Errorf("cursor without discovery: %+v, %v", got, err)
+	}
+	if got, err := ResolveModels([]protocol.ModelInfo{{ID: "opus"}}, "claude", "claude-opus-4-5", ""); err != nil || got.ModelID != "claude-opus-4-5" {
+		t.Errorf("claude passthrough: %+v, %v", got, err)
+	}
+}
+
+func TestCursorEffortWithoutDiscovery(t *testing.T) {
+	res := NewResolver(driver.NewRegistry(stubDriver{id: "cursor"}), config.DefaultConfig())
+	for _, agent := range []string{"cursor", "Cursor"} {
+		for _, model := range []string{"", "unlisted", "unlisted-high"} {
+			_, err := res.Resolve(context.Background(), agent, model, "low", false)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != "invalid_effort" {
+				t.Errorf("agent=%q %q effort low: want invalid_effort, got %v", agent, model, err)
+			}
+		}
+		got, err := res.Resolve(context.Background(), agent, "unlisted-high-fast", "high", false)
+		if err != nil || got.AgentID != "cursor" || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
+			t.Errorf("agent=%q cursor without discovery: %+v, %v", agent, got, err)
+		}
 	}
 }
