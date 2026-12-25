@@ -12,6 +12,68 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
 
+func TestOpenSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	checkState := func(db *sql.DB, version int, mode string) {
+		t.Helper()
+		var v int
+		if err := db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != version {
+			t.Fatalf("user_version = %d, %v, want %d", v, err, version)
+		}
+		var journal string
+		if err := db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != mode {
+			t.Fatalf("journal_mode = %q, %v, want %q", journal, err, mode)
+		}
+	}
+	openV1 := func() *Store {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		checkState(s.db, 1, "wal")
+		return s
+	}
+	prepareForReopen := func(s *Store, version int) {
+		t.Helper()
+		if _, err := s.db.Exec(fmt.Sprintf("PRAGMA journal_mode = DELETE; PRAGMA user_version = %d", version)); err != nil {
+			t.Fatal(err)
+		}
+		checkState(s.db, version, "delete")
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fresh := openV1()
+	ctx := context.Background()
+	task := protocol.Task{ID: "task_1", Name: "legacy", RepoRoot: "/repo"}
+	dispatch := protocol.Dispatch{ID: "disp_1", TaskID: task.ID, SeqNo: 1}
+	if err := fresh.CreateTaskAndDispatch(ctx, task, dispatch, false); err != nil {
+		t.Fatal(err)
+	}
+	prepareForReopen(fresh, 0)
+
+	upgraded := openV1()
+	rows, _, err := upgraded.ListTasksWithLatestDispatch(ctx, "", false, 0)
+	if err != nil || !reflect.DeepEqual(rows, []protocol.PSTaskSummary{{Task: task, LatestDispatch: &dispatch}}) {
+		t.Fatalf("upgraded rows = %+v, %v", rows, err)
+	}
+	prepareForReopen(upgraded, 99)
+
+	const want = "incompatible state database schema version 99 (supported: 1); upgrade forkeep"
+	if got, err := Open(path); got != nil || err == nil || err.Error() != want {
+		t.Fatalf("opening future schema = %v, %v", got, err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkState(db, 99, "delete")
+}
+
 func TestListGCArtifactCandidates(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))

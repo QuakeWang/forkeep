@@ -28,10 +28,11 @@ import (
 	"github.com/QuakeWang/forkeep/internal/engine"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
-const Version = "0.1.0"
+var Version = version.Current()
 
 // Serve runs the local single-writer Unix socket daemon until signaled or idle timeout elapses.
 func Serve(ctx context.Context, paths config.Paths) error {

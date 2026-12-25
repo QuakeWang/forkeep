@@ -25,6 +25,8 @@ type Store struct {
 	db *sql.DB
 }
 
+const currentSchemaVersion = 1
+
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
@@ -78,21 +80,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_repo_name ON tasks(repo_root, name) 
 `
 
 func Open(dbPath string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if err := ensureSchema(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
-	}
 	return &Store{db: db}, nil
+}
+
+func ensureSchema(db *sql.DB) error {
+	var userVersion int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
+		return err
+	}
+	if userVersion > currentSchemaVersion {
+		return fmt.Errorf("incompatible state database schema version %d (supported: %d); upgrade forkeep", userVersion, currentSchemaVersion)
+	}
+	// WAL persists in the database header, so enable it only for supported schemas.
+	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		return err
+	}
+	if _, err := db.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
+		return fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
+	}
+	if userVersion < currentSchemaVersion {
+		_, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion))
+		return err
+	}
+	return nil
 }
 
 func (s *Store) Close() error {

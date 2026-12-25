@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
+	"github.com/QuakeWang/forkeep/internal/version"
 )
 
 type CodexDriver struct {
@@ -304,7 +305,7 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 		"id":      1,
 		"method":  "initialize",
 		"params": map[string]any{
-			"clientInfo": map[string]any{"name": "forkeep", "version": "0.1.0"},
+			"clientInfo": map[string]any{"name": "forkeep", "version": version.Current()},
 		},
 	}); err != nil {
 		return nil, err

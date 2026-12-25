@@ -22,6 +22,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -112,6 +113,38 @@ func TestPrintToolEvents(t *testing.T) {
 	}
 }
 
+func TestVersion(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("FORKEEP_HOME", "")
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var out, stderr bytes.Buffer
+		if code := Run([]string{arg}, &out, &stderr); code != 0 || out.String() != "forkeep "+version.Current()+"\n" || stderr.Len() != 0 {
+			t.Errorf("%s: exit=%d stdout=%q stderr=%q", arg, code, &out, &stderr)
+		}
+	}
+	var out, stderr bytes.Buffer
+	var env protocol.Envelope
+	var result map[string]string
+	if code := Run([]string{"version", "--json"}, &out, &stderr); code != 0 || stderr.Len() != 0 ||
+		json.Unmarshal(out.Bytes(), &env) != nil || !env.OK || json.Unmarshal(env.Result, &result) != nil || result["version"] != version.Current() {
+		t.Fatalf("version --json: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+}
+
+func TestPrintDoctorVersionDrift(t *testing.T) {
+	for daemonVersion, mismatch := range map[string]bool{"0.0.9": true, version.Current(): false, "": false} {
+		var out bytes.Buffer
+		c := command{stdout: &out}
+		c.printDoctor(protocol.DoctorResponse{DaemonVersion: daemonVersion})
+		if strings.Contains(out.String(), "Warning:") != mismatch || strings.Contains(out.String(), "forkeep daemon restart") != mismatch {
+			t.Errorf("daemon version %q: unexpected warning output: %s", daemonVersion, &out)
+		}
+		if mismatch && (!strings.Contains(out.String(), version.Current()) || !strings.Contains(out.String(), daemonVersion)) {
+			t.Errorf("missing versions: %s", &out)
+		}
+	}
+}
+
 func TestPrintDoctorPolicy(t *testing.T) {
 	var out bytes.Buffer
 	c := command{stdout: &out}
@@ -127,6 +160,7 @@ func TestPrintDoctorPolicy(t *testing.T) {
 func TestCLISubcommandHelpAndInstallSkillProtection(t *testing.T) {
 	// Every subcommand --help / -h must print usage to stdout and exit 0.
 	for _, args := range [][]string{
+		{"version", "--help"},
 		{"spawn", "--help"},
 		{"wait", "-h"},
 		{"send", "--help"},

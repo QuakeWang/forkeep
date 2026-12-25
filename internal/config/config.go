@@ -116,8 +116,9 @@ func EnsureDirs(p Paths) error {
 	return nil
 }
 
+const maxSec = math.MaxInt64 / int64(time.Second)
+
 func ValidateIdleTimeoutSec(sec int) error {
-	const maxSec = math.MaxInt64 / int64(time.Second)
 	if sec != 0 && (sec < 10 || int64(sec) > maxSec) {
 		return fmt.Errorf("idle_timeout_sec must be 0 (disabled) or between 10 and %d seconds", maxSec)
 	}
@@ -141,6 +142,21 @@ func Load(p Paths) (Config, error) {
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return cfg, errors.New("unexpected trailing data after config")
+	}
+	// Decoding null into an int silently preserves its default.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return cfg, err
+	}
+	for k, val := range fields {
+		if !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			continue
+		}
+		for _, key := range []string{"max_depth", "wall_timeout_sec", "default_wait_budget_sec", "daemon_idle_shutdown_sec", "model_cache_ttl_sec"} {
+			if strings.EqualFold(k, key) {
+				return cfg, fmt.Errorf("%s cannot be null", key)
+			}
+		}
 	}
 	for _, entry := range []struct {
 		id    string
@@ -172,20 +188,23 @@ func Load(p Paths) (Config, error) {
 		}
 	}
 	cfg.WritableDirs = dirs
-	if cfg.MaxDepth < 1 {
-		cfg.MaxDepth = 2
+	if cfg.MaxDepth < 1 || cfg.MaxDepth > 10 {
+		return cfg, errors.New("max_depth must be between 1 and 10")
 	}
-	if cfg.WallTimeoutSec < 10 {
-		cfg.WallTimeoutSec = 2400
+	if cfg.WallTimeoutSec < 10 || int64(cfg.WallTimeoutSec) > maxSec {
+		return cfg, fmt.Errorf("wall_timeout_sec must be between 10 and %d seconds", maxSec)
 	}
 	if err := ValidateIdleTimeoutSec(cfg.IdleTimeoutSec); err != nil {
 		return cfg, err
 	}
-	if cfg.DefaultWaitBudgetSec < 5 {
-		cfg.DefaultWaitBudgetSec = 180
+	if cfg.DefaultWaitBudgetSec < 5 || cfg.DefaultWaitBudgetSec > 3600 {
+		return cfg, errors.New("default_wait_budget_sec must be between 5 and 3600 seconds")
 	}
-	if cfg.ModelCacheTTLSec < 1 {
-		cfg.ModelCacheTTLSec = 3600
+	if sec := cfg.DaemonIdleShutdownSec; sec != 0 && (sec < 10 || int64(sec) > maxSec) {
+		return cfg, fmt.Errorf("daemon_idle_shutdown_sec must be 0 (disabled) or between 10 and %d seconds", maxSec)
+	}
+	if cfg.ModelCacheTTLSec < 1 || int64(cfg.ModelCacheTTLSec) > maxSec {
+		return cfg, fmt.Errorf("model_cache_ttl_sec must be between 1 and %d seconds", maxSec)
 	}
 	return cfg, nil
 }
