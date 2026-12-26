@@ -164,11 +164,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			}
 		})
 	case "stop":
-		var req protocol.StopRequest
-		c.StringVar(&req.Reason, "reason", "", "stop reason")
-		return runIDRPC(c, "dispatch", &req.DispatchID, &req, func(resp protocol.StopResponse) {
-			fmt.Fprintf(stdout, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
-		})
+		return c.stop()
 	case "close":
 		return c.close()
 	case "logs":
@@ -230,13 +226,23 @@ func (f *singleStringFlag) Set(v string) error {
 	return nil
 }
 
-func runIDRPC[Resp any](c *command, name string, id *string, req any, printText func(Resp)) int {
-	flagVal := &singleStringFlag{target: id}
-	c.Var(flagVal, name, name+" id")
-	if err := c.bindSingleTarget(name, flagVal); err != nil {
+func (c *command) stop() int {
+	var req protocol.StopRequest
+	c.StringVar(&req.Reason, "reason", "", "stop reason")
+	flagVal := &singleStringFlag{target: &req.DispatchID}
+	c.Var(flagVal, "dispatch", "dispatch id")
+	if err := c.bindSingleTarget("dispatch", flagVal); err != nil {
 		return c.parseError(err)
 	}
-	return runRPC(c, req, printText)
+	var resp protocol.StopResponse
+	if err := c.client.Call(context.Background(), "/v1/stop", &req, &resp); err != nil {
+		return c.fail(err)
+	}
+	code := c.output(resp, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
+	if !resp.Confirmed {
+		return 1
+	}
+	return code
 }
 
 func runTaskIDRPC[Resp any](c *command, id, cwd *string, req any, printText func(Resp)) int {
@@ -865,6 +871,9 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 		if d.ResumeCommand != "" {
 			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
 		}
+	}
+	for _, step := range resp.NextSteps {
+		fmt.Fprintf(c.stdout, "Next: %s\n", step)
 	}
 }
 

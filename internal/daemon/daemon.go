@@ -626,7 +626,7 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Env = append(workspace.SanitizeGitEnv(os.Environ()),
+	cmd.Env = append(workspace.SanitizeGitEnv(driver.SanitizeParentEnv(os.Environ())),
 		"FORKEEP_HOME="+c.paths.DataDir,
 		"FORKEEP_SOCK="+c.paths.SocketPath,
 	)

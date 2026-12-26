@@ -156,7 +156,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		if err != nil {
 			return protocol.WaitResponse{}, false, notFoundErr("dispatch", id)
 		}
-		task, _ := e.store.GetTask(ctx, d.TaskID)
+		task, taskErr := e.store.GetTask(ctx, d.TaskID)
 		elapsed := now - d.StartedAt
 		if d.EndedAt > 0 {
 			elapsed = d.EndedAt - d.StartedAt
@@ -169,8 +169,12 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			}
 		}
 
+		var resumeCommand string
 		if d.ExecStatus.IsTerminal() {
 			anySettled = true
+			if taskErr == nil {
+				resumeCommand = e.resumeHint(task, d.AgentID, d.ProviderSessionID)
+			}
 		} else {
 			allSettled = false
 			runningIDs = append(runningIDs, d.ID)
@@ -190,7 +194,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			WorktreePath:       task.WorktreePath,
 			BranchName:         task.BranchName,
 			ArtifactDir:        d.ArtifactDir,
-			ResumeCommand:      e.resumeHint(task, d.AgentID, d.ProviderSessionID),
+			ResumeCommand:      resumeCommand,
 			ExitCode:           d.ExitCode,
 			ErrorMessage:       d.ErrorMessage,
 			RecentActions:      recent,

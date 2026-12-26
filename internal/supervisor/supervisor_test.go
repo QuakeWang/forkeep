@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,6 +26,36 @@ func TestParseWorkerFooter(t *testing.T) {
 	out2, q2, sum2 := ParseWorkerFooter("Added Sub in calc.go.\n`OUTCOME: done`")
 	if out2 != protocol.OutcomeDone || q2 != "" || sum2 != "Added Sub in calc.go." {
 		t.Fatalf("unexpected parse2: outcome=%s q=%q sum=%q", out2, q2, sum2)
+	}
+}
+
+func TestParseWorkerFooterTrailingBlock(t *testing.T) {
+	for _, body := range []string{
+		"Example:\nOUTCOME: blocked\nQUESTION: In the body?\nMore details.",
+		"Example:\n```text\nOUTCOME: blocked\nQUESTION: In a fence?\n```",
+	} {
+		out, q, sum := ParseWorkerFooter(body)
+		if out != protocol.OutcomeDone || q != "" || sum != body {
+			t.Errorf("body without footer: outcome=%s q=%q sum=%q", out, q, sum)
+		}
+		out, q, sum = ParseWorkerFooter(body + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?\n\n")
+		if out != protocol.OutcomeNeedsClarification || q != "Proceed?" || sum != body {
+			t.Errorf("body with footer: outcome=%s q=%q sum=%q", out, q, sum)
+		}
+	}
+	body := "Example:\nOUTCOME: blocked\nQUESTION: Example?"
+	out, q, sum := ParseWorkerFooter(body + "\n\nOUTCOME: findings_reported")
+	if out != protocol.OutcomeFindingsReported || q != "" || sum != body {
+		t.Errorf("blank line boundary: outcome=%s q=%q sum=%q", out, q, sum)
+	}
+}
+
+func TestBuildWorkerEnvSanitizesOnlyInheritedAgentState(t *testing.T) {
+	t.Setenv("CLAUDECODE", "parent")
+	t.Setenv("CODEX_CI", "parent")
+	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"CODEX_CI=worker"}})
+	if slices.Contains(env, "CLAUDECODE=parent") || slices.Contains(env, "CODEX_CI=parent") || !slices.Contains(env, "CODEX_CI=worker") {
+		t.Fatal("expected only explicit agent state in worker environment")
 	}
 }
 

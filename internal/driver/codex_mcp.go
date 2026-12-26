@@ -40,9 +40,7 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 	defer cancel()
 	cmd := probeCommand(probeCtx, path, "-c", "features.plugins=false", "-c", "features.apps=false", "mcp", "list", "--json")
 	cmd.Dir = spec.WorkDir
-	cmd.Env = workspace.SanitizeGitEnv(os.Environ())
-	var stderr probeOutput
-	cmd.Stderr = &stderr
+	cmd.Env = workspace.SanitizeGitEnv(cmd.Env)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return LaunchSpec{}, mcpProbeError(err.Error())
@@ -72,10 +70,8 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 		return LaunchSpec{}, mcpProbeError("output exceeds 1 MiB")
 	}
 	if waitErr != nil {
-		if detail := stderr.firstLine(); detail != "" {
-			fmt.Fprintf(os.Stderr, "%s [driver] codex mcp probe stderr: %.256s\n", time.Now().UTC().Format(time.RFC3339), detail)
-		}
-		return LaunchSpec{}, mcpProbeError(fmt.Sprintf("command exited with error (%v); see daemon.log for details", waitErr))
+		fmt.Fprintf(os.Stderr, "%s [driver] codex mcp probe failed: %v\n", time.Now().UTC().Format(time.RFC3339), waitErr)
+		return LaunchSpec{}, mcpProbeError(fmt.Sprintf("command exited with error (%v)", waitErr))
 	}
 
 	var servers []struct {

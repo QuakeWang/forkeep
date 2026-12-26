@@ -84,7 +84,7 @@ func (e *Engine) findActiveEditOtherThan(ctx context.Context, excludeTaskID, wor
 }
 
 func (e *Engine) resumeHint(task protocol.Task, agentID, sessionID string) string {
-	if sessionID == "" || task.Status == protocol.TaskClosed {
+	if sessionID == "" || task.Status != protocol.TaskDormant || task.ActiveDispatchID != "" {
 		return ""
 	}
 	if task.WorktreePath != "" {

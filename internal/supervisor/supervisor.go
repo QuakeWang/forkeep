@@ -604,7 +604,8 @@ func streamLines(r io.Reader, maxLineBytes int, onRaw func([]byte), onLine func(
 
 func buildWorkerEnv(p RunParams, cmdSpec driver.CommandSpec) []string {
 	var env []string
-	for _, kv := range workspace.SanitizeGitEnv(append(os.Environ(), cmdSpec.Env...)) {
+	parent := driver.SanitizeParentEnv(os.Environ())
+	for _, kv := range workspace.SanitizeGitEnv(append(parent, cmdSpec.Env...)) {
 		if strings.HasPrefix(kv, "FORKEEP_DISPATCH_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_TASK_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_DEPTH=") ||
@@ -715,31 +716,38 @@ func truncateAtLimit(s, notice string) string {
 
 // ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
 func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
-	outcome := protocol.OutcomeDone
+	var outcome protocol.WorkOutcome
 	var question string
 	lines := strings.Split(strings.TrimSpace(msg), "\n")
-	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(strings.Trim(line, "`* "))
+	end := len(lines)
+	for ; end > 0; end-- {
+		trimmed := strings.TrimSpace(strings.Trim(lines[end-1], "`* \r"))
 		upper := strings.ToUpper(trimmed)
 		if strings.HasPrefix(upper, "OUTCOME:") {
 			val := strings.ToLower(strings.TrimSpace(trimmed[len("OUTCOME:"):]))
 			switch protocol.WorkOutcome(val) {
 			case protocol.OutcomeDone, protocol.OutcomeFindingsReported, protocol.OutcomeNeedsClarification, protocol.OutcomeBlocked:
-				outcome = protocol.WorkOutcome(val)
+				if outcome == "" {
+					outcome = protocol.WorkOutcome(val)
+				}
 				continue
 			}
 		}
 		if strings.HasPrefix(upper, "QUESTION:") {
 			q := strings.TrimSpace(trimmed[len("QUESTION:"):])
 			if q != "" {
-				question = q
+				if question == "" {
+					question = q
+				}
 				continue
 			}
 		}
-		kept = append(kept, line)
+		break
 	}
-	summary := strings.TrimSpace(strings.Join(kept, "\n"))
+	if outcome == "" {
+		outcome = protocol.OutcomeDone
+	}
+	summary := strings.TrimSpace(strings.Join(lines[:end], "\n"))
 	if summary == "" && question != "" {
 		summary = question
 	}
