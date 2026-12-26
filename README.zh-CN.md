@@ -16,7 +16,7 @@
 
 ## 工作方式
 
-在主对话里，你可以让 Codex 在独立的 Git worktree 里实现功能并跑通测试，同时让另一个 Agent 以只读方式审查当前分支的改动。Codex 会发回简短的改动摘要和统计数据，另一个 Agent 会发回审查结果。用 `forkeep diff` 可以查看改动补丁。
+以 Claude Code 为例，你可以让它通过 `forkeep` 同时派发两个任务：Codex 在独立的 Git worktree 中写代码并跑测试，Antigravity 以只读方式审查当前分支。任务完成后，`forkeep` 会把结果返回给 Claude Code，Codex 附上改动摘要和文件列表，Antigravity 给出审查意见；想看具体改动，运行 `forkeep diff` 即可。
 
 ```mermaid
 flowchart LR

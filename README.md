@@ -16,7 +16,7 @@
 
 ## How it works
 
-From your main session, have Codex implement and test a feature in an isolated Git worktree while a read-only reviewer audits your current branch. Codex sends back a short summary and change stats. The reviewer reports findings. Use `forkeep diff` to inspect the patch.
+From a Claude Code session, use `forkeep` to start two background tasks in parallel: Codex implements and tests a feature in an isolated Git worktree, while Antigravity reviews your current branch in read-only mode. When they finish, `forkeep` returns Codex's summary and changed files alongside Antigravity's review findings back to Claude Code. Run `forkeep diff` to inspect the patch.
 
 ```mermaid
 flowchart LR
