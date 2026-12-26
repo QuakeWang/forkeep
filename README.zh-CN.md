@@ -1,0 +1,170 @@
+<div align="center">
+
+# forkeep
+
+### 让一个 Coding Agent 把任务交给另一个。
+
+`forkeep` 是一个轻量的本地命令行工具，支持 Claude Code、OpenAI Codex CLI、Antigravity（`agy`）和 Cursor CLI。守护进程让 Coding Agent 在后台运行，并保留会话。编辑任务默认使用独立的 Git worktree。你可以查看 diff、中途调整方向，也可以等任务完成或停止后，在原生 CLI 里接手。
+
+[![CI](https://github.com/QuakeWang/forkeep/actions/workflows/ci.yml/badge.svg)](https://github.com/QuakeWang/forkeep/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.22.2%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+**[工作方式](#工作方式)** &nbsp;&middot;&nbsp; **[快速开始](#快速开始)** &nbsp;&middot;&nbsp; **[完整参考（英文）](docs/reference.md)** &nbsp;&middot;&nbsp; **[Skill](skills/forkeep/SKILL.md)** &nbsp;&middot;&nbsp; [English](README.md) &middot; **简体中文**
+
+</div>
+
+## 工作方式
+
+在主对话里，你可以让 Codex 在独立的 Git worktree 里实现功能并跑通测试，同时让另一个 Agent 以只读方式审查当前分支的改动。Codex 会发回简短的改动摘要和统计数据，另一个 Agent 会发回审查结果。用 `forkeep diff` 可以查看改动补丁。
+
+```mermaid
+flowchart LR
+    You["You"] -->|"Delegate tasks"| Main["Main agent (e.g. Claude Code)"]
+    Main --> FK["forkeep"]
+    subgraph Edit["Isolated Git worktree"]
+        Coder["Codex - implement and test changes"]
+    end
+    subgraph Review["Current workspace (read-only)"]
+        Reviewer["Antigravity / Codex - review current branch"]
+    end
+    FK --> Coder
+    FK --> Reviewer
+    Coder -. "Summary and diff" .-> Main
+    Reviewer -. "Review findings" .-> Main
+    You -. "Follow up or take over" .-> Coder
+```
+
+## 为什么用 forkeep
+
+- **按任务选 Agent。** 不同厂商的工具可以搭配使用。比如你平时用 Codex 写代码，想听听 Claude Code 的意见，直接在 Codex 里提就行。
+- **手头的改动原样保留。** 编辑任务默认在新的 Git worktree 里改代码，不会碰你尚未提交的改动。只读任务始终在当前工作区运行，正好能审查这些改动。
+- **给会话起个名字，下次接着聊。** 把任务命名为 `coder` 或 `reviewer`，后续就能按名称追加要求。任务还在跑时，可以用 `send --interrupt` 调整指令。等任务完成或停止后，再执行 `resume_command` 在原生 CLI 里接手。
+- **终端日志不占用主会话的上下文。** 主会话会收到一份简短的报告，编辑任务还会附上改动文件清单。超过 4 KiB 的回复会全文保存在本地。`forkeep` 默认在 Codex 每轮运行时禁用工作区的 MCP 服务，缩短启动时间，也避免无关工具干扰任务。
+
+## 快速开始
+
+**交给 Agent 安装**
+
+把下面这段提示词粘贴到 Claude Code、Codex 或 Antigravity 中。
+
+```text
+Install github.com/QuakeWang/forkeep/cmd/forkeep@main with `go install`,
+ensure Go's bin directory is on PATH, then run `forkeep doctor` and
+`forkeep install-skill` so you can delegate tasks with forkeep.
+```
+
+### 手动安装 CLI
+
+需要 Go `1.22.2+`。请将 Go 的可执行文件目录（通常是 `$(go env GOPATH)/bin`）加入 `PATH`。
+
+```bash
+go install github.com/QuakeWang/forkeep/cmd/forkeep@main
+
+forkeep doctor                      # verify daemon, storage, and installed CLIs
+forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
+```
+
+本地守护进程会按需自动启动。也可以克隆仓库后运行 `go build -o ./bin/forkeep ./cmd/forkeep`，再把仓库里的 `bin` 目录加入 `PATH`。
+
+### 接入 Coding Agent
+
+先预览安装位置，再为 Claude Code、Codex 和 Antigravity 安装 [forkeep Skill](skills/forkeep/SKILL.md)。
+
+```bash
+forkeep install-skill --dry-run
+forkeep install-skill
+```
+
+安装后，在平时的对话里就可以这样说。
+
+- “用 forkeep 让 Codex 在新的 Git worktree 里实现 LRU 缓存。帮我看一下 diff，告诉我哪些测试通过了。”
+- “用 forkeep 请 Antigravity 以只读方式审查我还没提交的改动，重点看看有没有引入回归。”
+
+### 查看进度和接手任务
+
+运行 `forkeep ps --cwd . --open --json` 可以看到每个任务正在做什么。任务完成进入 `dormant`（或通过 `forkeep stop <dispatch_id>` 确认返回 `confirmed=true`）后，`wait` 和 `ps --json` 会提供 `resume_command`，执行它就能在原生 CLI 里接手。以名为 `coder` 的任务为例，还可以查看 diff 和实时日志。
+
+```bash
+forkeep ps --cwd . --open --json              # see active workers, live actions, and resume commands
+forkeep diff --task coder                     # review changes in the isolated worktree
+forkeep logs <dispatch_id> -f                 # stream live events from a running worker
+forkeep close --task coder --cleanup-worktree # after merging changes, close and remove the worktree
+```
+
+<details>
+<summary><b>在终端或脚本中委派任务</b></summary>
+
+给每个任务写一份说明，列出目标、改动范围、约束和验证步骤，传入文件的绝对路径。这个例子里，两个任务都交给 Codex。
+
+```bash
+# Spawn an edit worker in an isolated Git worktree and a read-only reviewer in parallel
+forkeep spawn --agent codex --name coder --reuse --mode edit --worktree new --spec-file /tmp/brief.md --json
+forkeep spawn --agent codex --name reviewer --mode readonly --spec-file /tmp/review.md --json
+
+# If all_settled is false, wait again for the remaining tasks before following up.
+forkeep wait coder reviewer --json
+forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to steer an active run
+```
+
+下面是 `forkeep wait coder --json` 的部分输出。
+
+```json
+{
+  "ok": true,
+  "result": {
+    "all_settled": true,
+    "dispatches": [
+      {
+        "task_name": "coder",
+        "agent_id": "codex",
+        "exec_status": "completed",
+        "work_outcome": "done",
+        "branch_name": "forkeep/task_7b4648d4417d",
+        "resume_command": "cd /Users/you/.forkeep/worktrees/... && codex resume 0195...",
+        "report": {
+          "outcome": "done",
+          "summary": "Implemented LRU cache and added unit tests (go test ./... passed).",
+          "changed_files": ["internal/cache/lru.go", "internal/cache/lru_test.go"]
+        }
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+运行 `forkeep --help` 查看全部子命令，或用 `forkeep guide` 阅读 Agent 使用的任务委派指南。
+
+## 支持的 Coding Agent 和运行环境
+
+`forkeep` 支持 macOS 和 Linux，依赖 Unix domain socket、POSIX 进程组和 `flock`，不支持 Windows。
+
+需要安装 Git（使用 `--worktree new` 需要 Git `2.36+`），并确保 `PATH` 中至少有一个已完成认证的 Coding Agent CLI。通过 `go install` 安装或从源码构建需要 Go `1.22.2+`，无需 CGO。
+
+| Agent ID | Provider CLI | 默认命令 | 说明 |
+| --- | --- | --- | --- |
+| `codex` | OpenAI Codex CLI | `codex` | 需要 `v0.147.0+` 以支持 `--approve-for-me`。每轮默认禁用工作区的 MCP 服务，缩短启动时间并隔离无关工具。 |
+| `agy` | Antigravity CLI | `agy` | 支持无头运行、统计 token 用量和实时跟踪操作。 |
+| `claude` | Claude Code CLI | `claude` | 支持无头运行。 |
+| `cursor` | Cursor CLI | `agent` | 实时查询可用模型，解析 `stream-json` 输出。 |
+
+默认模式是 `readonly`，只读任务始终在当前工作区运行。编辑任务默认使用 `--mode edit --worktree new`。各 CLI 自行执行沙箱策略（`readonly`、`workspace_write`、`full_access`）。`--setup-cmd` 会在本机通过 `sh -c` 执行，请只传入可信命令。
+
+## 配置和命令参考
+
+`forkeep` 默认把本地状态保存在 `~/.forkeep`。可以用 `FORKEEP_HOME` 更改存储目录，用 `FORKEEP_SOCK` 指定 socket 路径。升级 `forkeep` 或修改 `config.json` 后，运行 `forkeep daemon restart && forkeep doctor`。
+
+| 主题（英文） | 内容 |
+| --- | --- |
+| [任务和 Git worktree](docs/reference.md#task-lifecycle-and-delegation) | 基准版本、初始化脚本、并发编辑限制和命名会话 |
+| [任务报告和后续操作](docs/reference.md#waiting-bounded-reports-and-takeover) | 任务结果、报告归档、中途调整指令、从只读审查切换到原地编辑，以及重试限制 |
+| [查看日志](docs/reference.md#inspecting-logs)和[清理任务](docs/reference.md#recovery-and-cleanup) | 实时跟踪事件、停止任务、关闭会话、清理 worktree 和日志 |
+| [本地配置](docs/reference.md#local-state-and-configuration) | 默认配置、可写目录、空闲超时和 Codex MCP 裁剪 |
+
+## 开源协议
+
+Apache License 2.0，详见 [LICENSE](LICENSE)。
+
+如果 `forkeep` 对你有帮助，欢迎点一颗 Star。
