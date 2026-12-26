@@ -137,6 +137,12 @@ func TestResolveRepoRoot(t *testing.T) {
 			t.Errorf("ResolveRepoRoot(%q) = %q, %v, want %q", tc.dir, got, err, want)
 		}
 	}
+	if err := os.Chtimes(filepath.Join(repo, "main.go"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := InspectRepo(ctx, repo); err != nil || info.Dirty {
+		t.Fatalf("inspect after timestamp change: %+v, %v", info, err)
+	}
 	if st, err := os.Stat(index); err != nil || !st.ModTime().Equal(old) {
 		t.Fatalf("index changed: %v, %v", st, err)
 	}
@@ -178,14 +184,21 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 	}
 
 	// Failed setup-cmd must roll back both worktree directory and temporary branch.
-	if _, err := CreateWorktree(ctx, repo, wtBase, "task_bad", "HEAD", "exit 7"); err == nil {
-		t.Fatal("expected failed setup-cmd error")
+	badPath := filepath.Join(filepath.Dir(res.WorktreePath), "task_bad")
+	for _, setup := range []string{"exit 7", "git switch --detach && exit 1"} {
+		if _, err := CreateWorktree(ctx, repo, wtBase, "task_bad", "HEAD", setup); err == nil || !strings.Contains(err.Error(), "setup command failed") {
+			t.Fatalf("setup %q: %v", setup, err)
+		}
+		if _, err := os.Stat(badPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("worktree left after %q: %v", setup, err)
+		}
+		if branches, err := runGitReadOnly(ctx, repo, "branch", "--list", "forkeep/task_bad"); err != nil || branches != "" {
+			t.Fatalf("branch after %q: %q, %v", setup, branches, err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(res.WorktreePath), "task_bad")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected rolled-back worktree dir absent, got %v", err)
-	}
-	if branches, _ := runGit(ctx, repo, "branch", "--list", "forkeep/task_bad"); strings.TrimSpace(branches) != "" {
-		t.Fatalf("expected temp branch removed, got %q", branches)
+	if _, err := CreateWorktree(ctx, repo, wtBase, "task_bad", "HEAD", "git worktree lock . && exit 1"); err == nil ||
+		!strings.Contains(err.Error(), "setup command failed") || !strings.Contains(err.Error(), "worktree_locked") || !strings.Contains(err.Error(), badPath) {
+		t.Fatalf("expected setup and rollback errors with path, got %v", err)
 	}
 
 	// Hide untracked files in git config: SafeRemoveWorktree & RemoveWorktree(!force) must STILL protect untracked files.
@@ -196,7 +209,7 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 	nested := filepath.Join(res.WorktreePath, "nested", "work.txt")
 	_ = os.MkdirAll(filepath.Dir(nested), 0o755)
 	_ = os.WriteFile(nested, []byte("precious\n"), 0o644)
-	if safe, _ := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BaseCommit); safe {
+	if safe, _ := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit); safe {
 		t.Fatal("CanSafeRemoveWorktree must refuse untracked files even when showUntrackedFiles=no")
 	}
 	if err := RemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, false); err == nil {
@@ -210,11 +223,247 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 		t.Fatal("ComputeDelta missed nested untracked file edit")
 	}
 	_ = os.RemoveAll(filepath.Join(res.WorktreePath, "nested"))
-	if safe, reason := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BaseCommit); !safe {
+	if safe, reason := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit); !safe {
 		t.Fatalf("expected clean worktree safe to remove, got %s", reason)
 	}
 	if err := RemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, false); err != nil {
 		t.Fatalf("RemoveWorktree failed: %v", err)
+	}
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := runGit(context.Background(), dir, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustWorktree(t *testing.T, repo, base, id string) WorktreeResult {
+	t.Helper()
+	wt, err := CreateWorktree(context.Background(), repo, base, id, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wt
+}
+
+func checkWorktreeIntact(t *testing.T, wt WorktreeResult, file, want string) {
+	t.Helper()
+	ctx := context.Background()
+	if data, err := os.ReadFile(filepath.Join(wt.WorktreePath, file)); err != nil || string(data) != want {
+		t.Fatalf("%s: %q, %v", file, data, err)
+	}
+	if entry, err := lookupWorktree(ctx, wt.RepoRoot, wt.WorktreePath); err != nil || entry == nil || entry.branch != "refs/heads/"+wt.BranchName {
+		t.Fatalf("registration: %+v, %v", entry, err)
+	}
+	if head, err := resolveCommit(ctx, wt.RepoRoot, wt.BranchName); err != nil || head != wt.BaseCommit {
+		t.Fatalf("branch %s: %q, %v", wt.BranchName, head, err)
+	}
+}
+
+func TestCreateWorktreeGuardsAndRollback(t *testing.T) {
+	ctx := context.Background()
+	repo, base := initTempGitRepo(t), t.TempDir()
+	wt := mustWorktree(t, repo, base, "task_existing")
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "main.go"), []byte("uncommitted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateWorktree(ctx, repo, base, "task_existing", "", ""); err == nil {
+		t.Fatal("accepted duplicate worktree")
+	}
+	checkWorktreeIntact(t, wt, "main.go", "uncommitted")
+
+	mustGit(t, repo, "branch", "--", "forkeep/task_taken", wt.BaseCommit)
+	if _, err := CreateWorktree(ctx, repo, base, "task_taken", "", ""); err == nil {
+		t.Fatal("accepted an existing branch")
+	}
+	if head, err := resolveCommit(ctx, repo, "forkeep/task_taken"); err != nil || head != wt.BaseCommit {
+		t.Fatalf("existing branch changed: %q, %v", head, err)
+	}
+
+	hooks := t.TempDir()
+	mustGit(t, repo, "config", "core.hooksPath", hooks)
+	if err := os.WriteFile(filepath.Join(hooks, "post-checkout"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateWorktree(ctx, repo, base, "task_failed", "", ""); err == nil || !strings.Contains(err.Error(), "git worktree add") {
+		t.Fatalf("expected add failure, got %v", err)
+	}
+	for _, id := range []string{"task_taken", "task_failed"} {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(wt.WorktreePath), id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("leftover directory %s: %v", id, err)
+		}
+	}
+	if strings.Contains(mustGit(t, repo, "worktree", "list", "--porcelain", "-z"), "task_failed") ||
+		mustGit(t, repo, "branch", "--list", "forkeep/task_failed") != "" {
+		t.Fatal("failed add left a registration or branch")
+	}
+}
+
+func TestSetupRollbackRefusesReplacedWorktree(t *testing.T) {
+	repo, base := initTempGitRepo(t), t.TempDir()
+	other := mustWorktree(t, repo, base, "task_other")
+	t.Setenv("OTHER_WT", other.WorktreePath)
+	setup := `src=$PWD && cd .. && git -C "$OTHER_WT" worktree move "$src" "$src.moved" && ln -s "$OTHER_WT" "$src" && exit 1`
+	if _, err := CreateWorktree(context.Background(), repo, base, "task_swap", "", setup); err == nil || !strings.Contains(err.Error(), "worktree replaced") {
+		t.Fatalf("expected refusal to roll back replaced worktree, got %v", err)
+	}
+	checkWorktreeIntact(t, other, "main.go", "package main\n")
+}
+
+func checkRemovalBlocked(t *testing.T, repo, path, branch, reason string) {
+	t.Helper()
+	ctx := context.Background()
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, path, branch, ""); safe || why != reason {
+		t.Fatalf("check %q: %t, %s, want %s", path, safe, why, reason)
+	}
+	if err := RemoveWorktree(ctx, repo, path, branch, true); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("force removal of %q: %v, want %s", path, err, reason)
+	}
+}
+
+func TestWorktreeRemovalIdentity(t *testing.T) {
+	ctx := context.Background()
+	repo, base := initTempGitRepo(t), t.TempDir()
+	a := mustWorktree(t, repo, base, "task_a")
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(a.WorktreePath, alias); err != nil {
+		t.Fatal(err)
+	}
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, alias, a.BranchName, a.BaseCommit); !safe || why != "clean" {
+		t.Fatalf("alias: %t, %s", safe, why)
+	}
+	mustGit(t, repo, "worktree", "lock", "--reason", "keep\nthis", a.WorktreePath)
+	checkRemovalBlocked(t, repo, alias, a.BranchName, "worktree_locked")
+	mustGit(t, repo, "worktree", "unlock", a.WorktreePath)
+	mustGit(t, a.WorktreePath, "switch", "-c", "other")
+	checkRemovalBlocked(t, repo, a.WorktreePath, a.BranchName, "branch_mismatch")
+	mustGit(t, a.WorktreePath, "switch", "--detach")
+	checkRemovalBlocked(t, repo, a.WorktreePath, a.BranchName, "branch_mismatch")
+	checkRemovalBlocked(t, repo, t.TempDir(), a.BranchName, "worktree_not_registered")
+
+	b := mustWorktree(t, repo, base, "task_b")
+	mustGit(t, repo, "worktree", "move", a.WorktreePath, a.WorktreePath+".moved")
+	if err := os.Symlink(b.WorktreePath, a.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.WorktreePath, "untracked"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkRemovalBlocked(t, repo, a.WorktreePath, a.BranchName, "branch_mismatch")
+	checkWorktreeIntact(t, b, "untracked", "keep")
+
+	// Two registrations resolving to the same directory are ambiguous.
+	if err := os.Rename(b.WorktreePath, b.WorktreePath+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, b.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, b.WorktreePath, b.BranchName, b.BaseCommit); safe || why != "worktree_lookup_failed" {
+		t.Fatalf("ambiguous registration: %t, %s", safe, why)
+	}
+}
+
+func TestMissingWorktreeDoesNotPrune(t *testing.T) {
+	ctx := context.Background()
+	repo, base := initTempGitRepo(t), t.TempDir()
+	other := mustWorktree(t, repo, base, "task_other")
+	wt := mustWorktree(t, repo, base, "task_missing")
+	mustGit(t, repo, "worktree", "lock", wt.WorktreePath)
+	for _, path := range []string{other.WorktreePath, wt.WorktreePath} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRemovalBlocked(t, repo, wt.WorktreePath, wt.BranchName, "worktree_locked")
+	mustGit(t, repo, "worktree", "unlock", wt.WorktreePath)
+	checkRemovalBlocked(t, repo, wt.WorktreePath, other.BranchName, "branch_mismatch")
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit); !safe || why != "already_missing" {
+		t.Fatalf("stale registration: %t, %s", safe, why)
+	}
+	if err := RemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, false); err != nil {
+		t.Fatal(err)
+	}
+	invalid := filepath.Join(repo, "main.go", "child")
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, invalid, "", ""); safe || why != "worktree_stat_failed" {
+		t.Fatalf("stat failure: %t, %s", safe, why)
+	}
+	if err := RemoveWorktree(ctx, repo, invalid, "", true); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("expected stat error, got %v", err)
+	}
+	out := mustGit(t, repo, "worktree", "list", "--porcelain", "-z")
+	if !strings.Contains(out, other.WorktreePath) || strings.Contains(out, wt.WorktreePath) || mustGit(t, repo, "branch", "--list", wt.BranchName) != "" {
+		t.Fatalf("unexpected cleanup: %q", out)
+	}
+	mustGit(t, repo, "init", other.WorktreePath)
+	if err := RemoveWorktree(ctx, repo, other.WorktreePath, "", true); err == nil {
+		t.Fatal("force removed a replacement checkout")
+	}
+}
+
+func TestDirtySubmodule(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	mustGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", initTempGitRepo(t), "dep")
+	mustGit(t, repo, "commit", "-m", "add submodule")
+	mustGit(t, repo, "config", "submodule.dep.ignore", "all")
+	wt := mustWorktree(t, repo, t.TempDir(), "task_sub")
+	mustGit(t, wt.WorktreePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "dep", "main.go"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := InspectRepo(ctx, wt.WorktreePath); err != nil || !info.Dirty {
+		t.Fatalf("InspectRepo missed submodule: %+v, %v", info, err)
+	}
+	if snap := Snapshot(ctx, wt.WorktreePath); len(snap.ChangedFiles) != 1 || snap.ChangedFiles[0] != "dep" {
+		t.Fatalf("Snapshot missed submodule: %+v", snap)
+	}
+	if safe, why := CanSafeRemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit); safe || why != "uncommitted_changes" {
+		t.Fatalf("dirty submodule: %t, %s", safe, why)
+	}
+	for _, statOnly := range []bool{true, false} {
+		diff, err := Diff(ctx, wt.WorktreePath, wt.BaseCommit, statOnly)
+		if err != nil || len(diff.ChangedFiles) != 1 || diff.ChangedFiles[0] != "dep" ||
+			!strings.Contains(diff.DiffStat, "dep") || (!statOnly && !strings.Contains(diff.Patch, "-dirty")) {
+			t.Errorf("Diff(statOnly=%t) missed submodule: %+v, %v", statOnly, diff, err)
+		}
+	}
+}
+
+func TestDiffBoundedTrackedPatch(t *testing.T) {
+	repo := initTempGitRepo(t)
+	chunk := []byte(strings.Repeat("large change\n", 6000))
+	var preview patchPreview
+	for i := 0; i < 2; i++ {
+		if n, err := preview.Write(chunk); err != nil || n != len(chunk) || preview.buf.Len() != maxDiffBytes+1 {
+			t.Fatalf("preview write: n=%d buffered=%d err=%v", n, preview.buf.Len(), err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), chunk, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := Diff(context.Background(), repo, "HEAD", false)
+	const suffix = "\n... [diff truncated at 64 KiB] ..."
+	if err != nil || !diff.Truncated || len(diff.Patch) != maxDiffBytes+len(suffix) ||
+		!strings.HasSuffix(diff.Patch, suffix) || !strings.Contains(diff.Patch, "+large change") {
+		t.Fatalf("tracked preview: len=%d truncated=%t err=%v", len(diff.Patch), diff.Truncated, err)
+	}
+}
+
+func TestRejectInvalidBaseRef(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	for _, ref := range []string{"--help", "HEAD^{tree}"} {
+		const verify = "rev-parse --verify --end-of-options"
+		if _, err := CreateWorktree(ctx, repo, t.TempDir(), "task_bad", ref, ""); err == nil || !strings.Contains(err.Error(), verify) {
+			t.Errorf("CreateWorktree(%q): expected verification failure, got %v", ref, err)
+		}
+		if _, err := Diff(ctx, repo, ref, false); err == nil || !strings.Contains(err.Error(), verify) {
+			t.Errorf("Diff(%q): expected verification failure, got %v", ref, err)
+		}
 	}
 }
 

@@ -25,7 +25,10 @@ const (
 	maxDiffBytes     = 64 << 10
 )
 
-var ErrNotGitRepo = errors.New("workspace is not a git repository")
+var (
+	ErrNotGitRepo         = errors.New("workspace is not a git repository")
+	ErrBranchDeleteFailed = errors.New("worktree removed but branch deletion failed")
+)
 
 // AbsPath converts p to an absolute path without lexically collapsing ".." or following symlinks.
 func AbsPath(p string) (string, error) {
@@ -165,10 +168,37 @@ type RepoInfo struct {
 }
 
 type WorktreeResult struct {
+	RepoRoot     string
 	WorktreePath string
 	BranchName   string
 	BaseCommit   string
 	Warnings     []string
+	createdInfo  os.FileInfo
+}
+
+// Rollback allows setup to change HEAD but never to substitute another directory.
+func (w WorktreeResult) Rollback(ctx context.Context) error {
+	entry, err := lookupWorktree(ctx, w.RepoRoot, w.WorktreePath)
+	if err != nil {
+		return err
+	}
+	cur, statErr := os.Lstat(w.WorktreePath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	if cur != nil && !os.SameFile(w.createdInfo, cur) {
+		return fmt.Errorf("worktree replaced: %s", w.WorktreePath)
+	}
+	if entry != nil {
+		err = RemoveWorktree(ctx, w.RepoRoot, w.WorktreePath, "", true)
+	} else if cur != nil {
+		// Git can fail before registering the reserved directory.
+		err = os.RemoveAll(w.WorktreePath)
+	}
+	if err != nil {
+		return err
+	}
+	return deleteWorktreeBranch(ctx, w.RepoRoot, w.BranchName, true)
 }
 
 type SnapshotInfo struct {
@@ -213,19 +243,26 @@ func cleanGitTopLevel(out, fallback string) string {
 	return root
 }
 
+func resolveCommit(ctx context.Context, dir, ref string) (string, error) {
+	out, err := runGitReadOnly(ctx, dir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	return strings.TrimSpace(out), err
+}
+
 func InspectRepo(ctx context.Context, dir string) (RepoInfo, error) {
 	abs, err := CanonicalPath(dir)
 	if err != nil {
 		return RepoInfo{}, err
 	}
-	out, err := runGit(ctx, abs, "rev-parse", "--show-toplevel")
+	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
 	root := cleanGitTopLevel(out, "")
 	if err != nil || root == "" {
 		return RepoInfo{IsGit: false, RepoRoot: abs}, nil
 	}
-	head, _ := runGit(ctx, root, "rev-parse", "HEAD")
-	head = strings.TrimSpace(head)
-	status, _ := runGit(ctx, abs, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-uall")
+	head, _ := resolveCommit(ctx, root, "HEAD")
+	status, err := runGitReadOnly(ctx, abs, "status", "--porcelain", "-uall", "--ignore-submodules=none")
+	if err != nil {
+		return RepoInfo{}, err
+	}
 	return RepoInfo{
 		IsGit:    true,
 		RepoRoot: root,
@@ -252,37 +289,61 @@ func CreateWorktree(
 	if baseRef == "" {
 		baseRef = "HEAD"
 	}
-	baseCommit, err := runGit(ctx, info.RepoRoot, "rev-parse", baseRef)
+	baseCommit, err := resolveCommit(ctx, info.RepoRoot, baseRef)
 	if err != nil {
 		return WorktreeResult{}, fmt.Errorf("resolve base ref %q: %w", baseRef, err)
 	}
-	baseCommit = strings.TrimSpace(baseCommit)
 
 	repoHash := shortHash(info.RepoRoot)
 	wtDir := filepath.Join(worktreesBaseDir, repoHash, taskID)
+	branch := "forkeep/" + taskID
+	if entry, err := lookupWorktree(ctx, info.RepoRoot, wtDir); err != nil {
+		return WorktreeResult{}, fmt.Errorf("cannot inspect worktrees (--worktree new requires Git 2.36+): %w", err)
+	} else if entry != nil {
+		return WorktreeResult{}, fmt.Errorf("worktree already registered: %s", wtDir)
+	}
 	if err := os.MkdirAll(filepath.Dir(wtDir), 0o700); err != nil {
 		return WorktreeResult{}, err
 	}
-	branch := "forkeep/" + taskID
-	if _, err := runGit(ctx, info.RepoRoot, "worktree", "add", "-b", branch, wtDir, baseCommit); err != nil {
-		if _, statErr := os.Stat(wtDir); statErr == nil || ctx.Err() != nil {
-			_ = RemoveWorktree(context.Background(), info.RepoRoot, wtDir, branch, true)
+	// Reserve the path so a failed add cannot roll back a concurrent creator's directory.
+	if err := os.Mkdir(wtDir, 0o700); err != nil {
+		return WorktreeResult{}, err
+	}
+	createdInfo, statErr := os.Lstat(wtDir)
+	if statErr != nil {
+		return WorktreeResult{}, fmt.Errorf("inspect created worktree: %w", statErr)
+	}
+	if _, err := runGit(ctx, info.RepoRoot, "branch", "--", branch, baseCommit); err != nil {
+		if cur, statErr := os.Lstat(wtDir); statErr == nil && os.SameFile(createdInfo, cur) {
+			err = errors.Join(err, os.Remove(wtDir))
 		}
-		return WorktreeResult{}, fmt.Errorf("git worktree add: %w", err)
+		return WorktreeResult{}, err
+	}
+	wt := WorktreeResult{
+		RepoRoot: info.RepoRoot, WorktreePath: wtDir, BranchName: branch,
+		BaseCommit: baseCommit, createdInfo: createdInfo,
+	}
+	rollback := func(cause error) error {
+		if err := wt.Rollback(context.Background()); err != nil {
+			return fmt.Errorf("%w (rollback failed for %s: %w)", cause, wt.WorktreePath, err)
+		}
+		return cause
+	}
+	if _, err := runGit(ctx, info.RepoRoot, "worktree", "add", "--", wtDir, branch); err != nil {
+		return WorktreeResult{}, rollback(fmt.Errorf("git worktree add: %w", err))
 	}
 	if canonicalWT, cerr := CanonicalPath(wtDir); cerr == nil {
-		wtDir = canonicalWT
+		wt.WorktreePath = canonicalWT
 	}
 	if ctx.Err() != nil {
-		_ = RemoveWorktree(context.Background(), info.RepoRoot, wtDir, branch, true)
-		return WorktreeResult{}, ctx.Err()
+		return WorktreeResult{}, rollback(ctx.Err())
 	}
 
 	if cmdStr := strings.TrimSpace(setupCmd); cmdStr != "" {
 		setupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(setupCtx, "sh", "-c", cmdStr)
-		cmd.Dir = wtDir
+		cmd.Dir = wt.WorktreePath
 		cmd.Env = SanitizeGitEnv(os.Environ())
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
@@ -293,35 +354,26 @@ func CreateWorktree(
 		}
 		cmd.WaitDelay = time.Second
 		if out, err := cmd.CombinedOutput(); err != nil {
-			_ = RemoveWorktree(context.Background(), info.RepoRoot, wtDir, branch, true)
 			msg := strings.TrimSpace(string(out))
 			if len(msg) > 512 {
 				msg = msg[:512] + "..."
 			}
 			if msg != "" {
-				return WorktreeResult{}, fmt.Errorf("setup command failed: %w (%s)", err, msg)
+				msg = " (" + msg + ")"
 			}
-			return WorktreeResult{}, fmt.Errorf("setup command failed: %w", err)
+			return WorktreeResult{}, rollback(fmt.Errorf("setup command failed: %w%s", err, msg))
 		}
 	}
 
-	var warnings []string
 	if info.Dirty {
-		warnings = append(warnings, "source_worktree_dirty: uncommitted changes in main checkout are not included in new worktree")
+		wt.Warnings = append(wt.Warnings, "source_worktree_dirty: uncommitted changes in main checkout are not included in new worktree")
 	}
-
-	return WorktreeResult{
-		WorktreePath: wtDir,
-		BranchName:   branch,
-		BaseCommit:   baseCommit,
-		Warnings:     warnings,
-	}, nil
+	return wt, nil
 }
 
 func Snapshot(ctx context.Context, dir string) SnapshotInfo {
-	head, _ := runGit(ctx, dir, "rev-parse", "HEAD")
-	head = strings.TrimSpace(head)
-	status, err := runGit(ctx, dir, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "-uall")
+	head, _ := resolveCommit(ctx, dir, "HEAD")
+	status, err := runGitReadOnly(ctx, dir, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
 	if err != nil {
 		return SnapshotInfo{HeadSHA: head}
 	}
@@ -432,18 +484,22 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 	}
 	ref := baseCommit
 	if ref == "" {
-		if info.HeadSHA != "" {
-			ref = "HEAD"
-		} else {
+		ref = info.HeadSHA
+		if ref == "" {
 			ref = EmptyTreeSHA(ctx, info.RepoRoot)
+		}
+	} else if !IsEmptyTreeSHA(ref) {
+		ref, err = resolveCommit(ctx, info.RepoRoot, ref)
+		if err != nil {
+			return DiffResult{}, fmt.Errorf("resolve base ref %q: %w", baseCommit, err)
 		}
 	}
 	snap := Snapshot(ctx, info.RepoRoot)
 	// Combine tracked diff against baseCommit (or empty tree on unborn HEAD) with any untracked files.
 	diffArgs := func(extra ...string) []string {
-		return append(append([]string{"-c", "core.quotePath=false", "diff"}, extra...), ref)
+		return append(append([]string{"-c", "core.quotePath=false", "diff", "--ignore-submodules=none"}, extra...), ref, "--")
 	}
-	nameOut, err := runGit(ctx, info.RepoRoot, diffArgs("--name-only", "-z")...)
+	nameOut, err := runGitReadOnly(ctx, info.RepoRoot, diffArgs("--name-only", "-z")...)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -464,7 +520,7 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 	}
 	sort.Strings(files)
 
-	statOut, err := runGit(ctx, info.RepoRoot, diffArgs("--stat")...)
+	statOut, err := runGitReadOnly(ctx, info.RepoRoot, diffArgs("--stat")...)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -487,7 +543,10 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 	if statOnly {
 		return res, nil
 	}
-	patchOut, _ := runGit(ctx, info.RepoRoot, diffArgs()...)
+	patchOut, err := readGitPatch(ctx, info.RepoRoot, false, diffArgs()...)
+	if err != nil {
+		return DiffResult{}, err
+	}
 	res.Patch, res.Truncated = buildFullPatch(ctx, info.RepoRoot, patchOut, untracked)
 	return res, nil
 }
@@ -536,7 +595,7 @@ func buildFullPatch(ctx context.Context, repoRoot, trackedPatch string, untracke
 			if arg == "-" {
 				arg = "./-"
 			}
-			if out, err := runGitAllowExit1(ctx, repoRoot, "-c", "core.quotePath=false", "diff", "--no-index", "--", "/dev/null", arg); err == nil && out != "" {
+			if out, err := readGitPatch(ctx, repoRoot, true, "-c", "core.quotePath=false", "diff", "--no-index", "--", "/dev/null", arg); err == nil && out != "" {
 				b.WriteString(out)
 			}
 		}
@@ -558,58 +617,193 @@ func truncateUTF8(s string, limit int) string {
 	return s[:cut]
 }
 
+type worktreeEntry struct {
+	path   string
+	branch string
+	locked bool
+}
+
+func lookupWorktree(ctx context.Context, repoRoot, worktreePath string) (*worktreeEntry, error) {
+	path, err := CanonicalPath(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	out, err := runGitReadOnly(ctx, repoRoot, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var entry *worktreeEntry
+	for _, record := range strings.Split(out, "\x00\x00") {
+		first, fields, _ := strings.Cut(record, "\x00")
+		name, ok := strings.CutPrefix(first, "worktree ")
+		if !ok {
+			continue
+		}
+		if registered, err := CanonicalPath(name); err != nil || registered != path {
+			continue
+		}
+		// A replacement symlink can make two registrations resolve to the same path.
+		if entry != nil {
+			return nil, fmt.Errorf("ambiguous worktree registration: %s", path)
+		}
+		entry = &worktreeEntry{path: path}
+		for _, field := range strings.Split(fields, "\x00") {
+			key, value, _ := strings.Cut(field, " ")
+			switch key {
+			case "branch":
+				entry.branch = value
+			case "locked":
+				entry.locked = true
+			}
+		}
+	}
+	return entry, nil
+}
+
+func HasPendingWorktreeCleanup(ctx context.Context, repoRoot, worktreePath, branchName string) (bool, error) {
+	if _, err := os.Stat(repoRoot); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	entry, err := lookupWorktree(ctx, repoRoot, worktreePath)
+	if err != nil || entry != nil || branchName == "" {
+		return entry != nil, err
+	}
+	return branchExists(ctx, repoRoot, branchName)
+}
+
+func worktreeRemovalBlock(entry *worktreeEntry, branchName string, missing bool) string {
+	if entry == nil {
+		if missing {
+			return ""
+		}
+		return "worktree_not_registered"
+	}
+	if entry.locked {
+		return "worktree_locked"
+	}
+	if branchName != "" && entry.branch != "refs/heads/"+branchName {
+		return "branch_mismatch"
+	}
+	return ""
+}
+
 // CanSafeRemoveWorktree verifies no uncommitted files and no unmerged commits would be lost.
-func CanSafeRemoveWorktree(ctx context.Context, repoRoot, worktreePath, baseCommit string) (bool, string) {
-	if _, err := os.Stat(worktreePath); errors.Is(err, os.ErrNotExist) {
+func CanSafeRemoveWorktree(ctx context.Context, repoRoot, worktreePath, branchName, baseCommit string) (bool, string) {
+	_, err := os.Stat(worktreePath)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return false, "worktree_stat_failed"
+	}
+	entry, err := lookupWorktree(ctx, repoRoot, worktreePath)
+	if err != nil {
+		return false, "worktree_lookup_failed"
+	}
+	if reason := worktreeRemovalBlock(entry, branchName, missing); reason != "" {
+		return false, reason
+	}
+	if missing {
+		// Git branch -d may check the upstream instead of the source checkout.
+		if branchName != "" {
+			exists, err := branchExists(ctx, repoRoot, branchName)
+			if err != nil {
+				return false, "commit_history_unverifiable"
+			}
+			if exists {
+				if reason := unmergedCommitsReason(ctx, repoRoot, repoRoot, "refs/heads/"+branchName, baseCommit); reason != "" {
+					return false, reason
+				}
+			}
+		}
 		return true, "already_missing"
 	}
-	status, err := runGit(ctx, worktreePath, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-uall")
+	status, err := runGitReadOnly(ctx, entry.path, "status", "--porcelain", "-uall", "--ignore-submodules=none")
 	if err != nil {
 		return false, "git_status_unverifiable"
 	}
 	if strings.TrimSpace(status) != "" {
 		return false, "uncommitted_changes"
 	}
-	// Check if worktree HEAD has commits not reachable from main repo HEAD or baseCommit.
-	target := baseCommit
-	if mainHead, err := runGit(ctx, repoRoot, "rev-parse", "HEAD"); err == nil && strings.TrimSpace(mainHead) != "" {
-		target = strings.TrimSpace(mainHead)
-	}
-	if target != "" {
-		ahead, err := runGit(ctx, worktreePath, "rev-list", "--count", target+"..HEAD")
-		if err != nil {
-			return false, "commit_history_unverifiable"
-		}
-		if n, _ := strconv.Atoi(strings.TrimSpace(ahead)); n > 0 {
-			return false, fmt.Sprintf("unmerged_commits(%d)", n)
-		}
+	if reason := unmergedCommitsReason(ctx, entry.path, repoRoot, "HEAD", baseCommit); reason != "" {
+		return false, reason
 	}
 	return true, "clean"
 }
 
+func unmergedCommitsReason(ctx context.Context, gitDir, repoRoot, headRef, baseCommit string) string {
+	target, err := resolveCommit(ctx, repoRoot, "HEAD")
+	if err != nil && baseCommit != "" {
+		target, err = resolveCommit(ctx, gitDir, baseCommit)
+	}
+	if err != nil {
+		return "commit_history_unverifiable"
+	}
+	head, err := resolveCommit(ctx, gitDir, headRef)
+	if err != nil {
+		return "commit_history_unverifiable"
+	}
+	ahead, err := runGitReadOnly(ctx, gitDir, "rev-list", "--count", target+".."+head, "--")
+	if err != nil {
+		return "commit_history_unverifiable"
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(ahead))
+	if err != nil {
+		return "commit_history_unverifiable"
+	}
+	if n > 0 {
+		return fmt.Sprintf("unmerged_commits(%d)", n)
+	}
+	return ""
+}
+
 func RemoveWorktree(ctx context.Context, repoRoot, worktreePath, branchName string, force bool) error {
-	var args []string
-	if !force {
-		args = append(args, "-c", "status.showUntrackedFiles=all")
+	_, err := os.Stat(worktreePath)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return err
 	}
-	args = append(args, "worktree", "remove")
-	if force {
-		args = append(args, "--force")
+	entry, err := lookupWorktree(ctx, repoRoot, worktreePath)
+	if err != nil {
+		return err
 	}
-	args = append(args, worktreePath)
-	if _, err := os.Stat(worktreePath); err == nil {
+	if reason := worktreeRemovalBlock(entry, branchName, missing); reason != "" {
+		return fmt.Errorf("%s: %s", reason, worktreePath)
+	}
+	if entry != nil {
+		args := []string{"-c", "status.showUntrackedFiles=all", "worktree", "remove"}
+		if force {
+			args = append(args, "--force")
+		}
+		args = append(args, "--", entry.path)
 		if _, err := runGit(ctx, repoRoot, args...); err != nil {
 			return err
 		}
-	} else {
-		_, _ = runGit(ctx, repoRoot, "worktree", "prune")
 	}
-	if branchName != "" {
-		delFlag := "-d"
-		if force {
-			delFlag = "-D"
+	if branchName == "" {
+		return nil
+	}
+	return deleteWorktreeBranch(ctx, repoRoot, branchName, force)
+}
+
+func branchExists(ctx context.Context, repoRoot, branchName string) (bool, error) {
+	_, err := runGitReadOnly(ctx, repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branchName)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func deleteWorktreeBranch(ctx context.Context, repoRoot, branchName string, force bool) error {
+	delFlag := "-d"
+	if force {
+		delFlag = "-D"
+	}
+	if _, err := runGit(ctx, repoRoot, "branch", delFlag, "--", branchName); err != nil {
+		if exists, checkErr := branchExists(ctx, repoRoot, branchName); checkErr != nil || exists {
+			return fmt.Errorf("%w: %w", ErrBranchDeleteFailed, err)
 		}
-		_, _ = runGit(ctx, repoRoot, "branch", delFlag, branchName)
 	}
 	return nil
 }
@@ -620,7 +814,7 @@ const (
 )
 
 func EmptyTreeSHA(ctx context.Context, dir string) string {
-	if out, err := runGit(ctx, dir, "hash-object", "-t", "tree", "/dev/null"); err == nil {
+	if out, err := runGitReadOnly(ctx, dir, "hash-object", "-t", "tree", "/dev/null"); err == nil {
 		if sha := strings.TrimSpace(out); sha != "" {
 			return sha
 		}
@@ -650,45 +844,63 @@ func SanitizeGitEnv(env []string) []string {
 }
 
 func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	env := slices.DeleteFunc(SanitizeGitEnv(os.Environ()), func(kv string) bool {
-		return strings.HasPrefix(kv, "GIT_OPTIONAL_LOCKS=")
-	})
-	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
-	out, err := cmd.Output()
-	return string(out), err
+	var out strings.Builder
+	if err := execGit(ctx, dir, true, false, &out, args...); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGitCmd(ctx, dir, false, args...)
+	var out strings.Builder
+	if err := execGit(ctx, dir, false, false, &out, args...); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }
 
-func runGitAllowExit1(ctx context.Context, dir string, args ...string) (string, error) {
-	return runGitCmd(ctx, dir, true, args...)
+type patchPreview struct {
+	buf strings.Builder
 }
 
-func runGitCmd(ctx context.Context, dir string, allowExit1 bool, args ...string) (string, error) {
+func (p *patchPreview) Write(data []byte) (int, error) {
+	// Drain the entire pipe so Git can report errors after the preview limit.
+	p.buf.Write(data[:min(len(data), maxDiffBytes+1-p.buf.Len())])
+	return len(data), nil
+}
+
+func readGitPatch(ctx context.Context, dir string, allowExit1 bool, args ...string) (string, error) {
+	var out patchPreview
+	if err := execGit(ctx, dir, true, allowExit1, &out, args...); err != nil {
+		return "", err
+	}
+	return out.buf.String(), nil
+}
+
+func execGit(ctx context.Context, dir string, readOnly, allowExit1 bool, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = SanitizeGitEnv(os.Environ())
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	if readOnly {
+		cmd.Env = slices.DeleteFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "GIT_OPTIONAL_LOCKS=") })
+		cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
+	}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if allowExit1 {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && stderr.Len() == 0 {
-				return stdout.String(), nil
+				return nil
 			}
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 		}
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return stdout.String(), nil
+	return nil
 }
 
 func shortHash(s string) string {

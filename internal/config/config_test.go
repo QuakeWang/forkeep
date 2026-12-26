@@ -51,6 +51,26 @@ func TestIdleTimeoutConfig(t *testing.T) {
 	}
 }
 
+func TestWorktreeTTLConfig(t *testing.T) {
+	_, p := configFixture(t)
+	for _, raw := range []string{`{"worktree_ttl_hours": null}`, `{"WORKTREE_TTL_HOURS": null}`} {
+		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != "worktree_ttl_hours cannot be null" {
+			t.Errorf("%s: expected null TTL error, got %v", raw, err)
+		}
+	}
+	for _, hours := range []int{1, 87600} {
+		cfg, err := loadJSON(t, p, fmt.Sprintf(`{"worktree_ttl_hours":%d}`, hours))
+		if err != nil || cfg.WorktreeTTLHours != hours {
+			t.Errorf("TTL %d: got %d, %v", hours, cfg.WorktreeTTLHours, err)
+		}
+	}
+	for _, hours := range []int{-1, 0, 87601, 3000000} {
+		if _, err := loadJSON(t, p, fmt.Sprintf(`{"worktree_ttl_hours":%d}`, hours)); err == nil {
+			t.Errorf("accepted TTL %d", hours)
+		}
+	}
+}
+
 func TestLoadConfig(t *testing.T) {
 	home, p := configFixture(t)
 	if cfg, err := Load(p); err != nil || !reflect.DeepEqual(cfg, DefaultConfig()) || !cfg.CodexDisableMCP() {

@@ -446,7 +446,7 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 		return nil
 	}
 	eng, repo, brief := setupEngineTest(t, drv)
-	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
+	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "git switch --detach"})
 	if _, statErr := os.Stat(worktree); !isErrorCode(err, "launch_prepare_failed") || worktree == "" || !os.IsNotExist(statErr) {
 		t.Fatalf("worktree %q: prepare=%v stat=%v", worktree, err, statErr)
 	}
@@ -469,6 +469,39 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	}
 }
 
+func TestSpawnRollbackPreservesActiveWorktree(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		code       string
+		prepareErr error
+	}{{"launch_prepare_failed", os.ErrInvalid}, {"workspace_busy", nil}} {
+		t.Run(tc.code, func(t *testing.T) {
+			drv := &preparingDriver{fakeDriver: fakeDriver{id: "creator"}}
+			writer := fakeDriver{id: "writer", script: `cat >/dev/null; echo keep > work.txt; echo '{"type":"session","id":"active"}'; exec sleep 30`}
+			eng, repo, brief := setupEngineTest(t, drv, writer)
+			var file string
+			drv.prepare = func(spec driver.LaunchSpec) error {
+				sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: writer.ID(), Mode: protocol.ModeEdit,
+					Worktree: protocol.PlacementCurrent, Cwd: spec.WorkDir, SpecFile: brief})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _, _ = eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID}) })
+				waitBound(t, eng, sp.TaskID)
+				file = filepath.Join(spec.WorkDir, "work.txt")
+				return tc.prepareErr
+			}
+			_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
+			if !isErrorCode(err, tc.code) {
+				t.Fatalf("creator: %v", err)
+			}
+			if data, err := os.ReadFile(file); err != nil || string(data) != "keep\n" {
+				t.Fatalf("active writer's file: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -483,7 +516,8 @@ func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	eng, repo, brief := setupEngineTest(t, &drv)
 	cache := t.TempDir()
 	eng.cfg.WritableDirs = []string{cache}
-	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree}
+	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit,
+		Worktree: protocol.PlacementNewWorktree, SetupCmd: "git switch --detach"}
 	eng.lifecycle.Lock()
 	go func() {
 		_, err := eng.Spawn(context.Background(), req)
@@ -1488,6 +1522,181 @@ func TestRepoRootCancellationAndDeletedWorkspace(t *testing.T) {
 		if got, err := readBriefFile(p, "--spec-file"); err != nil || string(got) != "spaced" {
 			t.Fatalf("readBriefFile(%q) = %q, %v; want spaced", p, got, err)
 		}
+	}
+}
+
+func TestWorktreeGCTTL(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := setupEngineTest(t)
+	if _, err := eng.GC(ctx, protocol.GCRequest{MaxAgeHr: -1}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("negative override: %v", err)
+	}
+	eng.cfg.WorktreeTTLHours = 3000000
+	if _, err := eng.GC(ctx, protocol.GCRequest{}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("invalid default TTL: %v", err)
+	}
+}
+
+func setupWorktreeGC(t *testing.T, status protocol.TaskStatus) (*Engine, protocol.Task) {
+	t.Helper()
+	eng, repo, _ := setupEngineTest(t)
+	wt, err := workspace.CreateWorktree(context.Background(), repo, eng.paths.WorktreesDir, "task_gc", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := protocol.Task{ID: "task_gc", RepoRoot: repo, WorktreePath: wt.WorktreePath, BranchName: wt.BranchName,
+		BaseCommit: wt.BaseCommit, Placement: protocol.PlacementNewWorktree, Status: status, UpdatedAt: 1}
+	d := protocol.Dispatch{ID: "disp_gc", TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+	if err := eng.store.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	return eng, task
+}
+
+func TestCloseTaskWorktreeBlocked(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	for _, tc := range []struct{ command, reason string }{
+		{"git worktree lock .", "worktree_locked"},
+		{"git worktree unlock . && git switch --detach", "branch_mismatch"},
+	} {
+		cmd := exec.Command("sh", "-c", tc.command)
+		cmd.Dir = task.WorktreePath
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v, %s", tc.command, err, out)
+		}
+		for _, discard := range []bool{false, true} {
+			_, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: task.ID, CleanupWorktree: true, DiscardChanges: discard})
+			body, ok := err.(*protocol.ErrorBody)
+			if !ok || body.Code != "worktree_cleanup_blocked" || !strings.Contains(body.Message, tc.reason) ||
+				len(body.NextSteps) == 0 || strings.Contains(strings.Join(body.NextSteps, " "), "--discard-changes") {
+				t.Errorf("close %s discard=%t: %+v", tc.reason, discard, body)
+			}
+		}
+	}
+}
+
+func TestWorktreeGCClosedTaskMissingRepo(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
+	if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		if res, err := eng.GC(ctx, protocol.GCRequest{DryRun: dry}); err != nil || len(res.Items) != 0 {
+			t.Errorf("missing repo dry_run=%t: %+v, %v", dry, res, err)
+		}
+	}
+
+	// A regular file in the path must surface ENOTDIR even for a closed task.
+	if err := os.Symlink(filepath.Join(eng.paths.DBPath, "repo"), task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.GC(ctx, protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "retained_dirty" ||
+		!strings.HasPrefix(res.Items[0].Reason, "worktree_lookup_failed") || !strings.Contains(res.Items[0].Reason, syscall.ENOTDIR.Error()) {
+		t.Fatalf("invalid repo path: %+v, %v", res, err)
+	}
+}
+
+func TestWorktreeGCMissingDirWithUnmergedBranch(t *testing.T) {
+	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = task.RepoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("-C", task.WorktreePath, "commit", "--allow-empty", "-m", "unmerged task commit")
+	git("branch", "upstream", task.BranchName)
+	git("branch", "--set-upstream-to=upstream", task.BranchName)
+	ref := "refs/heads/" + task.BranchName
+	head := git("rev-parse", "--verify", ref)
+	if err := os.RemoveAll(task.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		res, err := eng.GC(context.Background(), protocol.GCRequest{DryRun: dry})
+		if err != nil || len(res.Items) != 1 || res.Items[0].Action != "retained_dirty" || res.Items[0].Reason != "unmerged_commits(1)" {
+			t.Errorf("GC dry_run=%t: %+v, %v", dry, res, err)
+		}
+		if got := git("rev-parse", "--verify", ref); got != head {
+			t.Fatalf("GC dry_run=%t moved %s from %s to %s", dry, ref, head, got)
+		}
+	}
+}
+
+func TestWorktreeGCBranchDeleteFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []protocol.TaskStatus{protocol.TaskDormant, protocol.TaskClosed} {
+		t.Run(string(status), func(t *testing.T) {
+			eng, task := setupWorktreeGC(t, status)
+			lock := filepath.Join(task.RepoRoot, ".git", "refs", "heads", task.BranchName+".lock")
+			if err := os.WriteFile(lock, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := eng.GC(ctx, protocol.GCRequest{})
+			if err != nil || len(res.Items) != 1 || res.Items[0].Action != "partial_cleanup" || !strings.Contains(res.Items[0].Reason, task.BranchName) {
+				t.Fatalf("expected partial cleanup: %+v, %v", res, err)
+			}
+			if err := os.Remove(lock); err != nil {
+				t.Fatal(err)
+			}
+			checkWorktreeGCRetry(t, eng, task)
+		})
+	}
+}
+
+func TestWorktreeGCStatusFailure(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	db, err := sql.Open("sqlite", eng.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_close BEFORE UPDATE OF status ON tasks
+		BEGIN SELECT RAISE(ABORT, 'close failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GC(ctx, protocol.GCRequest{}); !isErrorCode(err, "store_error") ||
+		!strings.Contains(err.Error(), task.ID) || !strings.Contains(err.Error(), "close failed") {
+		t.Fatalf("expected task status failure: %v", err)
+	}
+	if _, err := db.Exec("DROP TRIGGER fail_close"); err != nil {
+		t.Fatal(err)
+	}
+	checkWorktreeGCRetry(t, eng, task)
+}
+
+func checkWorktreeGCRetry(t *testing.T, eng *Engine, task protocol.Task) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := os.Stat(task.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree still present: %v", err)
+	}
+	if got, err := eng.store.GetTask(ctx, task.ID); err != nil || got.Status != task.Status {
+		t.Fatalf("expected %s task: %+v, %v", task.Status, got, err)
+	}
+	if res, err := eng.GC(ctx, protocol.GCRequest{}); err != nil || len(res.Items) != 1 || res.Items[0].Action != "removed" {
+		t.Fatalf("retry: %+v, %v", res, err)
+	}
+	if out, err := exec.Command("git", "-C", task.RepoRoot, "branch", "--list", task.BranchName).Output(); err != nil || len(out) != 0 {
+		t.Fatalf("branch after retry: %q, %v", out, err)
+	}
+	if got, err := eng.store.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed {
+		t.Fatalf("retry did not close task: %+v, %v", got, err)
+	}
+	setTaskUpdatedAt(t, eng, task.ID, 1)
+	if res, err := eng.GC(ctx, protocol.GCRequest{}); err != nil || len(res.Items) != 0 {
+		t.Fatalf("fully cleaned task: %+v, %v", res, err)
 	}
 }
 

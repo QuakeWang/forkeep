@@ -124,6 +124,14 @@ func ValidateIdleTimeoutSec(sec int) error {
 	return nil
 }
 
+func ValidateWorktreeTTLHours(hours int) error {
+	const maxHours = 3650 * 24
+	if hours < 1 || hours > maxHours {
+		return fmt.Errorf("must be between 1 and %d hours", maxHours)
+	}
+	return nil
+}
+
 func Load(p Paths) (Config, error) {
 	cfg := DefaultConfig()
 	raw, err := os.ReadFile(p.ConfigPath)
@@ -141,6 +149,16 @@ func Load(p Paths) (Config, error) {
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return cfg, errors.New("unexpected trailing data after config")
+	}
+	// Decoding null into an int silently preserves the default TTL.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return cfg, err
+	}
+	for key, value := range fields {
+		if strings.EqualFold(key, "worktree_ttl_hours") && string(value) == "null" {
+			return cfg, errors.New("worktree_ttl_hours cannot be null")
+		}
 	}
 	for _, entry := range []struct {
 		id    string
@@ -183,6 +201,9 @@ func Load(p Paths) (Config, error) {
 	}
 	if cfg.DefaultWaitBudgetSec < 5 {
 		cfg.DefaultWaitBudgetSec = 180
+	}
+	if err := ValidateWorktreeTTLHours(cfg.WorktreeTTLHours); err != nil {
+		return cfg, fmt.Errorf("worktree_ttl_hours: %w", err)
 	}
 	if cfg.ModelCacheTTLSec < 1 {
 		cfg.ModelCacheTTLSec = 3600

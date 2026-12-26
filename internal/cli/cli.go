@@ -472,6 +472,10 @@ func (c *command) gc() int {
 		return c.invalid("--max-age-hours cannot be combined with --artifacts.")
 	case !*artifacts && visited["older-than"]:
 		return c.invalid("--older-than requires --artifacts.")
+	case visited["max-age-hours"]:
+		if err := config.ValidateWorktreeTTLHours(worktrees.MaxAgeHr); err != nil {
+			return c.invalid("--max-age-hours " + err.Error())
+		}
 	}
 	if !*artifacts {
 		return runRPC(c, &worktrees, func(resp protocol.GCResponse) {

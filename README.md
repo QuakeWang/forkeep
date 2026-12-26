@@ -14,7 +14,7 @@ Forkeep focuses on **CLI-first, single-machine, agent-to-agent delegation**:
 ## Prerequisites
 
 - **Platform**: macOS or Linux (Unix domain sockets, POSIX process groups, and `flock`; Windows is not supported).
-- **Toolchain**: Go `1.22.2+` (pure Go build, no CGO), Git, and at least one authenticated agent CLI in `PATH`.
+- **Toolchain**: Go `1.22.2+` (pure Go build, no CGO), Git (2.36+ for `--worktree new`), and at least one authenticated agent CLI in `PATH`.
 - **Provider status**: `codex` (CLI `v0.147.0+`, using `--approve-for-me`) and `agy` are end-to-end verified; `claude` and `cursor` (`agent`) drivers are experimental. Sandbox modes (`readonly`, `workspace_write`, `full_access`) are enforced by each provider CLI; `--worktree new` isolates Git checkouts while `--setup-cmd` runs locally via `sh -c` (pass only trusted commands).
 
 ## Install and inspect

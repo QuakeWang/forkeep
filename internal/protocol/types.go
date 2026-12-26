@@ -446,7 +446,7 @@ type GCRequest struct {
 type GCItem struct {
 	TaskID       string `json:"task_id"`
 	WorktreePath string `json:"worktree_path"`
-	Action       string `json:"action"` // "removed" | "would_remove" | "retained_dirty" | "retained_active"
+	Action       string `json:"action"` // "removed" | "would_remove" | "partial_cleanup" | "retained_dirty" | "retained_active"
 	Reason       string `json:"reason,omitempty"`
 }
 
