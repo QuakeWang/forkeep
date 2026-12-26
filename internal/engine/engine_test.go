@@ -1490,6 +1490,32 @@ func TestCloseTaskWorktreeBlocked(t *testing.T) {
 	}
 }
 
+func TestWorktreeGCClosedTaskMissingRepo(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
+	if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		if res, err := eng.GC(ctx, protocol.GCRequest{DryRun: dry}); err != nil || len(res.Items) != 0 {
+			t.Errorf("missing repo dry_run=%t: %+v, %v", dry, res, err)
+		}
+	}
+
+	// A regular file in the path must surface ENOTDIR even for a closed task.
+	if err := os.Symlink(filepath.Join(eng.paths.DBPath, "repo"), task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.GC(ctx, protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "retained_dirty" ||
+		!strings.HasPrefix(res.Items[0].Reason, "worktree_lookup_failed") || !strings.Contains(res.Items[0].Reason, syscall.ENOTDIR.Error()) {
+		t.Fatalf("invalid repo path: %+v, %v", res, err)
+	}
+}
+
 func TestWorktreeGCMissingDirWithUnmergedBranch(t *testing.T) {
 	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
 	git := func(args ...string) string {

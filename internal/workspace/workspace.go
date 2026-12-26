@@ -661,6 +661,11 @@ func lookupWorktree(ctx context.Context, repoRoot, worktreePath string) (*worktr
 }
 
 func HasPendingWorktreeCleanup(ctx context.Context, repoRoot, worktreePath, branchName string) (bool, error) {
+	if _, err := os.Stat(repoRoot); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
 	entry, err := lookupWorktree(ctx, repoRoot, worktreePath)
 	if err != nil || entry != nil || branchName == "" {
 		return entry != nil, err
