@@ -21,6 +21,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/daemon"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/skill"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -44,6 +45,7 @@ Orchestration:
   close                             Close one dormant Task or archive dormant in-place (--worktree current) Tasks in bulk
 
 Operator & Daemon:
+  version, --version, -v            Print the CLI version
   ps                                List tasks, latest dispatches, and active status
   logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
                                     Page events or stdout, or follow live events
@@ -67,22 +69,30 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if args[0] == "-v" || args[0] == "--version" {
-		fmt.Fprintf(stdout, "forkeep %s\n", daemon.Version)
+		fmt.Fprintf(stdout, "forkeep %s\n", version.Current())
 		return 0
+	}
+	c := &command{
+		FlagSet: flag.NewFlagSet(args[0], flag.ContinueOnError),
+		args:    args[1:],
+		stdout:  stdout, stderr: stderr, encoder: json.NewEncoder(stdout),
+	}
+	c.encoder.SetEscapeHTML(false)
+	c.SetOutput(io.Discard)
+	c.BoolVar(&c.asJSON, "json", false, "output JSON")
+	if c.Name() == "version" {
+		if err := c.parseNoPositional(); err != nil {
+			return c.parseError(err)
+		}
+		v := version.Current()
+		return c.output(map[string]string{"version": v}, "forkeep %s\n", v)
 	}
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	c := &command{
-		FlagSet: flag.NewFlagSet(args[0], flag.ContinueOnError),
-		args:    args[1:], client: daemon.NewClient(paths),
-		stdout: stdout, stderr: stderr, encoder: json.NewEncoder(stdout),
-	}
-	c.encoder.SetEscapeHTML(false)
-	c.SetOutput(io.Discard)
-	c.BoolVar(&c.asJSON, "json", false, "output JSON")
+	c.client = daemon.NewClient(paths)
 	switch c.Name() {
 	case "guide":
 		return c.guide()
@@ -793,8 +803,19 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 	}
 }
 
+func (c *command) warnVersionMismatch(daemonVersion string) {
+	if cliVersion := version.Current(); daemonVersion != "" && daemonVersion != cliVersion {
+		fmt.Fprintf(c.stdout, "Warning: CLI version (%s) differs from daemon (%s). Run 'forkeep daemon restart'.\n", cliVersion, daemonVersion)
+	}
+}
+
 func (c *command) printDoctor(resp protocol.DoctorResponse) {
-	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\nDataDir: %s\nSocket: %s\n\nAgents:\n", resp.DaemonPID, resp.DataDir, resp.SocketPath)
+	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\n", resp.DaemonPID)
+	if resp.DaemonVersion != "" {
+		fmt.Fprintf(c.stdout, "Daemon version: %s\n", resp.DaemonVersion)
+	}
+	c.warnVersionMismatch(resp.DaemonVersion)
+	fmt.Fprintf(c.stdout, "DataDir: %s\nSocket: %s\n\nAgents:\n", resp.DataDir, resp.SocketPath)
 	for _, a := range resp.Agents {
 		if a.Installed {
 			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)", a.AgentID, a.Version, a.Binary)
@@ -969,8 +990,13 @@ func (c *command) daemon(paths config.Paths) int {
 		if err != nil {
 			return c.output(map[string]any{"running": false, "socket": paths.SocketPath}, "forkeepd: stopped (socket %s)\n", paths.SocketPath)
 		}
-		return c.output(map[string]any{"running": true, "health": h, "socket": paths.SocketPath}, "forkeepd: running (pid=%d, version=%s, uptime=%ds, active=%d)\n",
+		if c.asJSON {
+			return c.success(map[string]any{"running": true, "health": h, "socket": paths.SocketPath})
+		}
+		fmt.Fprintf(c.stdout, "forkeepd: running (pid=%d, version=%s, uptime=%ds, active=%d)\n",
 			h.PID, h.Version, h.UptimeSec, h.Active)
+		c.warnVersionMismatch(h.Version)
+		return 0
 	case "stop":
 		wasRunning, err := c.stopDaemon(ctx, paths, *force)
 		if err != nil {

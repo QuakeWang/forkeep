@@ -16,6 +16,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/driver"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -461,6 +462,7 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 	return protocol.DoctorResponse{
 		DaemonRunning: true,
 		DaemonPID:     os.Getpid(),
+		DaemonVersion: version.Current(),
 		DataDir:       e.paths.DataDir,
 		DBPath:        e.paths.DBPath,
 		SocketPath:    e.paths.SocketPath,

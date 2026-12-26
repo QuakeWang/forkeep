@@ -113,6 +113,8 @@ Set `writable_dirs` to specific build or cache directories (prefer narrow cache 
 
 Set `idle_timeout_sec` to `0` to disable the idle timeout, or to at least 10 seconds (default 300). Override it per dispatch with `--idle-timeout` on `spawn`, `send`, or `retry`. Forkeep pauses idle checks while tracked Codex commands run and starts a fresh idle window when the last command finishes. The wall timeout and manual stop remain active. Note when upgrading from earlier versions: `idle_timeout_sec: 0` and `--idle-timeout 0` now disable idle checks instead of falling back to 300s / inheriting config, and values between 1 and 9 (or negative values) are now rejected instead of falling back or being accepted.
 
+When upgrading, check five settings in `config.json`. Forkeep now rejects explicit `null` and out-of-range values. Omit a setting to use its default. Set `max_depth` to 1–10, `wall_timeout_sec` to at least 10 seconds, `default_wait_budget_sec` to 5–3600 seconds, `daemon_idle_shutdown_sec` to 0 (disabled) or at least 10 seconds, and `model_cache_ttl_sec` to at least 1 second.
+
 Set `agents.<id>.binary` to a command on `PATH`, an absolute path or a path starting with `~/`. By default, `agents.codex.disable_mcp` is `true`. Forkeep disables plugins and apps, lists MCP servers in the task workspace and disables each server for that turn. If the probe fails, the turn cannot start. Set this option to `false` if you need MCP or use an older Codex CLI without `codex mcp list --json`.
 
 After upgrading the binary or editing `~/.forkeep/config.json`, run `forkeep daemon restart` to apply changes and `forkeep doctor` to verify them.

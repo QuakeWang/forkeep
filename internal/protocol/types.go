@@ -431,6 +431,7 @@ type WritableDirReport struct {
 type DoctorResponse struct {
 	DaemonRunning bool                `json:"daemon_running"`
 	DaemonPID     int                 `json:"daemon_pid,omitempty"`
+	DaemonVersion string              `json:"daemon_version,omitempty"`
 	DataDir       string              `json:"data_dir"`
 	DBPath        string              `json:"db_path"`
 	SocketPath    string              `json:"socket_path"`

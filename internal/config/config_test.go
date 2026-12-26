@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,37 @@ func loadJSON(t *testing.T, p Paths, raw string) (Config, error) {
 	t.Helper()
 	requireNoError(t, os.WriteFile(p.ConfigPath, []byte(raw), 0o600))
 	return Load(p)
+}
+
+func TestNumericConfig(t *testing.T) {
+	_, p := configFixture(t)
+	if cfg, err := loadJSON(t, p, `{}`); err != nil || !reflect.DeepEqual(cfg, DefaultConfig()) {
+		t.Fatalf("omitted fields: %+v, %v", cfg, err)
+	}
+	if cfg, err := loadJSON(t, p, `{"daemon_idle_shutdown_sec":0}`); err != nil || cfg.DaemonIdleShutdownSec != 0 {
+		t.Fatalf("disabled daemon shutdown: %+v, %v", cfg, err)
+	}
+	if _, err := loadJSON(t, p, `{"MAX_DEPTH":null}`); err == nil || err.Error() != "max_depth cannot be null" {
+		t.Errorf("MAX_DEPTH: expected null validation error, got %v", err)
+	}
+	for field, invalid := range map[string][]int64{
+		"max_depth":                {0, 11},
+		"wall_timeout_sec":         {5, maxSec + 1},
+		"default_wait_budget_sec":  {4, 3601},
+		"daemon_idle_shutdown_sec": {-1, 9, maxSec + 1},
+		"model_cache_ttl_sec":      {0, maxSec + 1},
+	} {
+		raw := fmt.Sprintf(`{%q: null}`, field)
+		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != field+" cannot be null" {
+			t.Errorf("%s: expected null validation error, got %v", raw, err)
+		}
+		for _, n := range invalid {
+			raw := fmt.Sprintf(`{%q:%d}`, field, n)
+			if _, err := loadJSON(t, p, raw); err == nil || !strings.Contains(err.Error(), field+" must be") {
+				t.Errorf("%s: expected field validation error, got %v", raw, err)
+			}
+		}
+	}
 }
 
 func TestIdleTimeoutConfig(t *testing.T) {
