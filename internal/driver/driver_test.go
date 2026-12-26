@@ -281,14 +281,14 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	for _, tc := range []struct{ line, id, phase, text string }{
 		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "c", protocol.ToolPhaseStarted, "bash: pwd"},
-		{`{"type":"item.started","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseStarted, ""},
+		{`{"type":"item.started","item":{"id":"c","type":"command_execution","exit_code":7}}`, "c", protocol.ToolPhaseStarted, ""},
 		{`{"type":"item.started","item":{"type":"command_execution","command":"pwd"}}`, "", protocol.ToolPhaseStarted, "bash: pwd"},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"pwd","aggregated_output":"output"}}`, "c", protocol.ToolPhaseCompleted, ""},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseCompleted, ""},
 	} {
 		evs := d.ParseLine([]byte(tc.line))
 		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolID != tc.id ||
-			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil {
+			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil || evs[0].ExitCode != nil {
 			t.Errorf("unexpected command event for %s: %+v", tc.line, evs)
 		}
 	}
@@ -321,6 +321,33 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	if bare := d.ParseLine([]byte(`{"type":"turn.completed"}`)); len(bare) != 1 || bare[0].Kind != protocol.EventTurnCompleted || !bare[0].TurnCompleted {
 		t.Fatalf("expected TurnCompleted on bare turn.completed: %+v", bare)
+	}
+}
+
+func TestCodexCommandExitCode(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"0", "0"},
+		{"7", "7"},
+		{"-1", "-1"},
+		{"null", ""},
+		{"1.5", ""},
+		{"3000000000", ""},
+		{"-3000000000", ""},
+		{`"7"`, ""},
+	} {
+		line := `{"type":"item.completed","item":{"id":"c","type":"command_execution","exit_code":` + tc.value + `}}`
+		evs := (CodexDriver{}).ParseLine([]byte(line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseCompleted || evs[0].ToolID != "c" {
+			t.Errorf("exit_code=%s: unexpected completion: %+v", tc.value, evs)
+			continue
+		}
+		var got string
+		if code := evs[0].ExitCode; code != nil {
+			got = strconv.Itoa(*code)
+		}
+		if got != tc.want {
+			t.Errorf("exit_code=%s: got %q, want %q", tc.value, got, tc.want)
+		}
 	}
 }
 

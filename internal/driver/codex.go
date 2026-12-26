@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -158,6 +159,10 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 					return nil
 				}
 				ev.ToolPhase = protocol.ToolPhaseCompleted
+				if f, ok := item["exit_code"].(float64); ok && math.Trunc(f) == f && f >= math.MinInt32 && f <= math.MaxInt32 {
+					code := int(f)
+					ev.ExitCode = &code
+				}
 			} else {
 				cmdStr, _ := item["command"].(string)
 				if cmdStr == "" && itemID == "" {
