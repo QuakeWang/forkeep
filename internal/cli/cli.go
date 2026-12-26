@@ -761,6 +761,9 @@ func (c *command) printEvent(ev protocol.NormalizedEvent) {
 		} else if text == "" {
 			text = ev.ToolPhase
 		}
+		if ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ExitCode != nil {
+			text = fmt.Sprintf("%s exit=%d", text, *ev.ExitCode)
+		}
 	}
 	if text == "" && ev.ProviderSessionID != "" {
 		text = "session=" + ev.ProviderSessionID

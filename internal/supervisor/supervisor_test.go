@@ -1,8 +1,13 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +172,78 @@ func TestRunUsageAggregation(t *testing.T) {
 	}
 }
 
+func TestRunLogsExitSummary(t *testing.T) {
+	const crashScript = `i=0
+	while [ "$i" -lt 11 ]; do
+	  printf 'diagnostic\n\n' >&2
+	  i=$((i + 1))
+	done
+	printf 'last diagnostic' >&2
+	exit 7`
+	for _, tc := range []struct {
+		name        string
+		status      protocol.ExecStatus
+		script      string
+		exitCode    string
+		stderrLines int
+		wantLaunch  bool
+		errorPrefix string
+	}{
+		{"completed", protocol.ExecCompleted, `printf '%s\n' MSG TURN_DONE`, "0", 0, true, ""},
+		{"crashed", protocol.ExecCrashed, crashScript, "7", 23, true, ""},
+		{"provider_error", protocol.ExecCrashed, "echo ERR_MSG", "0", 0, true, "flush failed"},
+		{"pre_launch_cancel", protocol.ExecStopped, "exit 0", "none", 0, false, "stopped"},
+		{"start_failed", protocol.ExecStartFailed, "exit 0", "none", 0, true, "start "},
+		{"missing_binary", protocol.ExecStartFailed, "", "none", 0, false, "binary "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			params := RunParams{
+				DispatchID: "disp_summary", ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+				Driver: stubTurnDriver{script: tc.script}, LogWriter: &buf,
+			}
+			ctx := context.Background()
+			agentID := "stub"
+			switch tc.name {
+			case "pre_launch_cancel":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			case "start_failed":
+				// LookPath still resolves sh, but cmd.Start cannot enter this directory.
+				params.WorkDir = filepath.Join(params.WorkDir, "missing")
+			case "missing_binary":
+				params.Driver = driver.CodexDriver{Binary: filepath.Join(params.WorkDir, "missing")}
+				params.LaunchSpec.Sandbox = protocol.SandboxReadonly
+				agentID = "codex"
+			}
+			res := Run(ctx, params)
+			exitCode := "none"
+			if res.HasExitCode {
+				exitCode = strconv.Itoa(res.ExitCode)
+			}
+			if res.ExecStatus != tc.status || exitCode != tc.exitCode || !strings.HasPrefix(res.ErrorMessage, tc.errorPrefix) {
+				t.Fatalf("unexpected run result: %+v", res)
+			}
+			pattern := "^"
+			if tc.wantLaunch {
+				pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] launch dispatch=disp_summary agent=%s [^\n]+\n`, agentID)
+			}
+			pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] exit dispatch=disp_summary agent=%s status=%s exit_code=%s duration_ms=[0-9]+ stderr_lines=%d\n$`,
+				agentID, tc.status, tc.exitCode, tc.stderrLines)
+			match := regexp.MustCompile(pattern).FindStringSubmatch(buf.String())
+			if match == nil {
+				t.Fatalf("expected log matching %q, got %q", pattern, buf.String())
+			}
+			for _, stamp := range match[1:] {
+				if _, err := time.Parse(time.RFC3339, stamp); err != nil {
+					t.Errorf("invalid RFC3339 timestamp %q: %v", stamp, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunIdleWatchdog(t *testing.T) {
 	const idle = 200 * time.Millisecond
 	const wall = 600 * time.Millisecond
@@ -194,7 +271,9 @@ func TestRunIdleWatchdog(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, wall)
 				defer cancel()
 			}
+			var logs bytes.Buffer
 			p := RunParams{
+				DispatchID: "disp_watchdog", LogWriter: &logs,
 				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubTurnDriver{script: tc.script},
 				IdleTimeout: idle, DisableIdleTimeout: tc.disableIdle, WallTimeout: 4 * time.Second,
 			}
@@ -206,6 +285,10 @@ func TestRunIdleWatchdog(t *testing.T) {
 			res := Run(ctx, p)
 			if res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantError {
 				t.Fatalf("unexpected result: %+v", res)
+			}
+			wantExit := fmt.Sprintf("[supervisor] exit dispatch=disp_watchdog agent=stub status=%s exit_code=%d ", tc.wantStatus, res.ExitCode)
+			if !strings.Contains(logs.String(), wantExit) {
+				t.Errorf("missing %q in %q", wantExit, &logs)
 			}
 			if strings.Contains(tc.script, "echo MSG") && res.LastMessage == "" {
 				t.Fatalf("worker did not reach the message after the silent interval: %+v", res)
@@ -259,10 +342,12 @@ func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
 	}
 
 	// Case B: Turn finishes, then process hangs past TeardownGrace; supervisor kills PGID within grace and preserves result.
+	var logs bytes.Buffer
 	start := time.Now()
 	resB := Run(context.Background(), RunParams{
 		TaskID:        "task_b",
 		DispatchID:    "disp_b",
+		LogWriter:     &logs,
 		ArtifactDir:   t.TempDir(),
 		WorkDir:       t.TempDir(),
 		Driver:        stubTurnDriver{script: "echo MSG; echo TURN_DONE; sleep 30"},
@@ -273,6 +358,10 @@ func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 6*time.Second || resB.ExecStatus != protocol.ExecCompleted ||
 		!strings.Contains(resB.ErrorMessage, "teardown grace") || !strings.Contains(resB.LastMessage, "All checks passed.") {
 		t.Fatalf("expected teardown-grace kill preserving completed turn (<6s), elapsed=%v res=%+v", elapsed, resB)
+	}
+	_, afterGrace, ok := strings.Cut(logs.String(), "[supervisor] teardown_grace_exceeded dispatch=disp_b ")
+	if !ok || !strings.Contains(afterGrace, "[supervisor] exit dispatch=disp_b agent=stub status=completed ") {
+		t.Errorf("expected completed exit after teardown grace: %q", &logs)
 	}
 }
 

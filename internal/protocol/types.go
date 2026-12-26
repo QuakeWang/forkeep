@@ -177,6 +177,7 @@ type NormalizedEvent struct {
 	Kind              EventKind       `json:"kind"`
 	ToolID            string          `json:"tool_id,omitempty"`
 	ToolPhase         string          `json:"tool_phase,omitempty"`
+	ExitCode          *int            `json:"exit_code,omitempty"` // Command exit code from a tool completion, distinct from Dispatch.ExitCode.
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
 	ErrorFallback     bool            `json:"-"` // Use only if no earlier error supplied a message.

@@ -46,6 +46,10 @@ type RunParams struct {
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
+
+	// LogWriter receives supervisor lifecycle logs, including the exit summary, and defaults to os.Stderr.
+	// Callers sharing a writer across concurrent Run calls must ensure it is safe for concurrent use.
+	LogWriter io.Writer
 }
 
 type RunResult struct {
@@ -84,7 +88,25 @@ func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNoti
 	return b.String()
 }
 
-func Run(ctx context.Context, p RunParams) RunResult {
+func Run(ctx context.Context, p RunParams) (result RunResult) {
+	startedAt := time.Now()
+	logW := p.LogWriter
+	if logW == nil {
+		logW = os.Stderr
+	}
+	agentID := p.Driver.ID()
+	var stderrLineCount int
+	logExit := func() {
+		exitCode := "none"
+		if result.HasExitCode {
+			exitCode = strconv.Itoa(result.ExitCode)
+		}
+		exitedAt := time.Now()
+		fmt.Fprintf(logW, "%s [supervisor] exit dispatch=%s agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d\n",
+			exitedAt.UTC().Format(time.RFC3339), p.DispatchID, agentID, result.ExecStatus, exitCode, max(0, exitedAt.Sub(startedAt).Milliseconds()), stderrLineCount)
+	}
+	defer logExit()
+
 	if err := os.MkdirAll(p.ArtifactDir, 0o700); err != nil {
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("create artifact dir: %v", err)}
 	}
@@ -161,8 +183,8 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	if disableMCP {
 		disabledMCPCount = len(p.LaunchSpec.MCPPolicy.DisabledServers)
 	}
-	fmt.Fprintf(os.Stderr, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
-		time.Now().UTC().Format(time.RFC3339), p.DispatchID, p.Driver.ID(), binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
+	fmt.Fprintf(logW, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
+		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
 	if err := cmd.Start(); err != nil {
 		closeWritePipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
@@ -340,7 +362,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 					return
 				case <-graceTimer.C:
 					teardownKilled.Store(true)
-					fmt.Fprintf(os.Stderr, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
+					fmt.Fprintf(logW, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, grace)
 					KillProcessGroup(pgid)
 					return
@@ -351,7 +373,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 				}
 				timedOutKind = "wall"
 				ageSec := int64(time.Since(time.Unix(0, lastActivityNs.Load())).Seconds())
-				fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
+				fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
 				return
@@ -363,7 +385,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 				if time.Since(last) >= idle {
 					timedOutKind = "idle"
 					ageSec := int64(time.Since(last).Seconds())
-					fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
+					fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 					KillProcessGroup(pgid)
 					return
@@ -404,6 +426,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			if oversized {
 				text += " ... [truncated oversized stderr line]"
 			}
+			stderrLineCount++
 			stderrTail = append(stderrTail, text)
 			if len(stderrTail) > 10 {
 				stderrTail = stderrTail[len(stderrTail)-10:]
@@ -444,7 +467,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		// An oversized (>16 MiB) stdout line arrived after the last parsed message, so lastMsg may be stale.
 		finalMsg = ""
 	}
-	result := RunResult{
+	result = RunResult{
 		ExecStatus:             protocol.ExecCompleted,
 		HasExitCode:            true,
 		LastMessage:            finalMsg,

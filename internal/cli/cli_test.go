@@ -68,15 +68,16 @@ func TestDispatchIdleTimeout(t *testing.T) {
 }
 
 func TestPrintToolEvents(t *testing.T) {
+	zero, nonzero := 0, 1
 	for _, tc := range []struct {
 		name string
 		ev   protocol.NormalizedEvent
 		want string
 	}{
 		{
-			name: "started with id and command",
-			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseStarted, Text: "bash: go test ./..."},
-			want: "started (item_1) bash: go test ./...",
+			name: "started ignores exit code",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseStarted, Text: "bash: go test ./...", ExitCode: &nonzero},
+			want: "] started (item_1) bash: go test ./...\n",
 		},
 		{
 			name: "started without id keeps command text",
@@ -87,6 +88,16 @@ func TestPrintToolEvents(t *testing.T) {
 			name: "completed with id",
 			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted},
 			want: "] completed (item_1)\n",
+		},
+		{
+			name: "completed with id and zero exit code",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted, ExitCode: &zero},
+			want: "] completed (item_1) exit=0\n",
+		},
+		{
+			name: "completed without id with nonzero exit code",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, ExitCode: &nonzero},
+			want: "] completed exit=1\n",
 		},
 		{
 			name: "unphased tool event unchanged",
@@ -104,10 +115,11 @@ func TestPrintToolEvents(t *testing.T) {
 
 	var out bytes.Buffer
 	c := command{stdout: &out, encoder: json.NewEncoder(&out), asJSON: true}
-	ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted}
+	ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseCompleted, ExitCode: &zero}
 	c.printEvent(ev)
 	var got protocol.NormalizedEvent
-	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Text != "" || got.ToolID != ev.ToolID || got.ToolPhase != ev.ToolPhase {
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Text != "" || got.ToolID != ev.ToolID ||
+		got.ToolPhase != ev.ToolPhase || got.ExitCode == nil || *got.ExitCode != zero {
 		t.Fatalf("unexpected JSON: %s, %v", &out, err)
 	}
 }
