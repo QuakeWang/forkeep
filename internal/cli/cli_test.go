@@ -75,9 +75,9 @@ func TestPrintToolEvents(t *testing.T) {
 		want string
 	}{
 		{
-			name: "started with id and command",
-			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseStarted, Text: "bash: go test ./..."},
-			want: "started (item_1) bash: go test ./...",
+			name: "started ignores exit code",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: "item_1", ToolPhase: protocol.ToolPhaseStarted, Text: "bash: go test ./...", ExitCode: &nonzero},
+			want: "] started (item_1) bash: go test ./...\n",
 		},
 		{
 			name: "started without id keeps command text",
@@ -98,11 +98,6 @@ func TestPrintToolEvents(t *testing.T) {
 			name: "completed without id with nonzero exit code",
 			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, ExitCode: &nonzero},
 			want: "] completed exit=1\n",
-		},
-		{
-			name: "completed with text and exit code",
-			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, Text: "command finished", ExitCode: &nonzero},
-			want: "] command finished exit=1\n",
 		},
 		{
 			name: "unphased tool event unchanged",

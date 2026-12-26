@@ -43,19 +43,22 @@ func (f fakeDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, er
 	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", f.script, "worker", spec.ResumeSessionID}, Stdin: spec.Prompt}, nil
 }
 func (f fakeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
-	var m map[string]string
+	var m struct {
+		Type, ID, Text, Phase string
+		ExitCode              *int `json:"exit_code"`
+	}
 	if json.Unmarshal(line, &m) != nil {
 		return nil
 	}
-	switch m["type"] {
+	switch m.Type {
 	case "session":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventSessionBound, ProviderSessionID: m["id"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventSessionBound, ProviderSessionID: m.ID}}
 	case "msg":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m["text"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m.Text}}
 	case "tool":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m["text"], ToolID: m["id"], ToolPhase: m["phase"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m.Text, ToolID: m.ID, ToolPhase: m.Phase, ExitCode: m.ExitCode}}
 	case "err":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m["text"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m.Text}}
 	case "usage":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventUsage, Usage: &protocol.TokenUsage{InputTokens: 1000, CachedInputTokens: 800, OutputTokens: 50}}}
 	}
@@ -276,10 +279,13 @@ func TestRecentToolActions(t *testing.T) {
 	ctx := context.Background()
 	const script = `cat >/dev/null
 		echo '{"type":"tool","id":"a","phase":"started","text":"bash: pwd"}'
-		echo '{"type":"tool","id":"a","phase":"completed","text":"finished"}'
+		echo '{"type":"tool","id":"a","phase":"completed","text":"finished","exit_code":0}'
+		echo '{"type":"tool","id":"b","phase":"started","text":"bash: grep pattern a.go"}'
+		echo '{"type":"tool","id":"b","phase":"completed","text":"finished","exit_code":1}'
 		echo '{"type":"tool","text":"file_change: a.go"}'
 		echo '{"type":"session","id":"live"}'
-		exec sleep 30`
+		while [ ! -f "$FORKEEP_HOME/finish" ]; do sleep 0.02; done
+		echo '{"type":"msg","text":"OUTCOME: done"}'`
 	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script})
 	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief})
 	if err != nil {
@@ -287,13 +293,32 @@ func TestRecentToolActions(t *testing.T) {
 	}
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
 	waitBound(t, eng, sp.TaskID)
+	// RecentActions is only available while the dispatch is running.
 	ps, err := eng.PS(ctx, repo, true, false, protocol.DefaultPSLimit)
-	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, []string{"bash: pwd", "file_change: a.go"}) {
+	wantActions := []string{"bash: pwd", "bash: grep pattern a.go", "file_change: a.go"}
+	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, wantActions) {
 		t.Fatalf("recent actions: %+v, %v", ps, err)
 	}
+	if err := os.WriteFile(filepath.Join(eng.paths.DataDir, "finish"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		w.Dispatches[0].ExitCode == nil || *w.Dispatches[0].ExitCode != 0 {
+		t.Fatalf("expected successful dispatch despite nonzero tool exit: %+v, %v", w, err)
+	}
 	logs, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: sp.DispatchID})
-	if err != nil || len(logs.Events) < 3 || logs.Events[1].ToolPhase != protocol.ToolPhaseCompleted || logs.Events[1].ToolID != "a" {
-		t.Fatalf("tool log: %+v, %v", logs, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := make(map[string]int)
+	for _, ev := range logs.Events {
+		if ev.Kind == protocol.EventToolCall && ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ExitCode != nil {
+			codes[ev.ToolID] = *ev.ExitCode
+		}
+	}
+	if !reflect.DeepEqual(codes, map[string]int{"a": 0, "b": 1}) {
+		t.Errorf("unexpected tool exit codes: %v", codes)
 	}
 }
 
