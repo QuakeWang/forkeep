@@ -2,13 +2,16 @@ package driver
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,7 +112,9 @@ func formatCodexWritableRootsOverride(dirs []string) (string, error) {
 
 func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	var raw map[string]any
-	if err := json.Unmarshal(line, &raw); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil || len(bytes.Trim(line[dec.InputOffset():], " \t\r\n")) != 0 {
 		return nil
 	}
 	now := time.Now().Unix()
@@ -158,6 +163,11 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 					return nil
 				}
 				ev.ToolPhase = protocol.ToolPhaseCompleted
+				if n, ok := item["exit_code"].(json.Number); ok {
+					if code, err := strconv.Atoi(n.String()); err == nil {
+						ev.ExitCode = &code
+					}
+				}
 			} else {
 				cmdStr, _ := item["command"].(string)
 				if cmdStr == "" && itemID == "" {
@@ -237,11 +247,26 @@ func parseCodexUsage(v any) *protocol.TokenUsage {
 		return nil
 	}
 	toInt64 := func(key string) int64 {
-		f, _ := m[key].(float64)
-		if f <= 0 {
+		var f float64
+		switch v := m[key].(type) {
+		case json.Number:
+			if i, err := v.Int64(); err == nil {
+				return max(0, i)
+			}
+			var err error
+			f, err = v.Float64()
+			if err != nil {
+				return 0
+			}
+		case float64:
+			f = v
+		default:
 			return 0
 		}
-		return int64(f)
+		if f > 0 && f < float64(math.MaxInt64) {
+			return int64(f)
+		}
+		return 0
 	}
 	u := &protocol.TokenUsage{
 		InputTokens:           toInt64("input_tokens"),

@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -281,20 +282,21 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	for _, tc := range []struct{ line, id, phase, text string }{
 		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "c", protocol.ToolPhaseStarted, "bash: pwd"},
-		{`{"type":"item.started","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseStarted, ""},
+		{`{"type":"item.started","item":{"id":"c","type":"command_execution","exit_code":7}}`, "c", protocol.ToolPhaseStarted, ""},
 		{`{"type":"item.started","item":{"type":"command_execution","command":"pwd"}}`, "", protocol.ToolPhaseStarted, "bash: pwd"},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"pwd","aggregated_output":"output"}}`, "c", protocol.ToolPhaseCompleted, ""},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseCompleted, ""},
 	} {
 		evs := d.ParseLine([]byte(tc.line))
 		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolID != tc.id ||
-			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil {
+			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil || evs[0].ExitCode != nil {
 			t.Errorf("unexpected command event for %s: %+v", tc.line, evs)
 		}
 	}
 	for _, tc := range []struct{ line, want string }{
 		{`{"type":"item.started","item":{"type":"command_execution"}}`, ""},
 		{`{"type":"item.completed","item":{"type":"command_execution","command":"pwd"}}`, ""},
+		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","exit_code":7}} {}`, ""},
 		{`{"type":"item.started","item":{"id":"f","type":"file_change"}}`, ""},
 		{`{"type":"item.completed","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"},{"path":"/repo/b.go"}]}}`, "file_change: a.go, b.go"},
 		{`{"type":"item.completed","item":{"id":"f3","type":"file_change","changes":[{"path":"/r/1.go"},{"path":"/r/2.go"},{"path":"/r/3.go"},{"path":"/r/4.go"}]}}`, "file_change: 1.go, 2.go, 3.go (+1 more)"},
@@ -321,6 +323,84 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	if bare := d.ParseLine([]byte(`{"type":"turn.completed"}`)); len(bare) != 1 || bare[0].Kind != protocol.EventTurnCompleted || !bare[0].TurnCompleted {
 		t.Fatalf("expected TurnCompleted on bare turn.completed: %+v", bare)
+	}
+}
+
+func TestCodexCommandExitCode(t *testing.T) {
+	zero, nonzero, neg := int64(0), int64(7), int64(-1)
+	type testCase struct {
+		name, field string
+		want        *int64
+	}
+	tests := []testCase{
+		{"zero", `,"exit_code":0`, &zero},
+		{"nonzero", `,"exit_code":7`, &nonzero},
+		{"negative", `,"exit_code":-1`, &neg},
+		{"missing", "", nil},
+		{"null", `,"exit_code":null`, nil},
+		{"fractional", `,"exit_code":1.5`, nil},
+		{"tiny fraction", `,"exit_code":1.00000000000000001`, nil},
+		{"overflow", `,"exit_code":1e309`, nil},
+		{"above MaxInt", `,"exit_code":` + strconv.FormatUint(uint64(math.MaxInt)+1, 10), nil},
+		{"string", `,"exit_code":"7"`, nil},
+	}
+	if strconv.IntSize == 64 {
+		beyondFloatPrecision := int64(9_007_199_254_740_993)
+		tests = append(tests, testCase{"above float64 integer precision", `,"exit_code":9007199254740993`, &beyondFloatPrecision})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			line := `{"type":"item.completed","item":{"id":"c","type":"command_execution","aggregated_output":"output"` + tc.field + `}}`
+			evs := (CodexDriver{}).ParseLine([]byte(line))
+			if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseCompleted || evs[0].Text != "" {
+				t.Fatalf("unexpected command completion: %+v", evs)
+			}
+			if tc.want == nil {
+				if evs[0].ExitCode != nil {
+					t.Errorf("unexpected exit code %d", *evs[0].ExitCode)
+				}
+			} else if evs[0].ExitCode == nil || int64(*evs[0].ExitCode) != *tc.want {
+				t.Errorf("exit_code in %+v, want %d", evs[0], *tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCodexUsageOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input any
+		want  int64
+	}{
+		{"exact MaxInt64", json.Number("9223372036854775807"), math.MaxInt64},
+		{"overflowing JSON number", json.Number("9223372036854775808"), 0},
+		{"overflowing float64", float64(math.MaxInt64), 0},
+		{"infinity", math.Inf(1), 0},
+		{"NaN", math.NaN(), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseCodexUsage(map[string]any{"input_tokens": tc.input, "output_tokens": json.Number("1")})
+			want := protocol.TokenUsage{InputTokens: tc.want, OutputTokens: 1}
+			if got == nil || *got != want {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestCodexErrorEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, text string
+	}{
+		{"top-level error", `{"type":"error","message":"fatal"}`, "fatal"},
+		{"turn failed", `{"type":"turn.failed","error":{"message":"fatal turn"}}`, "fatal turn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs := (CodexDriver{}).ParseLine([]byte(tc.line))
+			if len(evs) != 1 || evs[0].Kind != protocol.EventError || evs[0].Text != tc.text {
+				t.Errorf("got %+v, want one error event with text %q", evs, tc.text)
+			}
+		})
 	}
 }
 

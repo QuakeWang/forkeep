@@ -1,7 +1,12 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +138,71 @@ func TestRunUsageAggregation(t *testing.T) {
 		if res.ExecStatus != protocol.ExecCompleted || res.Usage == nil || *res.Usage != tc.want {
 			t.Fatalf("cumulative=%t: status=%s usage=%+v, want %+v", tc.cumulative, res.ExecStatus, res.Usage, tc.want)
 		}
+	}
+}
+
+func TestRunLogsExitSummary(t *testing.T) {
+	const crashScript = `i=0
+	while [ "$i" -lt 11 ]; do
+	  printf 'diagnostic\n\n' >&2
+	  i=$((i + 1))
+	done
+	printf 'last diagnostic' >&2
+	exit 7`
+	for _, tc := range []struct {
+		name        string
+		status      protocol.ExecStatus
+		script      string
+		exitCode    string
+		stderrLines int
+		wantLaunch  bool
+		errorPrefix string
+	}{
+		{"completed", protocol.ExecCompleted, `printf '%s\n' MSG TURN_DONE`, "0", 0, true, ""},
+		{"crashed", protocol.ExecCrashed, crashScript, "7", 12, true, ""},
+		{"start_failed", protocol.ExecStartFailed, "exit 0", "none", 0, true, "start "},
+		{"missing_binary", protocol.ExecStartFailed, "", "none", 0, false, "binary "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			params := RunParams{
+				DispatchID: "disp_summary", ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+				Driver: stubTurnDriver{script: tc.script}, LogWriter: &buf,
+			}
+			agentID := "stub"
+			switch tc.name {
+			case "start_failed":
+				// LookPath still resolves sh, but cmd.Start cannot enter this directory.
+				params.WorkDir = filepath.Join(params.WorkDir, "missing")
+			case "missing_binary":
+				params.Driver = driver.CodexDriver{Binary: filepath.Join(params.WorkDir, "missing")}
+				params.LaunchSpec.Sandbox = protocol.SandboxReadonly
+				agentID = "codex"
+			}
+			res := Run(context.Background(), params)
+			exitCode := "none"
+			if res.HasExitCode {
+				exitCode = strconv.Itoa(res.ExitCode)
+			}
+			if res.ExecStatus != tc.status || exitCode != tc.exitCode || !strings.HasPrefix(res.ErrorMessage, tc.errorPrefix) {
+				t.Fatalf("unexpected run result: %+v", res)
+			}
+			pattern := "^"
+			if tc.wantLaunch {
+				pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] launch dispatch=disp_summary agent=%s [^\n]+\n`, agentID)
+			}
+			pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] exit dispatch=disp_summary agent=%s status=%s exit_code=%s duration_ms=[0-9]+ stderr_lines=%d\n$`,
+				agentID, tc.status, tc.exitCode, tc.stderrLines)
+			match := regexp.MustCompile(pattern).FindStringSubmatch(buf.String())
+			if match == nil {
+				t.Fatalf("expected log matching %q, got %q", pattern, buf.String())
+			}
+			for _, stamp := range match[1:] {
+				if _, err := time.Parse(time.RFC3339, stamp); err != nil {
+					t.Errorf("invalid RFC3339 timestamp %q: %v", stamp, err)
+				}
+			}
+		})
 	}
 }
 
