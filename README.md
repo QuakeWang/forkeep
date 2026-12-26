@@ -1,118 +1,170 @@
+<div align="center">
+
 # forkeep
 
-Fork local CLI coding agents, keep their sessions and workspaces under control.
+### Let your coding agent delegate to another.
 
-Forkeep is a lightweight, headless Go daemon and CLI for coordinating local `codex`, `agy`, `claude`, and `cursor` CLI workers over a Unix domain socket. A task owns a workspace and a resumable provider session; each turn creates a dispatch with its own process group, structured status, diff inspection, and logs.
+`forkeep` is a lightweight local CLI and daemon for Claude Code, OpenAI Codex CLI, Antigravity (`agy`), and Cursor CLI. Agents work in the background in resumable sessions. Each edit task gets its own Git worktree by default. You can review the diff, steer a running task, or take over in the native CLI once the worker finishes or stops.
 
-## Scope & non-goals
+[![CI](https://github.com/QuakeWang/forkeep/actions/workflows/ci.yml/badge.svg)](https://github.com/QuakeWang/forkeep/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.22.2%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Forkeep focuses on **CLI-first, single-machine, agent-to-agent delegation**:
+**[How it works](#how-it-works)** &nbsp;&middot;&nbsp; **[Quick start](#quick-start)** &nbsp;&middot;&nbsp; **[Reference](docs/reference.md)** &nbsp;&middot;&nbsp; **[Skill](skills/forkeep/SKILL.md)** &nbsp;&middot;&nbsp; **English** &middot; [简体中文](README.zh-CN.md)
 
-- **In scope**: asynchronous `spawn` / `wait` / `send` / `diff` / `logs` / `close` orchestration, persistent per-repo partner sessions (`--name` + `--reuse`) with workspace delta notices, Git worktree isolation (`--worktree new`), bounded reports for LLM coordinators, and version-matched skill installation (`install-skill`).
-- **Non-goals**: no desktop GUI, no interactive PTY terminal multiplexer, no cross-host SSH/WSL routing, no pre-warmed worktree pool, and no Windows support.
+</div>
 
-## Prerequisites
+## How it works
 
-- **Platform**: macOS or Linux (Unix domain sockets, POSIX process groups, and `flock`; Windows is not supported).
-- **Toolchain**: Go `1.22.2+` (pure Go build, no CGO), Git (2.36+ for `--worktree new`), and at least one authenticated agent CLI in `PATH`.
-- **Provider status**: `codex` (CLI `v0.147.0+`, using `--approve-for-me`) and `agy` are end-to-end verified; `claude` and `cursor` (`agent`) drivers are experimental. Sandbox modes (`readonly`, `workspace_write`, `full_access`) are enforced by each provider CLI; `--worktree new` isolates Git checkouts while `--setup-cmd` runs locally via `sh -c` (pass only trusted commands).
+From a Claude Code session, use `forkeep` to start two background tasks in parallel: Codex implements and tests a feature in an isolated Git worktree, while Antigravity reviews your current branch in read-only mode. When they finish, `forkeep` returns Codex's summary and changed files alongside Antigravity's review findings back to Claude Code. Run `forkeep diff` to inspect the patch.
 
-## Install and inspect
+```mermaid
+flowchart LR
+    You["You"] -->|"Delegate tasks"| Main["Main agent (e.g. Claude Code)"]
+    Main --> FK["forkeep"]
+    subgraph Edit["Isolated Git worktree"]
+        Coder["Codex - implement and test changes"]
+    end
+    subgraph Review["Current workspace (read-only)"]
+        Reviewer["Antigravity / Codex - review current branch"]
+    end
+    FK --> Coder
+    FK --> Reviewer
+    Coder -. "Summary and diff" .-> Main
+    Reviewer -. "Review findings" .-> Main
+    You -. "Follow up or take over" .-> Coder
+```
 
-Build from source (or install with `go install github.com/QuakeWang/forkeep/cmd/forkeep@latest` once tagged):
+## Why use forkeep?
+
+- **Choose the agent for each task.** Delegation works across providers. If you usually work in Codex, you can ask Claude Code for a second opinion without leaving Codex.
+- **Leave unfinished work in place.** Edit tasks start in a new Git worktree by default, so your local changes stay out of the patch. Read-only tasks always use the current workspace and can see those changes.
+- **Pick up where you left off.** Name a session `coder` or `reviewer` and send follow-ups by name. Use `send --interrupt` to steer a running task. Once the worker finishes or stops, use `resume_command` to take over in the native CLI.
+- **Keep logs out of your conversation.** Your agent gets a short report, plus a list of changed files for edit tasks. `forkeep` saves replies over 4 KiB in full on disk. It also disables workspace MCP servers by default on each Codex turn for faster startup and better isolation.
+
+## Quick start
+
+**For AI agents**
+
+Paste this prompt into Claude Code, Codex, or Antigravity.
+
+```text
+Install github.com/QuakeWang/forkeep/cmd/forkeep@main with `go install`,
+ensure Go's bin directory is on PATH, then run `forkeep doctor` and
+`forkeep install-skill` so you can delegate tasks with forkeep.
+```
+
+### Install the CLI manually
+
+Use Go `1.22.2+` and put Go's binary directory (normally `$(go env GOPATH)/bin`) on your `PATH`.
 
 ```bash
-go build -o ./bin/forkeep ./cmd/forkeep
-export PATH="$PWD/bin:$PATH"
-forkeep guide
-forkeep doctor
-forkeep models --agent codex --json
+go install github.com/QuakeWang/forkeep/cmd/forkeep@main
+
+forkeep doctor                      # verify daemon, storage, and installed CLIs
+forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
+```
+
+The local daemon starts on demand. To build from a clone, run `go build -o ./bin/forkeep ./cmd/forkeep` and add the repository's `bin` directory to your `PATH`.
+
+### Connect your coding agent
+
+Preview and install the [forkeep skill](skills/forkeep/SKILL.md) for Claude Code, Codex, and Antigravity.
+
+```bash
 forkeep install-skill --dry-run
+forkeep install-skill
 ```
 
-The daemon starts on demand over a local Unix socket. Model discovery caches results in memory for one hour by default. Use `--refresh` to query the provider again. A failed refresh returns the cached catalog with a warning when available.
+Try either request in your usual conversation.
 
-## Run a task
+- "Use forkeep to have Codex implement an LRU cache in a new Git worktree. Review the diff and tell me which tests passed."
+- "Use forkeep to ask Antigravity for a read-only review of my uncommitted changes. Look for regressions."
 
-Write a brief with the goal, scope, and verification steps to a file. Use absolute paths for brief files. Save the returned task and dispatch IDs as `task_id` and `dispatch_id` below.
+### Check progress and take over
+
+Run `forkeep ps --cwd . --open --json` to see live actions. Once a task finishes into `dormant` (or after `forkeep stop <dispatch_id>` confirms `confirmed=true`), `wait` and `ps --json` include its `resume_command` so you can open the session in the native CLI. For a task named `coder`, you can also inspect the diff and follow the logs.
 
 ```bash
+forkeep ps --cwd . --open --json              # see active workers, live actions, and resume commands
+forkeep diff --task coder                     # review changes in the isolated worktree
+forkeep logs <dispatch_id> -f                 # stream live events from a running worker
+forkeep close --task coder --cleanup-worktree # after merging changes, close and remove the worktree
+```
+
+<details>
+<summary><b>Delegate tasks from a terminal or script</b></summary>
+
+Write a brief for each task with its goal, scope, constraints, and verification steps. Pass absolute paths to the brief files. This example uses Codex for both tasks.
+
+```bash
+# Spawn an edit worker in an isolated Git worktree and a read-only reviewer in parallel
 forkeep spawn --agent codex --name coder --reuse --mode edit --worktree new --spec-file /tmp/brief.md --json
-forkeep wait "$dispatch_id" --json
-forkeep diff --task coder
-forkeep send --task coder --body-file /tmp/fix.md --json
+forkeep spawn --agent codex --name reviewer --mode readonly --spec-file /tmp/review.md --json
+
+# If all_settled is false, wait again for the remaining tasks before following up.
+forkeep wait coder reviewer --json
+forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to steer an active run
 ```
 
-- The default is a read-only worker in the current Git repository root (or current directory outside Git). Edit tasks default to a new Git worktree from `HEAD`. Use `--base-ref` to choose a different base and `--setup-cmd "<cmd>"` to initialize a newly created worktree (failed setup rolls back the worktree and branch). Uncommitted changes stay in the original checkout.
-- Use `--name <partner>` for stable per-repository partner addressing (`coder`, `reviewer`). Pass `--reuse` to resume an existing dormant partner session or create it if absent; `wait`, `send`, `retry`, `diff`, and `close` accept either `task_id` or partner `name` (pass `--cwd <dir>` when addressing a name from outside its repository).
-- Use `--mode edit --worktree current` for in-place edits. Only one edit task can run at a given workspace path by default; pass `--allow-shared-edit` only when deliberately partitioning disjoint modules/files (e.g., frontend + backend) across parallel workers on the same checkout. In-place edits outside Git also require `--allow-in-place-no-git`.
-- `wait` accepts dispatch IDs, task IDs, or partner names (`forkeep wait coder reviewer --any --json`). Pass `--any` to return as soon as any dispatch settles while parallel workers keep running. Its soft budget defaults to 180 seconds (pass `--budget-sec 600` for deep tasks). If `all_settled` is false, call it again. The worker continues until completion, a stop, or its wall or idle timeout.
-- Check both `exec_status` and `work_outcome`. Workers end their response with an `OUTCOME:` line. Responses over 4 KiB are automatically archived in full to `final_message.md` (`final_message_path`), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` records the full count; use `forkeep diff --task <id|name> --stat` for the complete list). For `needs_clarification`, answer the `QUESTION:` using `send`. Use `send --task <id|name> --interrupt --body-file <file>` to atomically stop an in-flight turn and steer the same session, or `--promote-edit` to upgrade a `readonly` git task to `edit` (`workspace_write`) while reusing the same session. A resumed worker receives a notice if the workspace changed, was interrupted, or was promoted.
-- `ps --json` is compact by default (omitting embedded `report` payloads while including live `recent_actions` for running workers); pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report. `wait` and `ps --json` include `resume_command` (for open tasks with an existing workspace and bound session) so a human can jump straight into the native interactive CLI when needed.
-- `retry` starts a fresh session in the same workspace while preserving the task's sandbox policy. After 3 consecutive infrastructure failures, `retry` halts with `retry_circuit_open` until logs are inspected and `--force` is passed explicitly. Both `send` and `retry` return a new dispatch ID.
-
-## Inspect logs
-
-```bash
-forkeep logs "$dispatch_id" --cursor 0 --limit 50 --json
-forkeep logs "$dispatch_id" --raw
-forkeep logs "$dispatch_id" -f --json
-```
-
-A page contains normalized events or, with `--raw`, stdout lines. Use `result.next_cursor` while `result.has_more` is true. The default page size is 50, with a maximum of 200. Following with `-f` replays normalized events and streams new ones until the dispatch settles. In follow mode `--json` emits one event per line. Other JSON responses use an `ok` envelope with `result` or `error`.
-
-## Recovery and cleanup
-
-```bash
-forkeep ps --cwd . --open
-forkeep stop "$dispatch_id"
-forkeep retry --task coder --spec-file /tmp/retry.md --json
-forkeep close --task coder --cleanup-worktree
-forkeep close --older-than 24h --cwd . --readonly-only --dry-run
-forkeep close --missing-workspace --dry-run
-forkeep gc --dry-run
-forkeep gc --artifacts --older-than 7d --dry-run
-forkeep daemon status
-```
-
-Stop targets a dispatch's process group. Check `confirmed` before reusing the workspace. Wait for the last dispatch to settle before closing. Closing is permanent. Cleanup refuses dirty worktrees and unmerged commits by default. Review `gc --dry-run` before running `gc`.
-
-By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`), `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
-
-`forkeep gc --artifacts [--older-than <dur>] [--dry-run]` removes `raw.stdout.log`, `raw.stderr.log`, and `events.ndjson` for terminal dispatches of `closed` tasks across all repositories (default 24h since dispatch completion, independent of `worktree_ttl_hours`; use `0` or `0s`/`0m`/`0h`/`0d` for immediate cleanup). Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.
-
-Preview first. Cleanup preserves `final_message.md` and `prompt.txt`, but raw logs cannot be recovered once deleted (including truncated stderr pointers and dispatches without `final_message.md`, such as >16 MiB stdout events). Automation should inspect `result.items[].action` under `--json` even on exit 0.
-
-## Local state
-
-`FORKEEP_HOME` defaults to `~/.forkeep`. It contains `config.json` (optional), `state.db`, `worktrees/`, and `dispatches/<dispatch_id>/` with the prompt, stdout, stderr, and normalized events. Use `FORKEEP_SOCK` to override the socket path.
-
-Worker nesting starts at depth zero. The CLI reads `FORKEEP_DEPTH` from the worker environment for nested spawns. Default settings are shown below.
+Here's a trimmed result from `forkeep wait coder --json`.
 
 ```json
 {
-  "max_depth": 2,
-  "wall_timeout_sec": 2400,
-  "idle_timeout_sec": 300,
-  "default_wait_budget_sec": 180,
-  "daemon_idle_shutdown_sec": 1800,
-  "worktree_ttl_hours": 24,
-  "model_cache_ttl_sec": 3600,
-  "allow_full_access": false,
-  "writable_dirs": [],
-  "agents": {
-    "codex": { "binary": "codex", "disable_mcp": true },
-    "agy": { "binary": "agy" },
-    "claude": { "binary": "claude" },
-    "cursor": { "binary": "agent" }
+  "ok": true,
+  "result": {
+    "all_settled": true,
+    "dispatches": [
+      {
+        "task_name": "coder",
+        "agent_id": "codex",
+        "exec_status": "completed",
+        "work_outcome": "done",
+        "branch_name": "forkeep/task_7b4648d4417d",
+        "resume_command": "cd /Users/you/.forkeep/worktrees/... && codex resume 0195...",
+        "report": {
+          "outcome": "done",
+          "summary": "Implemented LRU cache and added unit tests (go test ./... passed).",
+          "changed_files": ["internal/cache/lru.go", "internal/cache/lru_test.go"]
+        }
+      }
+    ]
   }
 }
 ```
 
-Set `writable_dirs` to specific build or cache directories (prefer narrow cache subdirs such as `~/.m2/repository`, `~/.cargo/registry`, `~/.cargo/git`, `~/Library/Caches/go-build`, or `~/.gradle` for Gradle wrapper/cache builds when a tool home also stores credentials or scripts). Codex and agy receive existing directories only under `workspace_write`. Missing directories are skipped. On fresh and resumed Codex `workspace_write` turns, Forkeep explicitly sets `sandbox_workspace_write.writable_roots` (including `[]` when empty), overriding `writable_roots` in `~/.codex/config.toml` so changes and removals take effect on resume. Forkeep rejects `/` and `$HOME`, and protects host and agent trees including `~/.forkeep`, `~/.codex`, `~/.gemini`, `~/.claude`, `~/.cursor`, `~/.ssh`, `~/.gnupg` and `~/.aws`.
+</details>
 
-Set `idle_timeout_sec` to `0` to disable the idle timeout, or to at least 10 seconds (default 300). Override it per dispatch with `--idle-timeout` on `spawn`, `send`, or `retry`. Forkeep pauses idle checks while tracked Codex commands run and starts a fresh idle window when the last command finishes. The wall timeout and manual stop remain active. Note when upgrading from earlier versions: `idle_timeout_sec: 0` and `--idle-timeout 0` now disable idle checks instead of falling back to 300s / inheriting config, and values between 1 and 9 (or negative values) are now rejected instead of falling back or being accepted.
+Run `forkeep --help` to list commands or `forkeep guide` to read the delegation guide your agent uses.
 
-Set `agents.<id>.binary` to a command on `PATH`, an absolute path or a path starting with `~/`. By default, `agents.codex.disable_mcp` is `true`. Forkeep disables plugins and apps, lists MCP servers in the task workspace and disables each server for that turn. If the probe fails, the turn cannot start. Set this option to `false` if you need MCP or use an older Codex CLI without `codex mcp list --json`.
+## Supported coding agents and requirements
 
-After upgrading the binary or editing `~/.forkeep/config.json`, run `forkeep daemon restart` to apply changes and `forkeep doctor` to verify them.
+`forkeep` runs on macOS and Linux. It relies on Unix domain sockets, POSIX process groups, and `flock`. Windows is unsupported.
+
+You'll need Git (`2.36+` for `--worktree new`) and at least one authenticated agent CLI on your `PATH`. Installing with `go install` or building from source requires Go `1.22.2+` with no CGO dependency.
+
+| Agent ID | Provider CLI | Default Binary | Notes |
+| --- | --- | --- | --- |
+| `codex` | OpenAI Codex CLI | `codex` | Requires `v0.147.0+` for `--approve-for-me`. Disables workspace MCP servers per turn by default for faster startup and better isolation. |
+| `agy` | Antigravity CLI | `agy` | Runs headlessly and tracks token usage and live actions. |
+| `claude` | Claude Code CLI | `claude` | Runs headlessly. |
+| `cursor` | Cursor CLI | `agent` | Discovers models live and parses `stream-json` output. |
+
+The default mode is `readonly`, which always uses the current workspace. Edit tasks default to `--mode edit --worktree new`. Each CLI enforces its own sandbox settings (`readonly`, `workspace_write`, `full_access`). Use only trusted commands with `--setup-cmd` because it runs locally via `sh -c`.
+
+## Configuration and CLI reference
+
+`forkeep` stores local state in `~/.forkeep`. Set `FORKEEP_HOME` to change that directory or `FORKEEP_SOCK` to override the socket path. After upgrading `forkeep` or editing `config.json`, run `forkeep daemon restart && forkeep doctor`.
+
+| Topic | What it covers |
+| --- | --- |
+| [Tasks and Git worktrees](docs/reference.md#task-lifecycle-and-delegation) | Base refs, setup hooks, concurrent edits, and named sessions |
+| [Reports and follow-ups](docs/reference.md#waiting-bounded-reports-and-takeover) | Task outcomes, report archives, interrupts, switching a review to in-place editing, and retry limits |
+| [Logs](docs/reference.md#inspecting-logs) and [cleanup](docs/reference.md#recovery-and-cleanup) | Streaming events, stopping tasks, closing sessions, and removing worktrees and logs |
+| [Local configuration](docs/reference.md#local-state-and-configuration) | Default settings, writable directories, idle timeouts, and Codex MCP pruning |
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
+If you find `forkeep` useful, consider starring the repository.

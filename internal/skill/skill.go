@@ -52,20 +52,23 @@ const CoreGuide = `# Forkeep coordinator guide
    forkeep wait [--any] [--budget-sec 600] coder reviewer --json
    For deep 5-15 min tasks, prefer running wait with --budget-sec 600 in your host's async/background command runner so you wake automatically when it finishes without polling loops.
    If all_settled is false, repeat wait on only the remaining running IDs. Check exec_status and work_outcome separately.
-   wait and ps include resume_command for human takeover in the native CLI if needed.
+   wait --json and ps --json include resume_command for human takeover in the native CLI if needed.
    Summarize worker verification evidence; re-run checks only for a gap or contradiction.
 3. Inspect a page, follow live events, or review changes.
    forkeep logs <dispatch_id> [--raw] [--cursor N] [--limit N] --json
    forkeep logs <dispatch_id> -f [--json]
    forkeep diff --task <id|name> [--stat]
-4. Follow up in the same session with send (add --interrupt to stop/steer a running worker, or --promote-edit to upgrade a readonly task to edit).
+4. Steer or retry existing tasks.
    forkeep send --task <id|name> [--interrupt] [--promote-edit] --body-file /tmp/answer.md --json
    forkeep retry --task <id|name> --spec-file /tmp/brief.md --json
    forkeep stop <dispatch_id>
+   Use send to follow up in the same session (--interrupt stops/steers a running worker; --promote-edit upgrades a readonly task to edit).
+   Keep tasks dormant for follow-ups. On errors or retry_circuit_open, inspect logs and follow next_steps instead of creating a duplicate task.
+5. Close and clean up finished tasks.
    forkeep close --task <id|name> --cleanup-worktree
+   Reuse stable --name partners (coder, reviewer); close finished one-off reviews with forkeep close <name> (close is final).
+   Preview bulk archival with forkeep close --older-than 24h --cwd . --readonly-only --dry-run or forkeep close --missing-workspace --dry-run.
    Preview permanent log cleanup across all repos with forkeep gc --artifacts --dry-run (closed tasks only, default age 24h, preserves prompts and final messages).
-   Reuse stable --name partners (coder, reviewer), close finished one-off reviews with forkeep close <name>, and preview bulk archival with forkeep close --older-than 24h --cwd . --readonly-only --dry-run or forkeep close --missing-workspace --dry-run.
-   Keep the task dormant for follow-ups. Close is final. On errors or retry_circuit_open, inspect logs and follow next_steps instead of creating a duplicate task.
 `
 
 func Guide(topic string) (string, error) {
