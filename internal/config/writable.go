@@ -91,7 +91,10 @@ func checkWritableDir(dir string, p Paths) error {
 		return fmt.Errorf("%q includes home directory %q; configure specific cache or build directories instead", dir, homeRoot)
 	}
 
-	trees := []string{p.DataDir, os.Getenv("CODEX_HOME")}
+	trees := []string{
+		p.DataDir, os.Getenv("CODEX_HOME"), os.Getenv("CODEX_SQLITE_HOME"),
+		os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CURSOR_CONFIG_DIR"),
+	}
 	if p.ConfigPath != "" {
 		realCfg, cfgLinks, err := resolvePathWithChain(p.ConfigPath)
 		if err != nil {

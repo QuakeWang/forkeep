@@ -1,8 +1,16 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -20,6 +28,36 @@ func TestParseWorkerFooter(t *testing.T) {
 	out2, q2, sum2 := ParseWorkerFooter("Added Sub in calc.go.\n`OUTCOME: done`")
 	if out2 != protocol.OutcomeDone || q2 != "" || sum2 != "Added Sub in calc.go." {
 		t.Fatalf("unexpected parse2: outcome=%s q=%q sum=%q", out2, q2, sum2)
+	}
+}
+
+func TestParseWorkerFooterTrailingBlock(t *testing.T) {
+	for _, body := range []string{
+		"Example:\nOUTCOME: blocked\nQUESTION: In the body?\nMore details.",
+		"Example:\n```text\nOUTCOME: blocked\nQUESTION: In a fence?\n```",
+	} {
+		out, q, sum := ParseWorkerFooter(body)
+		if out != protocol.OutcomeDone || q != "" || sum != body {
+			t.Errorf("body without footer: outcome=%s q=%q sum=%q", out, q, sum)
+		}
+		out, q, sum = ParseWorkerFooter(body + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?\n\n")
+		if out != protocol.OutcomeNeedsClarification || q != "Proceed?" || sum != body {
+			t.Errorf("body with footer: outcome=%s q=%q sum=%q", out, q, sum)
+		}
+	}
+	body := "Example:\nOUTCOME: blocked\nQUESTION: Example?"
+	out, q, sum := ParseWorkerFooter(body + "\n\nOUTCOME: findings_reported")
+	if out != protocol.OutcomeFindingsReported || q != "" || sum != body {
+		t.Errorf("blank line boundary: outcome=%s q=%q sum=%q", out, q, sum)
+	}
+}
+
+func TestBuildWorkerEnvSanitizesOnlyInheritedAgentState(t *testing.T) {
+	t.Setenv("CLAUDECODE", "parent")
+	t.Setenv("CODEX_CI", "parent")
+	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"CODEX_CI=worker"}})
+	if slices.Contains(env, "CLAUDECODE=parent") || slices.Contains(env, "CODEX_CI=parent") || !slices.Contains(env, "CODEX_CI=worker") {
+		t.Fatal("expected only explicit agent state in worker environment")
 	}
 }
 
@@ -136,6 +174,78 @@ func TestRunUsageAggregation(t *testing.T) {
 	}
 }
 
+func TestRunLogsExitSummary(t *testing.T) {
+	const crashScript = `i=0
+	while [ "$i" -lt 11 ]; do
+	  printf 'diagnostic\n\n' >&2
+	  i=$((i + 1))
+	done
+	printf 'last diagnostic' >&2
+	exit 7`
+	for _, tc := range []struct {
+		name        string
+		status      protocol.ExecStatus
+		script      string
+		exitCode    string
+		stderrLines int
+		wantLaunch  bool
+		errorPrefix string
+	}{
+		{"completed", protocol.ExecCompleted, `printf '%s\n' MSG TURN_DONE`, "0", 0, true, ""},
+		{"crashed", protocol.ExecCrashed, crashScript, "7", 23, true, ""},
+		{"provider_error", protocol.ExecCrashed, "echo ERR_MSG", "0", 0, true, "flush failed"},
+		{"pre_launch_cancel", protocol.ExecStopped, "exit 0", "none", 0, false, "stopped"},
+		{"start_failed", protocol.ExecStartFailed, "exit 0", "none", 0, true, "start "},
+		{"missing_binary", protocol.ExecStartFailed, "", "none", 0, false, "binary "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			params := RunParams{
+				DispatchID: "disp_summary", ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+				Driver: stubTurnDriver{script: tc.script}, LogWriter: &buf,
+			}
+			ctx := context.Background()
+			agentID := "stub"
+			switch tc.name {
+			case "pre_launch_cancel":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			case "start_failed":
+				// LookPath still resolves sh, but cmd.Start cannot enter this directory.
+				params.WorkDir = filepath.Join(params.WorkDir, "missing")
+			case "missing_binary":
+				params.Driver = driver.CodexDriver{Binary: filepath.Join(params.WorkDir, "missing")}
+				params.LaunchSpec.Sandbox = protocol.SandboxReadonly
+				agentID = "codex"
+			}
+			res := Run(ctx, params)
+			exitCode := "none"
+			if res.HasExitCode {
+				exitCode = strconv.Itoa(res.ExitCode)
+			}
+			if res.ExecStatus != tc.status || exitCode != tc.exitCode || !strings.HasPrefix(res.ErrorMessage, tc.errorPrefix) {
+				t.Fatalf("unexpected run result: %+v", res)
+			}
+			pattern := "^"
+			if tc.wantLaunch {
+				pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] launch dispatch=disp_summary agent=%s [^\n]+\n`, agentID)
+			}
+			pattern += fmt.Sprintf(`(\S+Z) \[supervisor\] exit dispatch=disp_summary agent=%s status=%s exit_code=%s duration_ms=[0-9]+ stderr_lines=%d\n$`,
+				agentID, tc.status, tc.exitCode, tc.stderrLines)
+			match := regexp.MustCompile(pattern).FindStringSubmatch(buf.String())
+			if match == nil {
+				t.Fatalf("expected log matching %q, got %q", pattern, buf.String())
+			}
+			for _, stamp := range match[1:] {
+				if _, err := time.Parse(time.RFC3339, stamp); err != nil {
+					t.Errorf("invalid RFC3339 timestamp %q: %v", stamp, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRunIdleWatchdog(t *testing.T) {
 	const idle = 200 * time.Millisecond
 	const wall = 600 * time.Millisecond
@@ -163,7 +273,9 @@ func TestRunIdleWatchdog(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, wall)
 				defer cancel()
 			}
+			var logs bytes.Buffer
 			p := RunParams{
+				DispatchID: "disp_watchdog", LogWriter: &logs,
 				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubTurnDriver{script: tc.script},
 				IdleTimeout: idle, DisableIdleTimeout: tc.disableIdle, WallTimeout: 4 * time.Second,
 			}
@@ -176,6 +288,10 @@ func TestRunIdleWatchdog(t *testing.T) {
 			if res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantError {
 				t.Fatalf("unexpected result: %+v", res)
 			}
+			wantExit := fmt.Sprintf("[supervisor] exit dispatch=disp_watchdog agent=stub status=%s exit_code=%d ", tc.wantStatus, res.ExitCode)
+			if !strings.Contains(logs.String(), wantExit) {
+				t.Errorf("missing %q in %q", wantExit, &logs)
+			}
 			if strings.Contains(tc.script, "echo MSG") && res.LastMessage == "" {
 				t.Fatalf("worker did not reach the message after the silent interval: %+v", res)
 			}
@@ -183,6 +299,119 @@ func TestRunIdleWatchdog(t *testing.T) {
 				t.Fatal("expected an oversized stdout line")
 			}
 		})
+	}
+}
+
+func TestRunIdleWatchdogUsesAwakeClock(t *testing.T) {
+	t.Parallel()
+	const idle = 120 * time.Millisecond
+	t.Run("paused", func(t *testing.T) {
+		res := runWithAwakeClock(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+			Driver:      stubTurnDriver{script: "sleep 0.3; echo MSG"},
+			IdleTimeout: idle, WallTimeout: 4 * time.Second,
+		}, func() time.Duration { return 0 })
+		if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || res.LastMessage == "" {
+			t.Fatalf("expected completion after paused clock: %+v", res)
+		}
+	})
+	t.Run("resumed", func(t *testing.T) {
+		var awakeNs atomic.Int64
+		var logs bytes.Buffer
+		res := runWithAwakeClock(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), LogWriter: &logs,
+			Driver:      stubTurnDriver{script: "echo MSG; exec sleep 10"},
+			IdleTimeout: idle, WallTimeout: 4 * time.Second,
+			OnEvent: func(protocol.NormalizedEvent) {
+				// Pause halfway through the idle window, then resume without new output.
+				awakeNs.Store(int64(idle / 2))
+				time.Sleep(2 * idle)
+				awakeNs.Store(int64(time.Second))
+			},
+		}, func() time.Duration { return time.Duration(awakeNs.Load()) })
+		if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" ||
+			!strings.Contains(logs.String(), " last_activity_age=1s\n") {
+			t.Fatalf("expected idle timeout after 1s awake: result=%+v logs=%s", res, &logs)
+		}
+	})
+	for _, tc := range []struct{ stream, redirect string }{{"stdout", ""}, {"stderr", " >&2"}} {
+		t.Run(tc.stream, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dir := t.TempDir()
+			raw := filepath.Join(dir, "raw."+tc.stream+".log")
+			var started, checked atomic.Bool
+			awakeSince := func() time.Duration {
+				if !started.Swap(true) {
+					return 0
+				}
+				// The raw byte is written only after the pipe read records activity.
+				if info, err := os.Stat(raw); err != nil || info.Size() == 0 {
+					return 3 * idle / 4
+				}
+				if checked.Swap(true) {
+					cancel() // The worker survived the first check past the original deadline.
+				}
+				return 5 * idle / 4
+			}
+			res := runWithAwakeClock(ctx, RunParams{
+				ArtifactDir: dir, WorkDir: t.TempDir(),
+				Driver:      stubTurnDriver{script: "printf x" + tc.redirect + "; exec sleep 10 >&- 2>&-"},
+				IdleTimeout: idle, WallTimeout: 4 * time.Second,
+			}, awakeSince)
+			if res.ExecStatus != protocol.ExecStopped {
+				t.Fatalf("expected pipe activity to keep worker alive until cancellation: %+v", res)
+			}
+		})
+	}
+}
+
+func TestRunStallWarningOncePerIdleWindow(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var logs bytes.Buffer
+	var received atomic.Bool
+	var before, after atomic.Int32
+	awakeSince := func() time.Duration {
+		if received.Load() {
+			if after.Add(1) <= 2 {
+				return 2 * time.Second
+			}
+			return 3 * time.Second
+		}
+		switch before.Add(1) {
+		case 1:
+			return 0
+		case 3:
+			// Allow output only after the watchdog has observed the first stall twice.
+			if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		return time.Second
+	}
+	res := runWithAwakeClock(context.Background(), RunParams{
+		DispatchID: "disp_stall", ArtifactDir: t.TempDir(), WorkDir: dir, LogWriter: &logs,
+		Driver:        stubTurnDriver{script: "while [ ! -f ready ]; do sleep 0.01; done; echo MSG; exec sleep 20"},
+		IdleWarnAfter: time.Second, IdleTimeout: 2 * time.Second, WallTimeout: 8 * time.Second,
+		OnEvent: func(protocol.NormalizedEvent) { received.Store(true) },
+	}, awakeSince)
+	if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" || res.LastMessage == "" {
+		t.Fatalf("expected activity between warnings and a final timeout: %+v, logs=%s", res, &logs)
+	}
+	warning := regexp.MustCompile(`\[supervisor\] stall_warning dispatch=disp_stall pgid=\d+ idle_age=1s idle_timeout=2s\n`)
+	if len(warning.FindAllString(logs.String(), -1)) != 2 || strings.Count(logs.String(), "stall_warning") != 2 ||
+		!strings.Contains(logs.String(), "kind=idle") || !strings.Contains(logs.String(), "last_activity_age=2s") {
+		t.Fatalf("unexpected watchdog logs: %s", &logs)
+	}
+}
+
+func TestStoreMaxInt64(t *testing.T) {
+	var last atomic.Int64
+	storeMaxInt64(&last, 10)
+	storeMaxInt64(&last, 5)
+	if got := last.Load(); got != 10 {
+		t.Fatalf("out-of-order activity: got %d, want 10", got)
 	}
 }
 
@@ -228,10 +457,12 @@ func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
 	}
 
 	// Case B: Turn finishes, then process hangs past TeardownGrace; supervisor kills PGID within grace and preserves result.
+	var logs bytes.Buffer
 	start := time.Now()
 	resB := Run(context.Background(), RunParams{
 		TaskID:        "task_b",
 		DispatchID:    "disp_b",
+		LogWriter:     &logs,
 		ArtifactDir:   t.TempDir(),
 		WorkDir:       t.TempDir(),
 		Driver:        stubTurnDriver{script: "echo MSG; echo TURN_DONE; sleep 30"},
@@ -242,6 +473,10 @@ func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 6*time.Second || resB.ExecStatus != protocol.ExecCompleted ||
 		!strings.Contains(resB.ErrorMessage, "teardown grace") || !strings.Contains(resB.LastMessage, "All checks passed.") {
 		t.Fatalf("expected teardown-grace kill preserving completed turn (<6s), elapsed=%v res=%+v", elapsed, resB)
+	}
+	_, afterGrace, ok := strings.Cut(logs.String(), "[supervisor] teardown_grace_exceeded dispatch=disp_b ")
+	if !ok || !strings.Contains(afterGrace, "[supervisor] exit dispatch=disp_b agent=stub status=completed ") {
+		t.Errorf("expected completed exit after teardown grace: %q", &logs)
 	}
 }
 
@@ -548,6 +783,86 @@ sleep 30`,
 		!strings.Contains(resC.ErrorMessage, "teardown grace") ||
 		!strings.Contains(resC.ErrorMessage, "flush failed") {
 		t.Fatalf("expected teardown grace timeout after EventError to preserve error cause, got %+v", resC)
+	}
+}
+
+func TestRunErrorPrecedenceAndRecovery(t *testing.T) {
+	const (
+		policy    = "Request violates our usage policy"
+		flagged   = "Flagged for possible cybersecurity risk"
+		transient = `{"type":"error","message":"` + policy + `"}`
+		hard      = `{"type":"turn.failed","error":{"message":"` + flagged + `"}}`
+		message   = `{"type":"item.completed","item":{"type":"agent_message","text":"recovered"}}`
+		reconnect = `{"type":"error","message":"Reconnecting... 1/5"}`
+		fallback  = `{"type":"turn.failed"}`
+	)
+	failed := func(msg string) string { return fmt.Sprintf(`{"type":"turn.failed","message":%q}`, msg) }
+	for _, tc := range []struct {
+		events []string
+		exit   int
+		status protocol.ExecStatus
+		want   string
+		kind   protocol.FailureKind
+	}{
+		{[]string{hard, message, reconnect, `{"type":"turn.completed"}`}, 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{hard, message}, 1, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{reconnect, message, `{"type":"turn.completed"}`}, 0, protocol.ExecCompleted, "", ""},
+		{[]string{transient, failed("unknown error. ")}, 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
+		{[]string{hard, failed("Turn failed!\n")}, 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{transient, fallback}, 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
+		{[]string{transient, failed("upstream 500")}, 0, protocol.ExecCrashed, "upstream 500", protocol.FailureProcessCrashed},
+		{[]string{hard, failed("backend crash")}, 0, protocol.ExecCrashed, "backend crash", protocol.FailureProcessCrashed},
+		{[]string{transient, message, failed("unknown error")}, 0, protocol.ExecCrashed, "unknown error", protocol.FailureProcessCrashed},
+		{[]string{failed("reset"), transient, fallback}, 0, protocol.ExecCrashed, "reset", protocol.FailureProcessCrashed},
+		{[]string{transient, reconnect}, 0, protocol.ExecCrashed, "Reconnecting... 1/5", protocol.FailureProcessCrashed},
+	} {
+		script := fmt.Sprintf(`printf '%%s\n' '%s'; exit %d`, strings.Join(tc.events, "' '"), tc.exit)
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+			Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
+		})
+		kind, _ := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
+		if res.ExecStatus != tc.status || !res.HasExitCode || res.ExitCode != tc.exit || res.ErrorMessage != tc.want ||
+			kind != tc.kind || (slices.Contains(tc.events, message) && res.LastMessage != "recovered") {
+			t.Errorf("%v: want %s %q (%s), got %+v (%s)", tc.events, tc.status, tc.want, tc.kind, res, kind)
+		}
+	}
+}
+
+func TestRunTruncatedFailurePreservation(t *testing.T) {
+	msg := strings.Repeat("\u20ac", 1700) + " Request violates our usage policy"
+	const policy, denied = protocol.FailureSafetyPolicy, protocol.FailurePermissionDenied
+	codex := `{"type":"turn.failed","error":{"message":"` + msg + `"}}`
+	agy := `{"event":"result","result":{"status":"ERROR","error":"` + msg + `"`
+	for _, tc := range []struct {
+		agent, line string
+		status      protocol.ExecStatus
+		want        protocol.FailureKind
+	}{
+		{"codex", codex, protocol.ExecCrashed, policy},
+		{"codex", codex, protocol.ExecTimedOut, policy},
+		{"codex", `{"type":"turn.failed"}'; echo '` + msg + `' >&2; true '`, protocol.ExecCrashed, policy},
+		{"agy", agy + `}}`, protocol.ExecCrashed, policy},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecCrashed, denied},
+		{"agy", agy + `,"denied_actions":["command"]}}`, protocol.ExecTimedOut, denied},
+	} {
+		script, timeout := "echo '"+tc.line+"'", 5*time.Second
+		if tc.status == protocol.ExecTimedOut {
+			script, timeout = script+"; exec sleep 10", 500*time.Millisecond
+		}
+		var drv driver.Driver = stubAgyDriver{script: script}
+		if tc.agent == "codex" {
+			drv = usageDriver{stubTurnDriver: stubTurnDriver{script: script}}
+		}
+		res := Run(context.Background(), RunParams{Driver: drv, ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: timeout})
+		kind, retry := protocol.ClassifyFailure(res.ExecStatus, tc.agent, res.ErrorMessage)
+		if res.ExecStatus != tc.status || kind != tc.want || retry == nil || *retry ||
+			!utf8.ValidString(res.ErrorMessage) || !strings.HasSuffix(res.ErrorMessage, summaryTruncationNotice) ||
+			strings.HasPrefix(res.ErrorMessage, protocol.SafetyPolicyRejectedPrefix) != (tc.want == policy) ||
+			(tc.want == policy && len(res.ErrorMessage) > MaxSummaryBytes) ||
+			(tc.status == protocol.ExecTimedOut && !strings.Contains(res.ErrorMessage, "wall timeout after provider error: ")) {
+			t.Errorf("%s %s: want %s, got %s/%s: %.120s", tc.agent, tc.status, tc.want, res.ExecStatus, kind, res.ErrorMessage)
+		}
 	}
 }
 

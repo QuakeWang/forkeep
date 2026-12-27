@@ -54,20 +54,32 @@ func (e *Engine) Wait(ctx context.Context, req protocol.WaitRequest) (protocol.W
 		e.mu.Unlock()
 	}()
 
+	budgetExhausted := false
 	for {
 		resp, anySettled, err := e.buildWaitResponse(ctx, dispatchIDs, req.Any)
+		if err := ctx.Err(); err != nil {
+			return protocol.WaitResponse{}, err
+		}
 		if err != nil {
 			return protocol.WaitResponse{}, err
 		}
-		if resp.AllSettled || (req.Any && anySettled) {
+		switch {
+		case resp.AllSettled:
+			resp.WaitReason = protocol.WaitReasonAllSettled
+			return resp, nil
+		case req.Any && anySettled:
+			resp.WaitReason = protocol.WaitReasonAnySettled
+			return resp, nil
+		case budgetExhausted:
+			resp.WaitReason = protocol.WaitReasonBudgetExhausted
 			return resp, nil
 		}
 		select {
 		case <-ctx.Done():
-			return resp, nil
+			return protocol.WaitResponse{}, ctx.Err()
 		case <-deadline.C:
-			resp, _, err = e.buildWaitResponse(ctx, dispatchIDs, req.Any)
-			return resp, err
+			// Refresh once more in case settlement raced the deadline.
+			budgetExhausted = true
 		case <-notifyCh:
 		}
 	}
@@ -85,12 +97,21 @@ func (e *Engine) resolveWaitTargets(ctx context.Context, rawSelectors []string, 
 		if !strings.HasPrefix(sel, "disp_") {
 			task, err := e.resolveTask(ctx, sel, cwd)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, err
 			}
 			if task.ActiveDispatchID != "" {
 				dispID = task.ActiveDispatchID
 			} else {
 				d, err := e.store.LatestDispatch(ctx, task.ID)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				if errors.Is(err, store.ErrNotFound) {
 					return nil, notFoundErr("dispatch", sel)
 				}
@@ -154,13 +175,16 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 
 	for _, id := range ids {
 		d, err := e.store.GetDispatch(ctx, id)
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			return protocol.WaitResponse{}, false, notFoundErr("dispatch", id)
 		}
-		task, _ := e.store.GetTask(ctx, d.TaskID)
-		elapsed := now - d.StartedAt
-		if d.EndedAt > 0 {
-			elapsed = d.EndedAt - d.StartedAt
+		if err != nil {
+			return protocol.WaitResponse{}, false, err
+		}
+		task, taskErr := e.store.GetTask(ctx, d.TaskID)
+		asOf := now
+		if d.ExecStatus.IsTerminal() && d.EndedAt > 0 {
+			asOf = d.EndedAt
 		}
 		var recent []string
 		if d.ExecStatus == protocol.ExecRunning {
@@ -170,32 +194,39 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			}
 		}
 
+		var resumeCommand string
 		if d.ExecStatus.IsTerminal() {
 			anySettled = true
+			if taskErr == nil {
+				resumeCommand = e.resumeHint(task, d.AgentID, d.ProviderSessionID)
+			}
 		} else {
 			allSettled = false
 			runningIDs = append(runningIDs, d.ID)
 		}
 		items = append(items, protocol.WaitDispatchItem{
-			DispatchID:         d.ID,
-			TaskID:             d.TaskID,
-			TaskName:           task.Name,
-			AgentID:            d.AgentID,
-			ResolvedModel:      d.ResolvedModel,
-			ResolvedEffort:     d.ResolvedEffort,
-			ExecStatus:         d.ExecStatus,
-			WorkOutcome:        d.WorkOutcome,
-			ElapsedSec:         max(0, elapsed),
-			LastActivityAgeSec: max(0, now-d.LastActivityAt),
-			TurnCount:          d.SeqNo,
-			WorktreePath:       task.WorktreePath,
-			BranchName:         task.BranchName,
-			ArtifactDir:        d.ArtifactDir,
-			ResumeCommand:      e.resumeHint(task, d.AgentID, d.ProviderSessionID),
-			ExitCode:           d.ExitCode,
-			ErrorMessage:       d.ErrorMessage,
-			RecentActions:      recent,
-			Report:             d.Report,
+			DispatchID:          d.ID,
+			TaskID:              d.TaskID,
+			TaskName:            task.Name,
+			AgentID:             d.AgentID,
+			ResolvedModel:       d.ResolvedModel,
+			ResolvedEffort:      d.ResolvedEffort,
+			ResolvedServiceTier: d.ResolvedServiceTier,
+			ExecStatus:          d.ExecStatus,
+			WorkOutcome:         d.WorkOutcome,
+			ElapsedSec:          max(0, asOf-d.StartedAt),
+			LastActivityAgeSec:  max(0, asOf-d.LastActivityAt),
+			TurnCount:           d.SeqNo,
+			WorktreePath:        task.WorktreePath,
+			BranchName:          task.BranchName,
+			ArtifactDir:         d.ArtifactDir,
+			ResumeCommand:       resumeCommand,
+			ExitCode:            d.ExitCode,
+			ErrorMessage:        d.ErrorMessage,
+			FailureKind:         d.FailureKind,
+			Retryable:           d.Retryable,
+			RecentActions:       recent,
+			Report:              d.Report,
 		})
 	}
 
@@ -223,8 +254,10 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				}
 			}
 			canResume := isCurrentDormant && it.ResumeCommand != ""
-			if isCurrentDormant && it.AgentID == "agy" && isAgyPermissionDeniedError(it.ErrorMessage) {
+			if isCurrentDormant && it.AgentID == "agy" && it.FailureKind == protocol.FailurePermissionDenied {
 				parts = append(parts, agyPermissionDeniedSteps(it, tk, latestDisp, canResume, e.paths.ConfigPath)...)
+			} else if isCurrentDormant && it.FailureKind == protocol.FailureSafetyPolicy {
+				parts = append(parts, fmt.Sprintf("Inspect the safety policy rejection with `forkeep logs %s --json`. Rephrase the prompt or narrow the scope before retrying. For authorized security work, check your provider's policy and access requirements.", it.DispatchID))
 			} else if canResume && it.ExecStatus == protocol.ExecTimedOut {
 				var timeoutFlag string
 				switch it.ErrorMessage {
@@ -257,15 +290,6 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		Dispatches: items,
 		NextSteps:  nextSteps,
 	}, anySettled, nil
-}
-
-func isAgyPermissionDeniedError(msg string) bool {
-	const prefix = "agy headless permission denied"
-	if strings.HasPrefix(msg, prefix) {
-		return true
-	}
-	_, after, ok := strings.Cut(msg, " after provider error: ")
-	return ok && strings.HasPrefix(after, prefix)
 }
 
 func agyPermissionDeniedSteps(it protocol.WaitDispatchItem, tk protocol.Task, latestDisp protocol.Dispatch, canResume bool, configPath string) []string {
@@ -471,19 +495,30 @@ func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCRes
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
 	maxHr := req.MaxAgeHr
-	if maxHr <= 0 {
+	if maxHr == 0 {
 		maxHr = e.cfg.WorktreeTTLHours
+	}
+	if err := config.ValidateWorktreeTTLHours(maxHr); err != nil {
+		return protocol.GCResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "max_age_hours " + err.Error()}
 	}
 	cutoff := time.Now().Add(-time.Duration(maxHr) * time.Hour).Unix()
 	tasks, err := e.store.ListGCTargetTasks(ctx, cutoff)
 	if err != nil {
 		return protocol.GCResponse{}, err
 	}
-	var items []protocol.GCItem
+	items := make([]protocol.GCItem, 0)
 	for _, t := range tasks {
 		if t.Status == protocol.TaskClosed {
 			if _, statErr := os.Stat(t.WorktreePath); errors.Is(statErr, os.ErrNotExist) {
-				continue
+				pending, err := workspace.HasPendingWorktreeCleanup(ctx, t.RepoRoot, t.WorktreePath, t.BranchName)
+				if err != nil {
+					items = append(items, protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath,
+						Action: "retained_dirty", Reason: "worktree_lookup_failed: " + err.Error()})
+					continue
+				}
+				if !pending {
+					continue
+				}
 			}
 		}
 		active, aerr := e.findRunningTaskInPath(ctx, t.ID, t.WorktreePath)
@@ -505,7 +540,7 @@ func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCRes
 			})
 			continue
 		}
-		safe, reason := workspace.CanSafeRemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BaseCommit)
+		safe, reason := workspace.CanSafeRemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, t.BaseCommit)
 		item := protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath, Reason: reason}
 		switch {
 		case !safe:
@@ -515,8 +550,15 @@ func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCRes
 		default:
 			if err := workspace.RemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, false); err != nil {
 				item.Action, item.Reason = "retained_dirty", err.Error()
+				if errors.Is(err, workspace.ErrBranchDeleteFailed) {
+					item.Action = "partial_cleanup"
+				}
+			} else if err := e.store.UpdateTaskStatus(ctx, t.ID, protocol.TaskClosed); err != nil {
+				return protocol.GCResponse{}, &protocol.ErrorBody{
+					Code:    "store_error",
+					Message: fmt.Sprintf("Worktree %s removed but failed to close task %s: %v", t.WorktreePath, t.ID, err),
+				}
 			} else {
-				_ = e.store.UpdateTaskStatus(ctx, t.ID, protocol.TaskClosed)
 				item.Action = "removed"
 			}
 		}

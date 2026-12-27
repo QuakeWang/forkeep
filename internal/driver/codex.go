@@ -7,10 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/version"
@@ -34,12 +39,77 @@ func (d CodexDriver) ResumeHint(sessionID, workDir string) string {
 	return formatResumeHint(workDir, d.BinaryName(), "resume", sessionID)
 }
 
+type codexEffortKey struct {
+	path    string
+	target  string
+	size    int64
+	modTime int64
+	resume  bool
+}
+
+var (
+	codexEffortProbeTimeout = 3 * time.Second
+	codexEffortMu           sync.Mutex
+	codexEffortProbes       = make(map[codexEffortKey]func() bool)
+)
+
+func (d CodexDriver) supportsEffort(resume bool) bool {
+	path, err := exec.LookPath(d.BinaryName())
+	if err != nil {
+		return false
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	target := path
+	if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil {
+		target = resolved
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return false
+	}
+	key := codexEffortKey{path, target, info.Size(), info.ModTime().UnixNano(), resume}
+	// Share in-flight probes without blocking unrelated binaries or subcommands.
+	codexEffortMu.Lock()
+	probe := codexEffortProbes[key]
+	if probe == nil {
+		probe = sync.OnceValue(key.probe)
+		codexEffortProbes[key] = probe
+	}
+	codexEffortMu.Unlock()
+	return probe()
+}
+
+func (key codexEffortKey) probe() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), codexEffortProbeTimeout)
+	defer cancel()
+	args := []string{"exec", "--help"}
+	if key.resume {
+		args = []string{"exec", "resume", "--help"}
+	}
+	cmd := probeCommand(ctx, key.path, args...)
+	var stdout, stderr probeOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := runProbeCommand(cmd); err != nil || ctx.Err() != nil {
+		codexEffortMu.Lock()
+		delete(codexEffortProbes, key)
+		codexEffortMu.Unlock()
+		return false
+	}
+	return stdout.hasFlag("--effort") || stderr.hasFlag("--effort")
+}
+
 func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	resume := spec.ResumeSessionID != ""
+	if resume && spec.ServiceTier != "" {
+		return CommandSpec{}, errors.New("codex exec resume does not support --service-tier")
+	}
 	if d.DisableMCP && spec.MCPPolicy == nil {
 		return CommandSpec{}, errors.New("codex MCP pruning enabled without prepared MCP policy")
 	}
 
-	resume := spec.ResumeSessionID != ""
 	args := []string{"exec"}
 	if resume {
 		args = append(args, "resume")
@@ -52,14 +122,24 @@ func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 		args = append(args, "-m", spec.Model)
 	}
 	if spec.Effort != "" {
-		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+		if d.supportsEffort(resume) {
+			args = append(args, "--effort", spec.Effort)
+		} else {
+			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+		}
+	}
+	if spec.ServiceTier != "" {
+		if strings.ContainsFunc(spec.ServiceTier, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return CommandSpec{}, errors.New("invalid --service-tier: whitespace and control characters are not allowed")
+		}
+		args = append(args, "--service-tier", spec.ServiceTier)
 	}
 	switch spec.Sandbox {
 	case protocol.SandboxReadonly:
 		if resume {
 			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 		} else {
-			args = append(args, "-s", "read-only")
+			args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
 		}
 	case protocol.SandboxWorkspaceWrite:
 		if resume {
@@ -159,6 +239,10 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 					return nil
 				}
 				ev.ToolPhase = protocol.ToolPhaseCompleted
+				if f, ok := item["exit_code"].(float64); ok && math.Trunc(f) == f && f >= math.MinInt32 && f <= math.MaxInt32 {
+					code := int(f)
+					ev.ExitCode = &code
+				}
 			} else {
 				cmdStr, _ := item["command"].(string)
 				if cmdStr == "" && itemID == "" {
@@ -198,14 +282,17 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				msg, _ = errObj["message"].(string)
 			}
 		}
-		if msg == "" {
+		fallback := msg == ""
+		if fallback {
 			msg = string(line)
 		}
 		return []protocol.NormalizedEvent{{
-			Timestamp: now,
-			Kind:      protocol.EventError,
-			Text:      msg,
-			Raw:       append([]byte(nil), line...),
+			Timestamp:     now,
+			Kind:          protocol.EventError,
+			ErrorFallback: fallback,
+			TerminalError: evType == "turn.failed",
+			Text:          msg,
+			Raw:           append([]byte(nil), line...),
 		}}
 	}
 	return nil
@@ -256,7 +343,7 @@ func parseCodexUsage(v any) *protocol.TokenUsage {
 	return u
 }
 
-// ListModels queries live models and supported reasoning efforts via `codex app-server` JSON-RPC.
+// ListModels queries live models, reasoning efforts and service tiers via `codex app-server` JSON-RPC.
 func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error) {
 	path, err := exec.LookPath(d.BinaryName())
 	if err != nil {
@@ -366,6 +453,10 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 					SupportedReasoningEfforts []struct {
 						ReasoningEffort string `json:"reasoningEffort"`
 					} `json:"supportedReasoningEfforts"`
+					ServiceTiers []struct {
+						ID string `json:"id"`
+					} `json:"serviceTiers"`
+					AdditionalSpeedTiers []string `json:"additionalSpeedTiers"`
 				} `json:"data"`
 				NextCursor string `json:"nextCursor"`
 			}
@@ -393,13 +484,29 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 						efforts = append(efforts, strings.ToLower(e.ReasoningEffort))
 					}
 				}
+				var tiers []string
+				addTier := func(id string) {
+					tier := strings.TrimSpace(id)
+					if tier != "" && !slices.ContainsFunc(tiers, func(existing string) bool { return strings.EqualFold(existing, tier) }) {
+						tiers = append(tiers, tier)
+					}
+				}
+				for _, tier := range row.ServiceTiers {
+					addTier(tier.ID)
+				}
+				if len(tiers) == 0 {
+					for _, tier := range row.AdditionalSpeedTiers {
+						addTier(tier)
+					}
+				}
 				models = append(models, protocol.ModelInfo{
-					AgentID:          d.ID(),
-					ID:               id,
-					DisplayName:      label,
-					SupportedEfforts: efforts,
-					DefaultEffort:    strings.ToLower(row.DefaultReasoningEffort),
-					IsDefault:        row.IsDefault,
+					AgentID:               d.ID(),
+					ID:                    id,
+					DisplayName:           label,
+					SupportedEfforts:      efforts,
+					SupportedServiceTiers: tiers,
+					DefaultEffort:         strings.ToLower(row.DefaultReasoningEffort),
+					IsDefault:             row.IsDefault,
 				})
 			}
 			pendingCursor = page.NextCursor

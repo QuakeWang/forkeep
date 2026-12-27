@@ -74,6 +74,57 @@ func TestOpenSchemaVersion(t *testing.T) {
 	checkState(db, 99, "delete")
 }
 
+func TestDispatchServiceTier(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := Open(path)
+	check(err)
+	legacy := protocol.Dispatch{ID: "old", TaskID: "old", ResolvedEffort: "high"}
+	check(s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false))
+	_, err = s.db.Exec("ALTER TABLE dispatches DROP COLUMN resolved_service_tier")
+	check(err)
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	task := protocol.Task{ID: "task", Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
+	first := protocol.Dispatch{ID: "first", TaskID: task.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
+		AgentID: "codex", ProviderSessionID: "s1", ResolvedServiceTier: "fast", ExecStatus: protocol.ExecCompleted}
+	check(s.CreateTaskAndDispatch(ctx, task, first, false))
+	for _, next := range []protocol.Dispatch{
+		{ID: "send", Kind: protocol.DispatchFollowup, ProviderSessionID: "s1"},
+		{ID: "retry", Kind: protocol.DispatchRetry, ProviderSessionID: "s2", ResolvedServiceTier: "default"},
+	} {
+		next.TaskID, next.AgentID, next.ExecStatus = task.ID, "codex", protocol.ExecRunning
+		_, err = s.StartFollowupOrRetryDispatch(ctx, task.ID, next, next.Kind == protocol.DispatchRetry, false, false)
+		check(err)
+		_, err = s.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0)
+		check(err)
+	}
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	for id, want := range map[string]string{"old": "", "first": "fast", "send": "", "retry": "default"} {
+		got, err := s.GetDispatch(ctx, id)
+		if err != nil || got.ResolvedServiceTier != want || (id == "old" && got.ResolvedEffort != "high") {
+			t.Errorf("dispatch %s: got %+v, %v, want tier %q", id, got, err, want)
+		}
+	}
+	for session, want := range map[string]string{"s1": "fast", "s2": "default", "missing": ""} {
+		if got, err := s.SessionServiceTier(ctx, task.ID, "codex", session); err != nil || got != want {
+			t.Errorf("session %s: got %q, %v, want %q", session, got, err, want)
+		}
+	}
+}
+
 func TestListGCArtifactCandidates(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
@@ -242,6 +293,71 @@ func TestDormantCurrentTasks(t *testing.T) {
 	}
 }
 
+func newDispatchStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestDispatchLastActivity(t *testing.T) {
+	ctx, s := context.Background(), newDispatchStore(t)
+	for _, op := range []string{"settle", "stop"} {
+		for _, tc := range []struct{ last, want int64 }{{-1, 100}, {0, 100}, {90, 100}, {120, 120}} {
+			id := fmt.Sprintf("%s_%d", op, tc.last)
+			d := protocol.Dispatch{ID: id, TaskID: "task_" + id, ExecStatus: protocol.ExecRunning, LastActivityAt: 100}
+			err := s.CreateTaskAndDispatch(ctx, protocol.Task{ID: d.TaskID, Status: protocol.TaskRunning, ActiveDispatchID: id}, d, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ok bool
+			if op == "settle" {
+				ok, err = s.SettleDispatch(ctx, id, protocol.ExecCompleted, nil, nil, "", "", "", tc.last)
+			} else {
+				_, ok, err = s.StopDispatch(ctx, id, "stop", tc.last)
+			}
+			got, readErr := s.GetDispatch(ctx, id)
+			if err != nil || !ok || readErr != nil || got.LastActivityAt != tc.want || got.EndedAt <= tc.want {
+				t.Errorf("%s: got %+v, want activity %d, errors: %v, %v", id, got, tc.want, err, readErr)
+			}
+		}
+	}
+}
+
+func TestDispatchFailureClassification(t *testing.T) {
+	ctx, s := context.Background(), newDispatchStore(t)
+	yes, no := true, false
+	const denied = "agy headless permission denied: command"
+	const timeout = "worker exceeded wall timeout after provider error: "
+	for i, tc := range []struct {
+		status         protocol.ExecStatus
+		agent, message string
+		kind           protocol.FailureKind
+		retry          *bool
+	}{
+		{protocol.ExecCompleted, "agy", denied, "", nil},
+		{protocol.ExecStartFailed, "codex", "violates our usage policy", protocol.FailureStartFailed, &yes},
+		{protocol.ExecCrashed, "codex", denied, protocol.FailureProcessCrashed, &yes},
+		{protocol.ExecTimedOut, "agy", "worker exceeded idle timeout", protocol.FailureTimedOut, &yes},
+		{protocol.ExecTimedOut, "agy", timeout + denied, protocol.FailurePermissionDenied, &no},
+		{protocol.ExecCrashed, "codex", "Flagged for possible cybersecurity risk", protocol.FailureSafetyPolicy, &no},
+		{protocol.ExecTimedOut, "codex", timeout + "SAFETY POLICY REJECTED: details", protocol.FailureSafetyPolicy, &no},
+		{protocol.ExecCrashed, "codex", "a draft mentions safety policy rejected: details", protocol.FailureProcessCrashed, &yes},
+	} {
+		id := fmt.Sprintf("disp_%d", i)
+		d := protocol.Dispatch{ID: id, TaskID: "task_" + id, AgentID: tc.agent, ExecStatus: tc.status, ErrorMessage: tc.message}
+		if err := s.CreateTaskAndDispatch(ctx, protocol.Task{ID: d.TaskID}, d, false); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.LatestDispatch(ctx, d.TaskID); err != nil || got.FailureKind != tc.kind || !reflect.DeepEqual(got.Retryable, tc.retry) {
+			t.Errorf("case %+v: got %+v, %v", tc, got, err)
+		}
+	}
+}
+
 func TestPreviousSessionUsage(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
@@ -279,7 +395,7 @@ func TestPreviousSessionUsage(t *testing.T) {
 		} else if _, err := s.StartFollowupOrRetryDispatch(ctx, d.TaskID, d, d.Kind == protocol.DispatchRetry, false, false); err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := s.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, tc.report, nil, "", "", ""); err != nil || !ok {
+		if ok, err := s.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, tc.report, nil, "", "", "", 0); err != nil || !ok {
 			t.Fatalf("settle %s: %v, %v", d.ID, ok, err)
 		}
 		got, legacy, err := s.PreviousSessionUsage(ctx, d.ID)
@@ -421,17 +537,21 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_2", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SettleDispatch(ctx, "disp_a2_2", protocol.ExecTimedOut, nil, nil, "timeout", "", ""); err != nil {
+	if _, err := s.SettleDispatch(ctx, "disp_a2_2", protocol.ExecTimedOut, nil, nil, "timeout", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_3", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SettleDispatch(ctx, "disp_a2_3", protocol.ExecCrashed, nil, nil, "crash", "", ""); err != nil {
+	if _, err := s.SettleDispatch(ctx, "disp_a2_3", protocol.ExecCrashed, nil, nil, "crash", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	gotStatuses, err := s.RecentDispatchStatuses(ctx, "task_a2", 3)
-	wantStatuses := []protocol.ExecStatus{protocol.ExecCrashed, protocol.ExecTimedOut, protocol.ExecCompleted}
+	wantStatuses := []RecentDispatchOutcome{
+		{ExecStatus: protocol.ExecCrashed, ErrorMessage: "crash"},
+		{ExecStatus: protocol.ExecTimedOut, ErrorMessage: "timeout"},
+		{ExecStatus: protocol.ExecCompleted},
+	}
 	if err != nil || !reflect.DeepEqual(gotStatuses, wantStatuses) {
 		t.Fatalf("RecentDispatchStatuses = %v, want %v (err=%v)", gotStatuses, wantStatuses, err)
 	}
@@ -440,7 +560,7 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_4", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, false, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, stopped, err := s.StopDispatch(ctx, "disp_a2_4", "test_stop"); err != nil || !stopped {
+	if _, stopped, err := s.StopDispatch(ctx, "disp_a2_4", "test_stop", 0); err != nil || !stopped {
 		t.Fatalf("StopDispatch: stopped=%v err=%v", stopped, err)
 	}
 	// Late BindDispatchSession after StopDispatch must not update tasks.provider_session_id out of sync.

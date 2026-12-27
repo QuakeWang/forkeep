@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,11 +33,39 @@ func (s stubDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) 
 func (s stubDriver) ParseLine([]byte) []protocol.NormalizedEvent { return nil }
 func (s stubDriver) ResumeHint(string, string) string            { return "" }
 
+func TestResolveServiceTier(t *testing.T) {
+	for raw, want := range map[string]string{
+		"": "", "default": "default", "FAST": "fast", " PrIoRiTy ": "priority", "flex": "flex", " UltraFAST ": "UltraFast",
+	} {
+		if got, err := ResolveServiceTier(" Codex ", raw, []string{"UltraFast"}); err != nil || got != want {
+			t.Errorf("tier %q: got %q, %v, want %q", raw, got, err, want)
+		}
+	}
+	for _, tc := range []struct{ agent, tier, code string }{
+		{"codex", "two words", "invalid_service_tier"},
+		{"codex", "a\x00b", "invalid_service_tier"},
+		{"claude", "fast", "unsupported_service_tier"},
+		{"agy", "default", "unsupported_service_tier"},
+		{"cursor", "ultrafast", "unsupported_service_tier"},
+	} {
+		_, err := ResolveServiceTier(tc.agent, tc.tier, []string{tc.tier})
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code {
+			t.Errorf("%s tier %q: got %v, want %s", tc.agent, tc.tier, err, tc.code)
+		}
+	}
+	_, err := ResolveServiceTier("codex", "unknown", nil)
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) || body.Code != "invalid_service_tier" || !strings.Contains(strings.Join(body.NextSteps, " "), "--model") {
+		t.Errorf("expected invalid_service_tier with --model hint, got %+v", body)
+	}
+}
+
 func TestModelAndEffortResolution(t *testing.T) {
 	codex := stubDriver{
 		id: "codex",
 		models: []protocol.ModelInfo{
-			{AgentID: "codex", ID: "test-model-alpha", DisplayName: "Test-Model-Alpha", SupportedEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}},
+			{AgentID: "codex", ID: "test-model-alpha", DisplayName: "Test-Model-Alpha", SupportedEfforts: []string{"low", "medium", "high", "xhigh", "max", "ultra"}, SupportedServiceTiers: []string{"UltraFast"}},
 			{AgentID: "codex", ID: "test-model-beta", DisplayName: "Test-Model-Beta", SupportedEfforts: []string{"low", "medium", "high"}},
 		},
 	}
@@ -58,6 +87,9 @@ func TestModelAndEffortResolution(t *testing.T) {
 	}
 	if got.ModelID != "test-model-alpha" || got.Effort != "high" {
 		t.Fatalf("got %+v, want test-model-alpha/high", got)
+	}
+	if !slices.Equal(got.SupportedServiceTiers, []string{"UltraFast"}) {
+		t.Fatalf("resolved model lost service tiers: %+v", got)
 	}
 
 	// Agy composite display name "Test Composite High" -> test-composite-high
@@ -91,6 +123,60 @@ func TestModelAndEffortResolution(t *testing.T) {
 	_, err = res.Resolve(ctx, "codex", "Test Model", "", false)
 	if !errors.As(err, &eb) || eb.Code != "model_ambiguous" || len(eb.Data["candidates"].([]protocol.ModelInfo)) != 2 {
 		t.Fatalf("expected ambiguous candidates, got %v", err)
+	}
+}
+
+func TestModelEffortSuffixes(t *testing.T) {
+	astra := protocol.ModelInfo{ID: "gpt-6.3-astra", SupportedEfforts: []string{"high", "xhigh", "persistent", "adaptive"}}
+	maxModel := protocol.ModelInfo{ID: "gpt-5.1-codex-max", SupportedEfforts: []string{"low", "high", "xhigh"}}
+	models := []protocol.ModelInfo{astra, maxModel, {ID: "gpt-5.1-codex", SupportedEfforts: []string{"high"}}, {ID: "gpt-6.3-astra-extra-high"}}
+	for _, tc := range []struct{ query, effort, model, want string }{
+		{"GPT-6.3 Astra persistent", "", astra.ID, "persistent"},
+		{"GPT-6.3 Astra (PERSISTENT)", "persistent", astra.ID, "persistent"},
+		{"Astra Adaptive", "", astra.ID, "adaptive"},
+		{"Astra High", "", astra.ID, "high"},
+		{"gpt-6.3-astra High", "", astra.ID, "high"},
+		{"Codex Max", "extra high", maxModel.ID, "xhigh"},
+		{"Codex Max extra high", "", maxModel.ID, "xhigh"},
+		{"Codex Max extra high xhigh", "extra-high", maxModel.ID, "xhigh"},
+		{"Codex Max High", "", maxModel.ID, "high"},
+		{"GPT-5.1 Codex Max High", "high", maxModel.ID, "high"},
+	} {
+		got, err := ResolveModels(models, "codex", tc.query, tc.effort)
+		if err != nil || got.ModelID != tc.model || got.Effort != tc.want {
+			t.Errorf("%q effort=%q: got %+v, %v", tc.query, tc.effort, got, err)
+		}
+	}
+	for _, tc := range []struct {
+		query, effort, code string
+		model               protocol.ModelInfo
+		conflicts           []string
+	}{
+		{"Codex High", "", "model_ambiguous", protocol.ModelInfo{}, nil},
+		{"gpt-5.1-codex-max max", "", "invalid_effort", protocol.ModelInfo{}, nil},
+		{"gpt-5.1-codex persistent", "", "invalid_effort", protocol.ModelInfo{}, nil},
+		{"GPT-6.3 Astra High persistent", "", "effort_conflict", astra, []string{"high", "persistent"}},
+		{"GPT-6.3 Astra High", "persistent", "effort_conflict", astra, []string{"high", "persistent"}},
+		{"GPT-6.3 Astra Low high", "adaptive", "effort_conflict", astra, []string{"low", "high", "adaptive"}},
+		{"Codex Max extra high Persistent", "extra-high", "effort_conflict", maxModel, []string{"xhigh", "persistent"}},
+		{"Codex Max High", "xhigh", "effort_conflict", maxModel, []string{"high", "xhigh"}},
+		{"GPT-5.1 Codex Max High persistent", "", "effort_conflict", maxModel, []string{"high", "persistent"}},
+	} {
+		_, err := ResolveModels(models, "codex", tc.query, tc.effort)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code || body.Message == "" || len(body.NextSteps) == 0 {
+			t.Errorf("%q effort=%q: want %s, got %v", tc.query, tc.effort, tc.code, err)
+		} else if tc.conflicts != nil && (body.Data["agent"] != "codex" || body.Data["query"] != tc.query || body.Data["model"] != tc.model.ID ||
+			!slices.Equal(body.Data["conflicting_efforts"].([]string), tc.conflicts) ||
+			!slices.Equal(body.Data["supported_efforts"].([]string), tc.model.SupportedEfforts)) {
+			t.Errorf("%q effort=%q: unexpected conflict data: %+v", tc.query, tc.effort, body.Data)
+		}
+	}
+	if base, _ := splitTrailingEfforts("high persistent", models, "codex"); base != "high" {
+		t.Error("stripped the entire query")
+	}
+	if got, err := ResolveModels(nil, "claude", "Custom persistent", ""); err != nil || got.ModelID != "Custom persistent" || got.Effort != "" {
+		t.Errorf("effort leaked across catalogs: %+v, %v", got, err)
 	}
 }
 
@@ -186,6 +272,7 @@ func TestCursorModelResolution(t *testing.T) {
 		{"claude-opus-4-8[effort=high,context=1m]", "low", "invalid_effort"},
 		{"claude-opus-4-8[effort=low,effort=high]", "low", "invalid_effort"},
 		{"claude-opus-4-8[context=1m]", "unknown", "invalid_effort"},
+		{"claude-opus-4-8[context=1m]", "persistent", "invalid_effort"},
 		{"auto", "low", "invalid_effort"},
 		{"unknown[typo]", "", "model_not_found"},
 		{"unknown[effort=]", "", "model_not_found"},
@@ -217,6 +304,13 @@ func TestCursorModelResolution(t *testing.T) {
 			var body *protocol.ErrorBody
 			if !errors.As(err, &body) || body.Code != "model_not_found" {
 				t.Errorf("omitted=%v effort=%q: want model_not_found, got %v", omitted, eff, err)
+			}
+		}
+		for _, tc := range []struct{ effort, code string }{{"", "invalid_effort"}, {"xhigh", "effort_conflict"}} {
+			got, err := ResolveModels(filtered, "cursor", "Codex 5.3 High", tc.effort)
+			var body *protocol.ErrorBody
+			if !errors.As(err, &body) || body.Code != tc.code {
+				t.Errorf("omitted=%v effort=%q: want %s, got %+v, %v", omitted, tc.effort, tc.code, got, err)
 			}
 		}
 	}

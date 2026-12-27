@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -127,6 +128,42 @@ func TestCloseBulkRPC(t *testing.T) {
 	}
 	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed || got.UpdatedAt != 1 {
 		t.Fatalf("archived task: %+v, %v", got, err)
+	}
+}
+
+func TestWorktreeGCRPC(t *testing.T) {
+	_, paths := testPaths(t, "sm-wt-gc-*")
+	cancel, client, done := startTestDaemon(t, paths)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("daemon: %v", err)
+		}
+	}()
+	const url = "http://unix/v1/gc"
+	resp, err := client.http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /v1/gc: %s", resp.Status)
+	}
+	for _, raw := range []string{"", `{"unknown":true}`} {
+		resp, err := client.http.Post(url, "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env protocol.Envelope
+		err = json.NewDecoder(resp.Body).Decode(&env)
+		resp.Body.Close()
+		if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
+			t.Fatalf("POST %q: env=%+v err=%v", raw, env, err)
+		}
+	}
+	var result protocol.GCResponse
+	if err := client.Call(context.Background(), "/v1/gc", protocol.GCRequest{}, &result); err != nil || result.Items == nil || len(result.Items) != 0 {
+		t.Fatalf("expected empty GC array, got %#v, %v", result, err)
 	}
 }
 
@@ -360,6 +397,27 @@ func TestEnsureStartedRejectsInvalidConfigBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestCallWithCapabilityPreservesStartupErrors(t *testing.T) {
+	_, paths := testPaths(t, "sm-cap-*")
+	if err := os.WriteFile(paths.ConfigPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(paths)
+	check := func(want string) {
+		t.Helper()
+		err := client.CallWithCapability(context.Background(), "service_tier", "/v1/retry", protocol.RetryRequest{ServiceTier: "fast"}, nil)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != want || len(body.NextSteps) == 0 {
+			t.Fatalf("expected %s with next steps, got %v", want, err)
+		}
+	}
+	check("invalid_config")
+	client.http.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, syscall.EACCES
+	}}
+	check("sandbox_access_denied")
+}
+
 func TestDoctorReportsConfiguredDriversAndWritableDirs(t *testing.T) {
 	_, paths := testPaths(t, "sm-doctor-*")
 	home := t.TempDir()
@@ -408,7 +466,7 @@ func TestDaemonServeHealthAndGracefulShutdown(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if h, err := client.Health(ctx); err != nil || h.Status != "ok" {
+			if h, err := client.Health(ctx); err != nil || h.Status != "ok" || !slices.Contains(h.Capabilities, "service_tier") {
 				t.Errorf("health failed: %+v err=%v", h, err)
 			}
 		}()

@@ -41,11 +41,16 @@ type RunParams struct {
 	LaunchSpec         driver.LaunchSpec
 	WallTimeout        time.Duration
 	IdleTimeout        time.Duration
+	IdleWarnAfter      time.Duration
 	DisableIdleTimeout bool
 	TeardownGrace      time.Duration
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
+
+	// LogWriter receives supervisor lifecycle logs, including the exit summary, and defaults to os.Stderr.
+	// Callers sharing a writer across concurrent Run calls must ensure it is safe for concurrent use.
+	LogWriter io.Writer
 }
 
 type RunResult struct {
@@ -85,6 +90,32 @@ func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNoti
 }
 
 func Run(ctx context.Context, p RunParams) RunResult {
+	return runWithAwakeClock(ctx, p, nil)
+}
+
+func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.Duration) (result RunResult) {
+	startedAt := time.Now()
+	if awakeSince == nil {
+		// Keep the monotonic reading so system sleep does not count as idle time.
+		awakeSince = func() time.Duration { return max(0, time.Since(startedAt)) }
+	}
+	logW := p.LogWriter
+	if logW == nil {
+		logW = os.Stderr
+	}
+	agentID := p.Driver.ID()
+	var stderrLineCount int
+	logExit := func() {
+		exitCode := "none"
+		if result.HasExitCode {
+			exitCode = strconv.Itoa(result.ExitCode)
+		}
+		exitedAt := time.Now()
+		fmt.Fprintf(logW, "%s [supervisor] exit dispatch=%s agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d\n",
+			exitedAt.UTC().Format(time.RFC3339), p.DispatchID, agentID, result.ExecStatus, exitCode, max(0, exitedAt.Sub(startedAt).Milliseconds()), stderrLineCount)
+	}
+	defer logExit()
+
 	if err := os.MkdirAll(p.ArtifactDir, 0o700); err != nil {
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("create artifact dir: %v", err)}
 	}
@@ -161,8 +192,8 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	if disableMCP {
 		disabledMCPCount = len(p.LaunchSpec.MCPPolicy.DisabledServers)
 	}
-	fmt.Fprintf(os.Stderr, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
-		time.Now().UTC().Format(time.RFC3339), p.DispatchID, p.Driver.ID(), binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
+	fmt.Fprintf(logW, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
+		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
 	if err := cmd.Start(); err != nil {
 		closeWritePipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
@@ -191,18 +222,20 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		lastErr                string
 		fallbackErr            string
 		terminalErr            bool
+		hardTerminalErr        bool
 		skippedOversizedStdout bool
 		oversizedAfterLastMsg  bool
 		boundSession           string
 		totalUsage             protocol.TokenUsage
 		hasUsage               bool
-		lastActivityNs         atomic.Int64
+		lastActivityAwakeNs    atomic.Int64
 		activeToolCount        atomic.Int32
 		turnCompleted          atomic.Bool
 		teardownKilled         atomic.Bool
 		timedOutKind           string
 	)
-	lastActivityNs.Store(time.Now().UnixNano())
+	recordActivity := func() { storeMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
+	recordActivity()
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
 
@@ -211,9 +244,17 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	activeTools := make(map[string]struct{})
 	publishToolCount := func() {
 		if len(activeTools) == 0 {
-			lastActivityNs.Store(time.Now().UnixNano())
+			recordActivity()
 		}
 		activeToolCount.Store(int32(len(activeTools)))
+	}
+	providerFailureKind := func(msg string) protocol.FailureKind {
+		kind, _ := protocol.ClassifyFailure(protocol.ExecCrashed, agentID, msg)
+		return kind
+	}
+	isClassified := func(msg string) bool {
+		kind := providerFailureKind(msg)
+		return kind == protocol.FailureSafetyPolicy || kind == protocol.FailurePermissionDenied
 	}
 	cumulativeUsage := driver.ReportsCumulativeUsage(p.Driver)
 	recordEvent := func(ev protocol.NormalizedEvent) {
@@ -257,18 +298,29 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		case protocol.EventMessage:
 			if strings.TrimSpace(ev.Text) != "" {
 				lastMsg = ev.Text
-				terminalErr = false
-				lastErr = ""
-				fallbackErr = ""
 				oversizedAfterLastMsg = false
+				if !hardTerminalErr {
+					terminalErr = false
+					lastErr = ""
+					fallbackErr = ""
+				}
 			}
 		case protocol.EventError:
 			terminalErr = true
+			if ev.TerminalError {
+				hardTerminalErr = true
+			} else if hardTerminalErr {
+				// A later transient error cannot replace a failed turn's cause.
+				break
+			}
 			if strings.TrimSpace(ev.Text) != "" {
 				if ev.ErrorFallback {
 					if fallbackErr == "" {
 						fallbackErr = ev.Text
 					}
+				} else if ev.TerminalError && isGenericTurnFailureMessage(ev.Text) && !isClassified(ev.Text) && isClassified(lastErr) {
+					// A generic failed turn can wrap an earlier classified provider error.
+					break
 				} else {
 					lastErr = ev.Text
 				}
@@ -315,6 +367,12 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			defer idleTick.Stop()
 			idleTickC = idleTick.C
 		}
+		idleAge := func() (time.Duration, int64) {
+			now := awakeSince()
+			activity := lastActivityAwakeNs.Load()
+			return max(0, now-time.Duration(activity)), activity
+		}
+		var warnedAtAwakeNs int64 = -1
 
 		for {
 			select {
@@ -340,7 +398,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 					return
 				case <-graceTimer.C:
 					teardownKilled.Store(true)
-					fmt.Fprintf(os.Stderr, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
+					fmt.Fprintf(logW, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, grace)
 					KillProcessGroup(pgid)
 					return
@@ -350,8 +408,9 @@ func Run(ctx context.Context, p RunParams) RunResult {
 					continue
 				}
 				timedOutKind = "wall"
-				ageSec := int64(time.Since(time.Unix(0, lastActivityNs.Load())).Seconds())
-				fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
+				awakeIdle, _ := idleAge()
+				ageSec := int64(awakeIdle / time.Second)
+				fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
 				return
@@ -359,11 +418,16 @@ func Run(ctx context.Context, p RunParams) RunResult {
 				if turnCompleted.Load() || activeToolCount.Load() > 0 {
 					continue
 				}
-				last := time.Unix(0, lastActivityNs.Load())
-				if time.Since(last) >= idle {
+				awakeIdle, curActivityNs := idleAge()
+				if p.IdleWarnAfter > 0 && p.IdleWarnAfter < idle && awakeIdle >= p.IdleWarnAfter && warnedAtAwakeNs != curActivityNs {
+					fmt.Fprintf(logW, "%s [supervisor] stall_warning dispatch=%s pgid=%d idle_age=%ds idle_timeout=%ds\n",
+						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, awakeIdle/time.Second, idle/time.Second)
+					warnedAtAwakeNs = curActivityNs
+				}
+				if awakeIdle >= idle {
 					timedOutKind = "idle"
-					ageSec := int64(time.Since(last).Seconds())
-					fmt.Fprintf(os.Stderr, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
+					ageSec := int64(awakeIdle / time.Second)
+					fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 					KillProcessGroup(pgid)
 					return
@@ -377,7 +441,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 
 	go func() {
 		defer wg.Done()
-		streamLines(&activityReader{r: stdoutR, lastActivityNs: &lastActivityNs}, 16*1024*1024, func(chunk []byte) {
+		streamLines(&activityReader{r: stdoutR, recordActivity: recordActivity}, 16*1024*1024, func(chunk []byte) {
 			_, _ = rawStdoutFile.Write(chunk)
 		}, func(line []byte, oversized bool) {
 			if oversized {
@@ -397,13 +461,14 @@ func Run(ctx context.Context, p RunParams) RunResult {
 	var stderrTail []string
 	go func() {
 		defer wg.Done()
-		streamLines(&activityReader{r: stderrR, lastActivityNs: &lastActivityNs}, 1024*1024, func(chunk []byte) {
+		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
 			_, _ = rawStderrFile.Write(chunk)
 		}, func(line []byte, oversized bool) {
 			text := string(line)
 			if oversized {
 				text += " ... [truncated oversized stderr line]"
 			}
+			stderrLineCount++
 			stderrTail = append(stderrTail, text)
 			if len(stderrTail) > 10 {
 				stderrTail = stderrTail[len(stderrTail)-10:]
@@ -444,7 +509,7 @@ func Run(ctx context.Context, p RunParams) RunResult {
 		// An oversized (>16 MiB) stdout line arrived after the last parsed message, so lastMsg may be stale.
 		finalMsg = ""
 	}
-	result := RunResult{
+	result = RunResult{
 		ExecStatus:             protocol.ExecCompleted,
 		HasExitCode:            true,
 		LastMessage:            finalMsg,
@@ -520,18 +585,40 @@ func Run(ctx context.Context, p RunParams) RunResult {
 			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 	}
+	rawErr := strings.TrimSpace(lastErr)
+	if rawErr == "" {
+		rawErr = strings.TrimSpace(stderrJoined)
+	}
+	if rawErr == "" {
+		rawErr = strings.TrimSpace(fallbackErr)
+	}
+	// Truncation can remove the only policy phrase used to classify stored failures.
+	if (result.ExecStatus == protocol.ExecCrashed || (result.ExecStatus == protocol.ExecTimedOut && terminalErr)) &&
+		providerFailureKind(rawErr) == protocol.FailureSafetyPolicy && !protocol.IsSafetyPolicyRejection(result.ErrorMessage) {
+		msg := protocol.SafetyPolicyRejectedPrefix + " " + result.ErrorMessage
+		result.ErrorMessage = truncateAtLimit(msg, summaryTruncationNotice, MaxSummaryBytes-len(summaryTruncationNotice))
+	}
 	return result
+}
+
+// Concurrent pipe reads and tool completions can publish timestamps out of order.
+func storeMaxInt64(dst *atomic.Int64, value int64) {
+	for old := dst.Load(); old < value; old = dst.Load() {
+		if dst.CompareAndSwap(old, value) {
+			return
+		}
+	}
 }
 
 type activityReader struct {
 	r              io.Reader
-	lastActivityNs *atomic.Int64
+	recordActivity func()
 }
 
 func (a *activityReader) Read(p []byte) (int, error) {
 	n, err := a.r.Read(p)
-	if n > 0 && a.lastActivityNs != nil {
-		a.lastActivityNs.Store(time.Now().UnixNano())
+	if n > 0 && a.recordActivity != nil {
+		a.recordActivity()
 	}
 	return n, err
 }
@@ -581,7 +668,8 @@ func streamLines(r io.Reader, maxLineBytes int, onRaw func([]byte), onLine func(
 
 func buildWorkerEnv(p RunParams, cmdSpec driver.CommandSpec) []string {
 	var env []string
-	for _, kv := range workspace.SanitizeGitEnv(append(os.Environ(), cmdSpec.Env...)) {
+	parent := driver.SanitizeParentEnv(os.Environ())
+	for _, kv := range workspace.SanitizeGitEnv(append(parent, cmdSpec.Env...)) {
 		if strings.HasPrefix(kv, "FORKEEP_DISPATCH_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_TASK_ID=") ||
 			strings.HasPrefix(kv, "FORKEEP_DEPTH=") ||
@@ -657,6 +745,15 @@ const (
 	stderrTruncationNotice  = "\n... [truncated at 4 KiB; see raw.stderr.log in artifact_dir for full stderr]"
 )
 
+func isGenericTurnFailureMessage(msg string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(msg), ".!"))) {
+	case "unknown error", "turn failed", "turn.failed", "request failed", "error":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string) string {
 	if msg := strings.TrimSpace(lastErr); msg != "" {
 		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
@@ -671,19 +768,19 @@ func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string) s
 }
 
 func TruncateSummary(s string) string {
-	return truncateAtLimit(s, summaryTruncationNotice)
+	return truncateAtLimit(s, summaryTruncationNotice, MaxSummaryBytes)
 }
 
 func truncateStderr(s string) string {
-	return truncateAtLimit(s, stderrTruncationNotice)
+	return truncateAtLimit(s, stderrTruncationNotice, MaxSummaryBytes)
 }
 
-func truncateAtLimit(s, notice string) string {
+func truncateAtLimit(s, notice string, limit int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= MaxSummaryBytes {
+	if len(s) <= limit {
 		return s
 	}
-	cut := MaxSummaryBytes
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
@@ -692,31 +789,38 @@ func truncateAtLimit(s, notice string) string {
 
 // ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
 func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
-	outcome := protocol.OutcomeDone
+	var outcome protocol.WorkOutcome
 	var question string
 	lines := strings.Split(strings.TrimSpace(msg), "\n")
-	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(strings.Trim(line, "`* "))
+	end := len(lines)
+	for ; end > 0; end-- {
+		trimmed := strings.TrimSpace(strings.Trim(lines[end-1], "`* \r"))
 		upper := strings.ToUpper(trimmed)
 		if strings.HasPrefix(upper, "OUTCOME:") {
 			val := strings.ToLower(strings.TrimSpace(trimmed[len("OUTCOME:"):]))
 			switch protocol.WorkOutcome(val) {
 			case protocol.OutcomeDone, protocol.OutcomeFindingsReported, protocol.OutcomeNeedsClarification, protocol.OutcomeBlocked:
-				outcome = protocol.WorkOutcome(val)
+				if outcome == "" {
+					outcome = protocol.WorkOutcome(val)
+				}
 				continue
 			}
 		}
 		if strings.HasPrefix(upper, "QUESTION:") {
 			q := strings.TrimSpace(trimmed[len("QUESTION:"):])
 			if q != "" {
-				question = q
+				if question == "" {
+					question = q
+				}
 				continue
 			}
 		}
-		kept = append(kept, line)
+		break
 	}
-	summary := strings.TrimSpace(strings.Join(kept, "\n"))
+	if outcome == "" {
+		outcome = protocol.OutcomeDone
+	}
+	summary := strings.TrimSpace(strings.Join(lines[:end], "\n"))
 	if summary == "" && question != "" {
 		summary = question
 	}

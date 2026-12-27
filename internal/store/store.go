@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
 	agent_id TEXT NOT NULL,
 	resolved_model TEXT NOT NULL DEFAULT '',
 	resolved_effort TEXT NOT NULL DEFAULT '',
+	resolved_service_tier TEXT NOT NULL DEFAULT '',
 	sandbox_policy TEXT NOT NULL,
 	provider_session_id TEXT NOT NULL DEFAULT '',
 	pid INTEGER NOT NULL DEFAULT 0,
@@ -111,11 +112,28 @@ func ensureSchema(db *sql.DB) error {
 	if _, err := db.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
 		return fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
 	}
+	if err := migrateDispatchServiceTier(db); err != nil {
+		return fmt.Errorf("migrate dispatch service tier: %w", err)
+	}
 	if userVersion < currentSchemaVersion {
 		_, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion))
 		return err
 	}
 	return nil
+}
+
+func migrateDispatchServiceTier(db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatches') WHERE name = 'resolved_service_tier')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := db.Exec(`ALTER TABLE dispatches ADD COLUMN resolved_service_tier TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec("SELECT resolved_service_tier FROM dispatches LIMIT 0")
+	return err
 }
 
 func (s *Store) Close() error {
@@ -136,7 +154,7 @@ func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 const taskColumns = `id, name, repo_root, title, mode, placement, worktree_path, branch_name, base_commit,
 	status, active_dispatch_id, session_agent_id, provider_session_id, last_head_sha, last_dirty_hash, created_at, updated_at`
-const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, sandbox_policy,
+const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, resolved_service_tier, sandbox_policy,
 	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, report_json, exit_code,
 	error_message, last_activity_at, started_at, ended_at`
 
@@ -156,7 +174,7 @@ func scanTask(row scanner, extra ...any) (protocol.Task, error) {
 func scanDispatch(row scanner) (protocol.Dispatch, error) {
 	var d protocol.Dispatch
 	var report string
-	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.SandboxPolicy,
+	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.ResolvedServiceTier, &d.SandboxPolicy,
 		&d.ProviderSessionID, &d.PID, &d.PGID, &d.ExecStatus, &d.WorkOutcome, &d.DeltaInjected, &d.ArtifactDir, &report, &d.ExitCode,
 		&d.ErrorMessage, &d.LastActivityAt, &d.StartedAt, &d.EndedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -165,6 +183,7 @@ func scanDispatch(row scanner) (protocol.Dispatch, error) {
 	if err == nil && report != "" {
 		err = json.Unmarshal([]byte(report), &d.Report)
 	}
+	d.FailureKind, d.Retryable = protocol.ClassifyFailure(d.ExecStatus, d.AgentID, d.ErrorMessage)
 	return d, err
 }
 
@@ -184,6 +203,17 @@ func (s *Store) FindOpenTasksByName(ctx context.Context, name string) ([]protoco
 
 func (s *Store) GetDispatch(ctx context.Context, id string) (protocol.Dispatch, error) {
 	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE id = ?", id))
+}
+
+func (s *Store) SessionServiceTier(ctx context.Context, taskID, agentID, providerSessionID string) (string, error) {
+	var tier string
+	err := s.db.QueryRowContext(ctx, `SELECT resolved_service_tier FROM dispatches
+		WHERE task_id = ? AND agent_id = ? AND provider_session_id = ? AND kind != 'followup'
+		ORDER BY seq_no DESC LIMIT 1`, taskID, agentID, providerSessionID).Scan(&tier)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return tier, err
 }
 
 // PreviousSessionUsage scans back to the latest earlier usage for the same task,
@@ -321,8 +351,8 @@ func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string,
 }
 
 func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.SandboxPolicy,
+	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.ResolvedServiceTier, d.SandboxPolicy,
 		d.ProviderSessionID, d.PID, d.PGID, d.ExecStatus, d.WorkOutcome, d.DeltaInjected, d.ArtifactDir, "", d.ExitCode,
 		d.ErrorMessage, d.LastActivityAt, d.StartedAt, d.EndedAt)
 	return err
@@ -351,7 +381,7 @@ func (s *Store) BindDispatchSession(ctx context.Context, dispatchID, taskID, ses
 	})
 }
 
-func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string) (bool, error) {
+func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string, lastActivityAt int64) (bool, error) {
 	outcome := protocol.OutcomeUnreported
 	var reportJSON string
 	if report != nil {
@@ -364,8 +394,9 @@ func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.E
 	var settled bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
-		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = ?, work_outcome = ?, report_json = ?, exit_code = ?, error_message = ?, ended_at = ?, last_activity_at = ?
-			WHERE id = ? AND exec_status = 'running'`, status, outcome, reportJSON, exitCode, errMsg, now, now, id)
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = ?, work_outcome = ?, report_json = ?, exit_code = ?, error_message = ?, ended_at = ?,
+			last_activity_at = CASE WHEN ? > 0 THEN MAX(last_activity_at, ?) ELSE last_activity_at END
+			WHERE id = ? AND exec_status = 'running'`, status, outcome, reportJSON, exitCode, errMsg, now, lastActivityAt, lastActivityAt, id)
 		if err != nil {
 			return err
 		}
@@ -384,13 +415,14 @@ func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.E
 
 // Only the caller that wins the transition may signal the process group.
 // Task lease release happens separately via ReleaseTaskDispatch once process exit is confirmed.
-func (s *Store) StopDispatch(ctx context.Context, id, reason string) (protocol.Dispatch, bool, error) {
+func (s *Store) StopDispatch(ctx context.Context, id, reason string, lastActivityAt int64) (protocol.Dispatch, bool, error) {
 	var d protocol.Dispatch
 	var stopped bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
-		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = 'stopped', error_message = ?, ended_at = ?, last_activity_at = ?
-			WHERE id = ? AND exec_status = 'running'`, reason, now, now, id)
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = 'stopped', error_message = ?, ended_at = ?,
+			last_activity_at = CASE WHEN ? > 0 THEN MAX(last_activity_at, ?) ELSE last_activity_at END
+			WHERE id = ? AND exec_status = 'running'`, reason, now, lastActivityAt, lastActivityAt, id)
 		if err != nil {
 			return err
 		}
@@ -557,16 +589,22 @@ func (s *Store) LatestDispatch(ctx context.Context, taskID string) (protocol.Dis
 	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", taskID))
 }
 
-func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]protocol.ExecStatus, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT exec_status FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
+type RecentDispatchOutcome struct {
+	ExecStatus   protocol.ExecStatus
+	AgentID      string
+	ErrorMessage string
+}
+
+func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]RecentDispatchOutcome, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT exec_status, agent_id, error_message FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []protocol.ExecStatus
+	var out []RecentDispatchOutcome
 	for rows.Next() {
-		var st protocol.ExecStatus
-		if err := rows.Scan(&st); err != nil {
+		var st RecentDispatchOutcome
+		if err := rows.Scan(&st.ExecStatus, &st.AgentID, &st.ErrorMessage); err != nil {
 			return nil, err
 		}
 		out = append(out, st)

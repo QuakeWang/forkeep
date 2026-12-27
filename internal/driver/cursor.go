@@ -32,6 +32,9 @@ func (d CursorDriver) ResumeHint(sessionID, workDir string) string {
 }
 
 func (d CursorDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	if spec.ServiceTier != "" {
+		return CommandSpec{}, fmt.Errorf("%s does not support --service-tier", d.ID())
+	}
 	args := []string{"-p", "--output-format", "stream-json"}
 	if spec.WorkDir != "" {
 		args = append(args, "--workspace", spec.WorkDir)

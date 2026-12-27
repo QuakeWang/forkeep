@@ -139,6 +139,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
 		c.BoolVar(&req.Force, "force", false, "override soft retry circuit breaker")
 		c.StringVar(&req.Agent, "agent", "", "optional new agent id")
+		c.StringVar(&req.ServiceTier, "service-tier", "", "override the inherited service tier for a fresh Codex session")
 		c.dispatchFlags(&req.Model, &req.Effort, &req.WallTimeoutSec, &req.IdleTimeoutSec)
 		if err := c.parseNoPositional(); err != nil {
 			return c.parseError(err)
@@ -149,7 +150,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
-		return runRPC(c, &req, c.printDispatch)
+		return c.runSpawnOrRetry(&req, req.ServiceTier)
 	case "wait":
 		var req protocol.WaitRequest
 		c.IntVar(&req.BudgetSec, "budget-sec", 0, "soft wait budget in seconds")
@@ -174,11 +175,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 			}
 		})
 	case "stop":
-		var req protocol.StopRequest
-		c.StringVar(&req.Reason, "reason", "", "stop reason")
-		return runIDRPC(c, "dispatch", &req.DispatchID, &req, func(resp protocol.StopResponse) {
-			fmt.Fprintf(stdout, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
-		})
+		return c.stop()
 	case "close":
 		return c.close()
 	case "logs":
@@ -196,6 +193,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 // Commands with positional arguments or extra validation parse their flags first.
 func runRPC[Resp any](c *command, req any, printText func(Resp)) int {
+	return runRPCWithCapability(c, req, "", printText)
+}
+
+func runRPCWithCapability[Resp any](c *command, req any, capability string, printText func(Resp)) int {
 	if !c.Parsed() {
 		if err := c.parseNoPositional(); err != nil {
 			return c.parseError(err)
@@ -206,6 +207,8 @@ func runRPC[Resp any](c *command, req any, printText func(Resp)) int {
 	var err error
 	if req == nil {
 		err = c.client.Get(context.Background(), path, &resp)
+	} else if capability != "" {
+		err = c.client.CallWithCapability(context.Background(), capability, path, req, &resp)
 	} else {
 		err = c.client.Call(context.Background(), path, req, &resp)
 	}
@@ -240,13 +243,23 @@ func (f *singleStringFlag) Set(v string) error {
 	return nil
 }
 
-func runIDRPC[Resp any](c *command, name string, id *string, req any, printText func(Resp)) int {
-	flagVal := &singleStringFlag{target: id}
-	c.Var(flagVal, name, name+" id")
-	if err := c.bindSingleTarget(name, flagVal); err != nil {
+func (c *command) stop() int {
+	var req protocol.StopRequest
+	c.StringVar(&req.Reason, "reason", "", "stop reason")
+	flagVal := &singleStringFlag{target: &req.DispatchID}
+	c.Var(flagVal, "dispatch", "dispatch id")
+	if err := c.bindSingleTarget("dispatch", flagVal); err != nil {
 		return c.parseError(err)
 	}
-	return runRPC(c, req, printText)
+	var resp protocol.StopResponse
+	if err := c.client.Call(context.Background(), "/v1/stop", &req, &resp); err != nil {
+		return c.fail(err)
+	}
+	code := c.output(resp, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
+	if !resp.Confirmed {
+		return 1
+	}
+	return code
 }
 
 func runTaskIDRPC[Resp any](c *command, id, cwd *string, req any, printText func(Resp)) int {
@@ -476,6 +489,10 @@ func (c *command) gc() int {
 		return c.invalid("--max-age-hours cannot be combined with --artifacts.")
 	case !*artifacts && visited["older-than"]:
 		return c.invalid("--older-than requires --artifacts.")
+	case visited["max-age-hours"]:
+		if err := config.ValidateWorktreeTTLHours(worktrees.MaxAgeHr); err != nil {
+			return c.invalid("--max-age-hours " + err.Error())
+		}
 	}
 	if !*artifacts {
 		return runRPC(c, &worktrees, func(resp protocol.GCResponse) {
@@ -653,9 +670,26 @@ func (c *command) dispatchFlags(model, effort *string, wall *int, idle **int) {
 	})
 }
 
+func (c *command) runSpawnOrRetry(req any, serviceTier string) int {
+	if strings.TrimSpace(serviceTier) != "" {
+		return runRPCWithCapability(c, req, "service_tier", c.printDispatch)
+	}
+	var tierSet bool
+	c.Visit(func(f *flag.Flag) {
+		if f.Name == "service-tier" {
+			tierSet = true
+		}
+	})
+	if tierSet {
+		return c.invalid("--service-tier cannot be empty")
+	}
+	return runRPC(c, req, c.printDispatch)
+}
+
 func (c *command) spawn() int {
 	var req protocol.SpawnRequest
 	c.StringVar(&req.Agent, "agent", "", "target agent id (codex, agy, claude, cursor)")
+	c.StringVar(&req.ServiceTier, "service-tier", "", "service tier for a fresh Codex session (e.g. fast or default)")
 	mode := c.String("mode", "", "readonly or edit (defaults to readonly for new tasks)")
 	worktree := c.String("worktree", "", "current or new")
 	c.StringVar(&req.Name, "name", "", "optional unique partner name within repo")
@@ -699,7 +733,7 @@ func (c *command) spawn() int {
 	if d, err := strconv.Atoi(os.Getenv("FORKEEP_DEPTH")); err == nil {
 		req.CallerDepth = &d
 	}
-	return runRPC(c, req, c.printDispatch)
+	return c.runSpawnOrRetry(&req, req.ServiceTier)
 }
 
 func (c *command) logs() int {
@@ -765,6 +799,9 @@ func (c *command) printEvent(ev protocol.NormalizedEvent) {
 		} else if text == "" {
 			text = ev.ToolPhase
 		}
+		if ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ExitCode != nil {
+			text = fmt.Sprintf("%s exit=%d", text, *ev.ExitCode)
+		}
 	}
 	if text == "" && ev.ProviderSessionID != "" {
 		text = "session=" + ev.ProviderSessionID
@@ -780,17 +817,21 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 	if resp.TaskName != "" {
 		namePart = " name=" + resp.TaskName
 	}
+	tierPart := ""
+	if resp.ResolvedServiceTier != "" {
+		tierPart = " service_tier=" + resp.ResolvedServiceTier
+	}
 	switch c.Name() {
 	case "spawn":
 		verb := "Spawned"
 		if resp.Reused {
 			verb = "Reused"
 		}
-		fmt.Fprintf(c.stdout, "%s task=%s%s dispatch=%s agent=%s model=%s effort=%s worktree=%s\n", verb, resp.TaskID, namePart, resp.DispatchID, resp.AgentID, resp.ResolvedModel, resp.ResolvedEffort, resp.WorktreePath)
+		fmt.Fprintf(c.stdout, "%s task=%s%s dispatch=%s agent=%s model=%s effort=%s worktree=%s%s\n", verb, resp.TaskID, namePart, resp.DispatchID, resp.AgentID, resp.ResolvedModel, resp.ResolvedEffort, resp.WorktreePath, tierPart)
 	case "send":
 		fmt.Fprintf(c.stdout, "Resumed task=%s%s dispatch=%s agent=%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID)
 	case "retry":
-		fmt.Fprintf(c.stdout, "Retried task=%s%s with fresh session dispatch=%s agent=%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID)
+		fmt.Fprintf(c.stdout, "Retried task=%s%s with fresh session dispatch=%s agent=%s%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID, tierPart)
 	}
 }
 
@@ -833,9 +874,15 @@ func (c *command) printDoctor(resp protocol.DoctorResponse) {
 }
 
 func (c *command) printModels(resp protocol.ModelsResponse) {
+	formatTiers := func(tiers []string) string {
+		if len(tiers) == 0 {
+			return ""
+		}
+		return " tiers=[" + strings.Join(tiers, ",") + "]"
+	}
 	if resp.Resolved != nil {
-		fmt.Fprintf(c.stdout, "Resolved: agent=%s model=%s effort=%s (%s)\n",
-			resp.Resolved.AgentID, resp.Resolved.ModelID, resp.Resolved.Effort, resp.Resolved.DisplayName)
+		fmt.Fprintf(c.stdout, "Resolved: agent=%s model=%s effort=%s (%s)%s\n",
+			resp.Resolved.AgentID, resp.Resolved.ModelID, resp.Resolved.Effort, resp.Resolved.DisplayName, formatTiers(resp.Resolved.SupportedServiceTiers))
 		return
 	}
 	for _, m := range resp.Models {
@@ -843,7 +890,7 @@ func (c *command) printModels(resp protocol.ModelsResponse) {
 		if len(m.SupportedEfforts) > 0 {
 			eff = strings.Join(m.SupportedEfforts, ",")
 		}
-		fmt.Fprintf(c.stdout, "%-8s %-28s %-28s efforts=[%s]\n", m.AgentID, m.ID, m.DisplayName, eff)
+		fmt.Fprintf(c.stdout, "%-8s %-28s %-28s efforts=[%s]%s\n", m.AgentID, m.ID, m.DisplayName, eff, formatTiers(m.SupportedServiceTiers))
 	}
 	for _, w := range resp.Warnings {
 		fmt.Fprintf(c.stderr, "warning: %s\n", w)
@@ -883,6 +930,9 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 		if d.ResumeCommand != "" {
 			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
 		}
+	}
+	for _, step := range resp.NextSteps {
+		fmt.Fprintf(c.stdout, "Next: %s\n", step)
 	}
 }
 

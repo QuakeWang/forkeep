@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -135,9 +136,18 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 
-	baseQuery, parsedEffort := splitTrailingEffort(query)
-	if effort == "" {
-		effort = parsedEffort
+	baseQuery, queryEfforts := splitTrailingEfforts(query, models, agentID)
+	var distinct []string
+	for _, level := range append(queryEfforts, effort) {
+		if level != "" && !slices.Contains(distinct, level) {
+			distinct = append(distinct, level)
+		}
+	}
+	if len(distinct) > 1 {
+		return protocol.ResolvedModelInfo{}, effortConflict(models, agentID, rawModel, baseQuery, distinct)
+	}
+	if len(distinct) == 1 {
+		effort = distinct[0]
 	}
 	if effort != "" {
 		if m, ok := exactMatch(models, baseQuery+" "+effort); ok {
@@ -148,8 +158,8 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 	scored := scoreCandidates(models, agentID, baseQuery, effort)
-	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
-		return validateEffort(agentID, scored[0].model, effort)
+	if m, ok := uniqueMatch(scored); ok {
+		return validateEffort(agentID, m, effort)
 	}
 
 	// Claude lists aliases only. Cursor can validate ordinary IDs when discovery succeeds.
@@ -162,6 +172,27 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	}
 
 	return resolutionError(scored, agentID, rawModel, effort, true)
+}
+
+func effortConflict(models []protocol.ModelInfo, agentID, rawModel, baseQuery string, efforts []string) *protocol.ErrorBody {
+	data := map[string]any{"agent": agentID, "query": rawModel, "conflicting_efforts": efforts}
+	m, ok := exactMatch(models, baseQuery)
+	if !ok {
+		m, ok = uniqueMatch(scoreCandidates(models, agentID, baseQuery, ""))
+	}
+	if ok {
+		data["model"] = m.ID
+		data["supported_efforts"] = m.SupportedEfforts
+	}
+	return &protocol.ErrorBody{
+		Code:    "effort_conflict",
+		Message: fmt.Sprintf("Conflicting efforts for %s model %q: %s.", agentID, rawModel, strings.Join(efforts, ", ")),
+		Data:    data,
+		NextSteps: []string{
+			"Use an exact --model ID and specify a single supported --effort value.",
+			fmt.Sprintf("Run `forkeep models --agent %s --json` to inspect supported efforts.", agentID),
+		},
+	}
 }
 
 func resolutionError(scored []scoredModel, agentID, rawModel, effort string, allowAmbiguous bool) (protocol.ResolvedModelInfo, error) {
@@ -196,6 +227,49 @@ func resolutionError(scored []scoredModel, agentID, rawModel, effort string, all
 
 func normalizeAgentID(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// ResolveServiceTier preserves explicit tier IDs, including "default". An empty tier leaves the choice to the provider.
+func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (string, error) {
+	trimmed := strings.TrimSpace(rawTier)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsFunc(trimmed, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", &protocol.ErrorBody{
+			Code:      "invalid_service_tier",
+			Message:   "Service tier cannot contain whitespace or control characters.",
+			NextSteps: []string{"Pass a single tier ID or omit --service-tier."},
+		}
+	}
+	agentID = normalizeAgentID(agentID)
+	if agentID != "codex" {
+		return "", &protocol.ErrorBody{
+			Code:      "unsupported_service_tier",
+			Message:   fmt.Sprintf("Agent %q does not support --service-tier.", agentID),
+			NextSteps: []string{"Use --agent codex or omit --service-tier."},
+		}
+	}
+	builtins := []string{"default", "fast", "priority", "flex"}
+	if tier := strings.ToLower(trimmed); slices.Contains(builtins, tier) {
+		return tier, nil
+	}
+	idx := slices.IndexFunc(supportedTiers, func(id string) bool { return strings.EqualFold(strings.TrimSpace(id), trimmed) })
+	if idx >= 0 {
+		return strings.TrimSpace(supportedTiers[idx]), nil
+	}
+	steps := []string{
+		"Choose a built-in tier (" + strings.Join(builtins, ", ") + ") or omit --service-tier.",
+		"Run `forkeep models --agent codex --refresh --json` to check for additional tiers supported by your model.",
+	}
+	if len(supportedTiers) == 0 {
+		steps = append(steps, "For model-specific tiers, pass --model with a model that advertises the tier.")
+	}
+	return "", &protocol.ErrorBody{
+		Code:      "invalid_service_tier",
+		Message:   fmt.Sprintf("Unknown Codex service tier %q.", rawTier),
+		NextSteps: steps,
+	}
 }
 
 // Cursor receives effort through --model, so the ID and the reported effort must agree.
@@ -289,10 +363,11 @@ func validateEffort(agentID string, m protocol.ModelInfo, effort string) (protoc
 		effort = m.SupportedEfforts[idx]
 	}
 	return protocol.ResolvedModelInfo{
-		AgentID:     agentID,
-		ModelID:     m.ID,
-		DisplayName: m.DisplayName,
-		Effort:      effort,
+		AgentID:               agentID,
+		ModelID:               m.ID,
+		DisplayName:           m.DisplayName,
+		Effort:                effort,
+		SupportedServiceTiers: m.SupportedServiceTiers,
 	}, nil
 }
 
@@ -312,6 +387,13 @@ func exactMatch(models []protocol.ModelInfo, q string) (protocol.ModelInfo, bool
 type scoredModel struct {
 	model protocol.ModelInfo
 	score int
+}
+
+func uniqueMatch(scored []scoredModel) (protocol.ModelInfo, bool) {
+	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
+		return scored[0].model, true
+	}
+	return protocol.ModelInfo{}, false
 }
 
 // Normalization turns both "5.5" and "5-5" into "5 5". Token membership
@@ -343,7 +425,8 @@ func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort str
 		}
 		score := (matched * 100) / len(qTokens)
 		if score == 100 && effort != "" {
-			if strings.HasSuffix(strings.ToLower(m.ID), "-"+effort) {
+			id := strings.ReplaceAll(strings.ToLower(m.ID), "extra-high", "xhigh")
+			if strings.HasSuffix(id, "-"+effort) {
 				score += 20
 			} else if slices.Contains(m.SupportedEfforts, effort) {
 				score += 10
@@ -357,23 +440,64 @@ func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort str
 	return out
 }
 
-func splitTrailingEffort(query string) (string, string) {
-	fields := strings.Fields(strings.TrimSpace(query))
-	if len(fields) < 2 {
-		return query, ""
+func matchesIntrinsicModelName(models []protocol.ModelInfo, agentID, candidate, trailingToken string) bool {
+	if _, ok := exactMatch(models, candidate); ok {
+		return true
 	}
-	// Check two-word "extra high" first.
-	if len(fields) >= 3 {
-		lastTwo := strings.ToLower(strings.Trim(fields[len(fields)-2]+" "+fields[len(fields)-1], "()[]"))
-		if lastTwo == "extra high" {
-			return strings.Join(fields[:len(fields)-2], " "), "xhigh"
+	m, ok := uniqueMatch(scoreCandidates(models, agentID, candidate, ""))
+	suffix := strings.Fields(normalizeTokens(trailingToken))
+	if !ok || len(m.SupportedEfforts) == 1 || len(suffix) == 0 {
+		return false
+	}
+	query := strings.Fields(normalizeTokens(candidate))
+	// A suffix like "Max" must belong to the same name as every other query token.
+names:
+	for _, name := range []string{m.ID, m.DisplayName} {
+		tokens := strings.Fields(strings.ReplaceAll(normalizeTokens(name), "extra high", "xhigh"))
+		if len(tokens) < len(suffix) || !slices.Equal(tokens[len(tokens)-len(suffix):], suffix) {
+			continue
+		}
+		for _, token := range query {
+			i := slices.Index(tokens, token)
+			if i < 0 {
+				continue names
+			}
+			tokens[i] = "" // Each occurrence can match only once.
+		}
+		return true
+	}
+	return false
+}
+
+func splitTrailingEfforts(query string, models []protocol.ModelInfo, agentID string) (string, []string) {
+	fields := strings.Fields(query)
+	if len(fields) < 2 {
+		return query, nil
+	}
+	levels := maps.Clone(knownEfforts)
+	for _, m := range models {
+		for _, level := range m.SupportedEfforts {
+			levels[strings.ToLower(level)] = normalizeEffort(level)
 		}
 	}
-	last := strings.ToLower(strings.Trim(fields[len(fields)-1], "()[]"))
-	if eff, ok := knownEfforts[last]; ok {
-		return strings.Join(fields[:len(fields)-1], " "), eff
+	var efforts []string
+	for len(fields) > 1 {
+		i := len(fields) - 1
+		last := strings.ToLower(strings.Trim(fields[i], "()[]"))
+		if i > 1 && strings.EqualFold(strings.Trim(fields[i-1]+" "+fields[i], "()[]"), "extra high") {
+			last = "extra high"
+			i--
+		}
+		level, ok := levels[last]
+		if !ok || matchesIntrinsicModelName(models, agentID, query, last) {
+			break
+		}
+		efforts = append(efforts, level)
+		fields = fields[:i]
+		query = strings.Join(fields, " ")
 	}
-	return query, ""
+	slices.Reverse(efforts)
+	return query, efforts
 }
 
 func normalizeEffort(raw string) string {

@@ -125,6 +125,14 @@ func ValidateIdleTimeoutSec(sec int) error {
 	return nil
 }
 
+func ValidateWorktreeTTLHours(hours int) error {
+	const maxHours = 3650 * 24
+	if hours < 1 || hours > maxHours {
+		return fmt.Errorf("must be between 1 and %d hours", maxHours)
+	}
+	return nil
+}
+
 func Load(p Paths) (Config, error) {
 	cfg := DefaultConfig()
 	raw, err := os.ReadFile(p.ConfigPath)
@@ -152,7 +160,7 @@ func Load(p Paths) (Config, error) {
 		if !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			continue
 		}
-		for _, key := range []string{"max_depth", "wall_timeout_sec", "default_wait_budget_sec", "daemon_idle_shutdown_sec", "model_cache_ttl_sec"} {
+		for _, key := range []string{"max_depth", "wall_timeout_sec", "idle_timeout_sec", "default_wait_budget_sec", "daemon_idle_shutdown_sec", "worktree_ttl_hours", "model_cache_ttl_sec"} {
 			if strings.EqualFold(k, key) {
 				return cfg, fmt.Errorf("%s cannot be null", key)
 			}
@@ -202,6 +210,9 @@ func Load(p Paths) (Config, error) {
 	}
 	if sec := cfg.DaemonIdleShutdownSec; sec != 0 && (sec < 10 || int64(sec) > maxSec) {
 		return cfg, fmt.Errorf("daemon_idle_shutdown_sec must be 0 (disabled) or between 10 and %d seconds", maxSec)
+	}
+	if err := ValidateWorktreeTTLHours(cfg.WorktreeTTLHours); err != nil {
+		return cfg, fmt.Errorf("worktree_ttl_hours: %w", err)
 	}
 	if cfg.ModelCacheTTLSec < 1 || int64(cfg.ModelCacheTTLSec) > maxSec {
 		return cfg, fmt.Errorf("model_cache_ttl_sec must be between 1 and %d seconds", maxSec)

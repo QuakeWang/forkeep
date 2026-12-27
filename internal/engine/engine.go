@@ -135,6 +135,7 @@ func (e *Engine) ReconcileOnStartup(ctx context.Context) error {
 				"process not found during daemon startup reconciliation",
 				"",
 				"",
+				0,
 			); err != nil {
 				return err
 			}
@@ -233,6 +234,7 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 						"orphaned process exited after daemon restart",
 						head,
 						dirty,
+						0,
 					)
 					settleCancel()
 					if serr != nil {
@@ -251,6 +253,16 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 	}()
 }
 
+func (e *Engine) activeForStop(id string) (*activeProcess, int64) {
+	e.mu.Lock()
+	ap := e.active[id]
+	e.mu.Unlock()
+	if ap == nil {
+		return nil, 0
+	}
+	return ap, ap.lastActivityAt.Load()
+}
+
 // StopAllActive terminates and settles all running dispatches concurrently before a forced daemon shutdown.
 func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	e.lifecycle.Lock()
@@ -260,25 +272,38 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
+	return e.stopAllActiveLocked(ctx, running, reason)
+}
+
+func (e *Engine) stopAllActiveLocked(ctx context.Context, running []protocol.Dispatch, reason string) error {
 	type stopTarget struct {
 		dispatch protocol.Dispatch
 		ap       *activeProcess
 	}
 	targets := make([]stopTarget, 0, len(running))
 	seen := make(map[string]struct{}, len(running))
+	var errs []error
 	for _, d := range running {
-		stoppedDisp, _, serr := e.store.StopDispatch(ctx, d.ID, reason)
+		ap, lastAct := e.activeForStop(d.ID)
+		stoppedDisp, stopped, serr := e.store.StopDispatch(ctx, d.ID, reason, lastAct)
 		if serr != nil {
+			errs = append(errs, fmt.Errorf("stop dispatch %s: %w", d.ID, serr))
+			continue
+		}
+		if !stopped {
+			// Natural settlement can win after the running snapshot was taken.
+			if stoppedDisp.ExecStatus != protocol.ExecStopped {
+				seen[d.ID] = struct{}{}
+			}
 			continue
 		}
 		seen[d.ID] = struct{}{}
-		e.mu.Lock()
-		ap := e.active[d.ID]
-		e.mu.Unlock()
 		targets = append(targets, stopTarget{dispatch: stoppedDisp, ap: ap})
 	}
 	// Also include tasks left running after an earlier unconfirmed stop.
-	if runningTasks, terr := e.store.ListRunningTasks(ctx); terr == nil {
+	if runningTasks, terr := e.store.ListRunningTasks(ctx); terr != nil {
+		errs = append(errs, fmt.Errorf("list running tasks: %w", terr))
+	} else {
 		for _, t := range runningTasks {
 			if t.ActiveDispatchID == "" {
 				continue
@@ -286,10 +311,10 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 			if _, ok := seen[t.ActiveDispatchID]; ok {
 				continue
 			}
-			if d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID); derr == nil {
-				e.mu.Lock()
-				ap := e.active[d.ID]
-				e.mu.Unlock()
+			if d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID); derr != nil {
+				errs = append(errs, fmt.Errorf("get dispatch %s: %w", t.ActiveDispatchID, derr))
+			} else if d.ExecStatus == protocol.ExecStopped {
+				ap, _ := e.activeForStop(d.ID)
 				targets = append(targets, stopTarget{dispatch: d, ap: ap})
 			}
 		}
@@ -307,12 +332,14 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	wg.Wait()
 
 	for i, tgt := range targets {
-		if confirmed[i] {
-			_ = e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID)
+		if !confirmed[i] {
+			errs = append(errs, fmt.Errorf("terminate dispatch %s: process exit unconfirmed", tgt.dispatch.ID))
+		} else if rerr := e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID); rerr != nil {
+			errs = append(errs, fmt.Errorf("release task %s dispatch %s: %w", tgt.dispatch.TaskID, tgt.dispatch.ID, rerr))
 		}
 		e.notifyWaiters(tgt.dispatch.ID)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (e *Engine) releaseTaskDispatch(taskID, dispatchID string) error {
@@ -339,7 +366,7 @@ func (e *Engine) releaseName(repoRoot, name string) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort string) (driver.Driver, protocol.Dispatch, error) {
+func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort, serviceTier string) (driver.Driver, protocol.Dispatch, error) {
 	drv, ok := e.registry.Get(agent)
 	if !ok {
 		return nil, protocol.Dispatch{}, &protocol.ErrorBody{
@@ -360,9 +387,14 @@ func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort strin
 	if err != nil {
 		return nil, protocol.Dispatch{}, err
 	}
+	tier, err := catalog.ResolveServiceTier(drv.ID(), serviceTier, resolved.SupportedServiceTiers)
+	if err != nil {
+		return nil, protocol.Dispatch{}, err
+	}
 	id := newID("disp")
 	return drv, protocol.Dispatch{
-		ID: id, AgentID: drv.ID(), ResolvedModel: resolved.ModelID, ResolvedEffort: resolved.Effort,
+		ID: id, AgentID: drv.ID(),
+		ResolvedModel: resolved.ModelID, ResolvedEffort: resolved.Effort, ResolvedServiceTier: tier,
 		ExecStatus: protocol.ExecRunning, WorkOutcome: protocol.OutcomeUnreported,
 		ArtifactDir: filepath.Join(e.paths.DispatchesDir, id),
 	}, nil
@@ -382,8 +414,8 @@ func (e *Engine) runtimeWritableDirs(drv driver.Driver, sandbox protocol.Sandbox
 	return dirs, nil
 }
 
-func (e *Engine) prepareLaunchSpec(ctx context.Context, drv driver.Driver, workDir string, sandbox protocol.SandboxPolicy, resumeSessionID string) (driver.LaunchSpec, error) {
-	spec := driver.LaunchSpec{WorkDir: workDir, Sandbox: sandbox, ResumeSessionID: resumeSessionID}
+func (e *Engine) prepareLaunchSpec(ctx context.Context, drv driver.Driver, workDir string, sandbox protocol.SandboxPolicy, resumeSessionID, serviceTier string) (driver.LaunchSpec, error) {
+	spec := driver.LaunchSpec{WorkDir: workDir, Sandbox: sandbox, ResumeSessionID: resumeSessionID, ServiceTier: serviceTier}
 	var err error
 	if prep, ok := drv.(driver.LaunchPreparer); ok {
 		spec, err = prep.PrepareLaunch(ctx, spec)
@@ -545,7 +577,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	e.initializing.Add(1)
 	defer e.initializing.Add(-1)
 
-	drv, disp, err := e.prepareDispatch(ctx, req.Agent, req.Model, req.Effort)
+	drv, disp, err := e.prepareDispatch(ctx, req.Agent, req.Model, req.Effort, req.ServiceTier)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -556,6 +588,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	}
 	var branchName, baseCommit string
 	var warnings []string
+	rollback := func(lifecycleLocked bool) {}
 
 	if placement == protocol.PlacementNewWorktree && mode == protocol.ModeEdit {
 		wt, werr := workspace.CreateWorktree(ctx, repoInfo.RepoRoot, e.paths.WorktreesDir, taskID, req.BaseRef, req.SetupCmd)
@@ -569,8 +602,22 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		branchName = wt.BranchName
 		baseCommit = wt.BaseCommit
 		warnings = append(warnings, wt.Warnings...)
+		rollback = func(lifecycleLocked bool) {
+			if !lifecycleLocked {
+				e.lifecycle.Lock()
+				defer e.lifecycle.Unlock()
+			}
+			cleanupCtx := context.Background()
+			if active, err := e.findRunningTaskInPath(cleanupCtx, taskID, wt.WorktreePath); err != nil {
+				fmt.Fprintf(os.Stderr, "skipping rollback of %s: cannot verify running tasks: %v\n", wt.WorktreePath, err)
+			} else if active != nil {
+				fmt.Fprintf(os.Stderr, "skipping rollback of %s: in use by running task %s\n", wt.WorktreePath, active.ID)
+			} else if err := wt.Rollback(cleanupCtx); err != nil {
+				fmt.Fprintf(os.Stderr, "rollback worktree %s: %v\n", wt.WorktreePath, err)
+			}
+		}
 		if ctx.Err() != nil {
-			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
+			rollback(false)
 			return protocol.SpawnResponse{}, ctx.Err()
 		}
 	} else if repoInfo.IsGit {
@@ -580,11 +627,9 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		}
 	}
 
-	launchSpec, err := e.prepareLaunchSpec(ctx, drv, worktreePath, sandbox, "")
+	launchSpec, err := e.prepareLaunchSpec(ctx, drv, worktreePath, sandbox, "", disp.ResolvedServiceTier)
 	if err != nil {
-		if branchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), repoInfo.RepoRoot, worktreePath, branchName, true)
-		}
+		rollback(false)
 		return protocol.SpawnResponse{}, err
 	}
 
@@ -607,6 +652,9 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	disp.Kind, disp.SeqNo, disp.Depth, disp.SandboxPolicy = protocol.DispatchInitial, 1, depth, sandbox
 	e.lifecycle.Lock()
 	resp, err := e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
+	if err != nil {
+		rollback(true)
+	}
 	if req.Reuse && isErrorCode(err, "task_name_exists") {
 		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
 		e.lifecycle.Unlock()
@@ -619,21 +667,44 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	return resp, err
 }
 
+func validateFollowupServiceTier(agent, tier string) error {
+	if strings.TrimSpace(tier) == "" {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(agent), "codex") {
+		_, err := catalog.ResolveServiceTier(agent, tier, nil)
+		return err
+	}
+	return &protocol.ErrorBody{
+		Code:      "unsupported_service_tier",
+		Message:   "Cannot set --service-tier when resuming an existing session; codex exec resume does not support changing service tier.",
+		NextSteps: []string{"Omit --service-tier to resume, or start a fresh session with `forkeep retry` or a new task."},
+	}
+}
+
+func resolveReuseDispatch(task protocol.Task, sandbox protocol.SandboxPolicy, req protocol.SpawnRequest) (protocol.DispatchKind, error) {
+	kind := protocol.DispatchRetry
+	if task.ProviderSessionID != "" {
+		kind = protocol.DispatchFollowup
+		if err := validateFollowupServiceTier(task.SessionAgentID, req.ServiceTier); err != nil {
+			return "", err
+		}
+	}
+	return kind, validateReuseCompat(task, sandbox, req)
+}
+
 func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req protocol.SpawnRequest, cwd string) (protocol.SpawnResponse, error) {
 	var existingSandbox protocol.SandboxPolicy
 	if prev, perr := e.store.LatestDispatch(ctx, existing.ID); perr == nil {
 		existingSandbox = prev.SandboxPolicy
 	}
-	if err := validateReuseCompat(existing, existingSandbox, req); err != nil {
+	kind, err := resolveReuseDispatch(existing, existingSandbox, req)
+	if err != nil {
 		return protocol.SpawnResponse{}, err
-	}
-	kind := protocol.DispatchFollowup
-	if existing.ProviderSessionID == "" {
-		kind = protocol.DispatchRetry
 	}
 	resp, err := e.continueTask(ctx, kind, protocol.RetryRequest{
 		TaskID: existing.ID, SpecFile: req.SpecFile, Cwd: cwd,
-		Agent: existing.SessionAgentID, Model: req.Model, Effort: req.Effort,
+		Agent: existing.SessionAgentID, Model: req.Model, Effort: req.Effort, ServiceTier: req.ServiceTier,
 		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
 	}, false, false, req.AllowSharedEdit, &req)
 	if err != nil {
@@ -714,16 +785,28 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
-	if strings.EqualFold(agent, prev.AgentID) && model == "" {
+	agent = strings.TrimSpace(agent)
+	sameAgent := strings.EqualFold(agent, prev.AgentID)
+	if sameAgent && model == "" {
 		model = prev.ResolvedModel
 		if effort == "" {
 			effort = prev.ResolvedEffort
 		}
 	}
+	serviceTier := req.ServiceTier
+	if sameAgent && kind == protocol.DispatchRetry && strings.TrimSpace(serviceTier) == "" {
+		serviceTier = prev.ResolvedServiceTier
+		if serviceTier == "" && prev.Kind == protocol.DispatchFollowup && prev.ProviderSessionID != "" {
+			serviceTier, err = e.store.SessionServiceTier(ctx, prev.TaskID, prev.AgentID, prev.ProviderSessionID)
+			if err != nil {
+				return protocol.SpawnResponse{}, err
+			}
+		}
+	}
 	expectedActiveID := task.ActiveDispatchID
 	expectedSessionID := task.ProviderSessionID
 	// Resolve binary & model outside lifecycle.Lock so network catalog probes never block other operations.
-	drv, disp, err := e.prepareDispatch(ctx, agent, model, effort)
+	drv, disp, err := e.prepareDispatch(ctx, agent, model, effort, serviceTier)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -744,7 +827,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if kind == protocol.DispatchFollowup {
 		resumeID = expectedSessionID
 	}
-	launchSpec, err := e.prepareLaunchSpec(ctx, drv, task.WorktreePath, wantSandbox, resumeID)
+	launchSpec, err := e.prepareLaunchSpec(ctx, drv, task.WorktreePath, wantSandbox, resumeID, disp.ResolvedServiceTier)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -765,13 +848,9 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		return protocol.SpawnResponse{}, err
 	}
 	if reuseReq != nil {
-		if err := validateReuseCompat(task, previous.SandboxPolicy, *reuseReq); err != nil {
+		kind, err = resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
+		if err != nil {
 			return protocol.SpawnResponse{}, err
-		}
-		if task.ProviderSessionID != "" {
-			kind = protocol.DispatchFollowup
-		} else {
-			kind = protocol.DispatchRetry
 		}
 	}
 	if kind == protocol.DispatchRetry && !req.Force {
@@ -891,6 +970,8 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	var delta string
 	var warnings []string
 	if kind == protocol.DispatchFollowup {
+		// A named retry may have become a resume while launch preparation ran.
+		disp.ResolvedServiceTier = ""
 		disp.ProviderSessionID = task.ProviderSessionID
 		if interrupted {
 			disp.DeltaInjected = true
@@ -920,9 +1001,6 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
 	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
 	if err != nil {
-		if disp.Kind == protocol.DispatchInitial && task.BranchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
-		}
 		return protocol.SpawnResponse{}, err
 	}
 	launchSpec.WritableDirs = dirs
@@ -932,9 +1010,6 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	acquireLease := task.Mode == protocol.ModeEdit && !allowSharedEdit
 	if disp.Kind == protocol.DispatchInitial {
 		err = e.store.CreateTaskAndDispatch(ctx, task, disp, acquireLease)
-		if err != nil && task.BranchName != "" {
-			_ = workspace.RemoveWorktree(context.Background(), task.RepoRoot, task.WorktreePath, task.BranchName, true)
-		}
 	} else {
 		_, err = e.store.StartFollowupOrRetryDispatch(ctx, task.ID, disp, disp.Kind == protocol.DispatchRetry, acquireLease, promoteToEdit)
 	}
@@ -952,18 +1027,25 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	launchSpec.Prompt = supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
 	e.launchBackground(drv, task, disp, launchSpec, wallSec, idleSec)
 	return protocol.SpawnResponse{
-		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID, ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort,
+		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID,
+		ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort, ResolvedServiceTier: disp.ResolvedServiceTier,
 		SandboxPolicy: disp.SandboxPolicy, WorktreePath: task.WorktreePath, BranchName: task.BranchName, ExecStatus: disp.ExecStatus, Warnings: warnings,
 		NextSteps: []string{fmt.Sprintf("Run `forkeep wait %s --json` to await completion.", disp.ID)},
 	}, nil
 }
 
-func resolveIdleTimeout(cfgSec int, override *int) (time.Duration, bool) {
-	sec := cfgSec
+const (
+	persistentDefaultIdleTimeoutSec = 900
+	persistentIdleWarnAfter         = 5 * time.Minute
+)
+
+func resolveIdleTimeout(cfgSec int, resolvedEffort string, override *int) (idle time.Duration, disable bool, warnAfter time.Duration) {
 	if override != nil {
-		sec = *override
+		cfgSec = *override
+	} else if strings.EqualFold(resolvedEffort, "persistent") && cfgSec == config.DefaultConfig().IdleTimeoutSec {
+		return persistentDefaultIdleTimeoutSec * time.Second, false, persistentIdleWarnAfter
 	}
-	return time.Duration(sec) * time.Second, sec == 0
+	return time.Duration(cfgSec) * time.Second, cfgSec == 0, 0
 }
 
 func resolveCumulativeUsage(current, prev *protocol.TokenUsage, legacyBaseline bool) (delta, total *protocol.TokenUsage) {
@@ -996,10 +1078,19 @@ func resolveCumulativeUsage(current, prev *protocol.TokenUsage, legacyBaseline b
 	return &d, &tot
 }
 
+func storeMaxInt64(dst *atomic.Int64, value int64) {
+	for old := dst.Load(); old < value; old = dst.Load() {
+		if dst.CompareAndSwap(old, value) {
+			return
+		}
+	}
+}
+
 func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec int, idleSec *int) {
 	launchSpec.WorkDir = task.WorktreePath
 	launchSpec.Model = disp.ResolvedModel
 	launchSpec.Effort = disp.ResolvedEffort
+	launchSpec.ServiceTier = disp.ResolvedServiceTier
 	launchSpec.Sandbox = disp.SandboxPolicy
 	launchSpec.ResumeSessionID = disp.ProviderSessionID
 
@@ -1013,7 +1104,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	if wallSec <= 0 {
 		wallSec = e.cfg.WallTimeoutSec
 	}
-	idleTimeout, disableIdleTimeout := resolveIdleTimeout(e.cfg.IdleTimeoutSec, idleSec)
+	idleTimeout, disableIdleTimeout, idleWarnAfter := resolveIdleTimeout(e.cfg.IdleTimeoutSec, disp.ResolvedEffort, idleSec)
 
 	go func() {
 		defer func() {
@@ -1036,16 +1127,22 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			LaunchSpec:         launchSpec,
 			WallTimeout:        time.Duration(wallSec) * time.Second,
 			IdleTimeout:        idleTimeout,
+			IdleWarnAfter:      idleWarnAfter,
 			DisableIdleTimeout: disableIdleTimeout,
 			OnStarted: func(pid, pgid int) {
 				ap.pgid = pgid
-				_ = e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid)
+				if err := e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid); err != nil {
+					fmt.Fprintf(os.Stderr, "%s [engine] warning: update_dispatch_process dispatch=%s pid=%d pgid=%d error=%q\n",
+						time.Now().UTC().Format(time.RFC3339), disp.ID, pid, pgid, err)
+				}
 			},
 			OnSessionBound: func(sessionID string) {
 				_ = e.store.BindDispatchSession(context.Background(), disp.ID, task.ID, sessionID)
 			},
 			OnEvent: func(ev protocol.NormalizedEvent) {
-				ap.lastActivityAt.Store(ev.Timestamp)
+				if ev.Timestamp > 0 {
+					storeMaxInt64(&ap.lastActivityAt, ev.Timestamp)
+				}
 				if ev.Kind == protocol.EventToolCall && ev.ToolPhase != protocol.ToolPhaseCompleted && ev.Text != "" {
 					ap.mu.Lock()
 					ap.recentActions = append(ap.recentActions, ev.Text)
@@ -1124,6 +1221,8 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		}
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
+		}
+		if report != nil && len(res.LastMessage) > supervisor.MaxSummaryBytes {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(res.LastMessage)) {
 				report.FinalMessagePath = path
@@ -1143,6 +1242,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			res.ErrorMessage,
 			snap.HeadSHA,
 			snap.DirtyHash,
+			ap.lastActivityAt.Load(),
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "settle dispatch %s: %v\n", disp.ID, err)
@@ -1161,7 +1261,8 @@ func (e *Engine) Stop(ctx context.Context, req protocol.StopRequest) (protocol.S
 }
 
 func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (protocol.StopResponse, error) {
-	d, stopped, err := e.store.StopDispatch(ctx, dispatchID, reason)
+	ap, lastAct := e.activeForStop(dispatchID)
+	d, stopped, err := e.store.StopDispatch(ctx, dispatchID, reason, lastAct)
 	if errors.Is(err, store.ErrNotFound) {
 		return protocol.StopResponse{}, notFoundErr("dispatch", dispatchID)
 	}
@@ -1179,10 +1280,6 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 		}
 		return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
 	}
-
-	e.mu.Lock()
-	ap := e.active[d.ID]
-	e.mu.Unlock()
 
 	// The supervisor owns termination, including cancellation during startup.
 	confirmed := terminateDispatch(ap, d.PID, d.PGID)
@@ -1228,7 +1325,14 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 				NextSteps: []string{fmt.Sprintf("Wait for or stop %s before cleaning up %s.", active.ActiveDispatchID, task.ID)},
 			}
 		}
-		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BaseCommit)
+		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, task.BaseCommit)
+		if !safe && reason != "uncommitted_changes" && !strings.HasPrefix(reason, "unmerged_commits(") {
+			return protocol.CloseResponse{}, &protocol.ErrorBody{
+				Code:      "worktree_cleanup_blocked",
+				Message:   fmt.Sprintf("Refusing to remove worktree %s: %s.", task.WorktreePath, reason),
+				NextSteps: []string{"Check the worktree path, lock and branch with `git worktree list --porcelain` in the source repository, or close without --cleanup-worktree."},
+			}
+		}
 		if !safe && !req.DiscardChanges {
 			return protocol.CloseResponse{}, &protocol.ErrorBody{
 				Code:      "worktree_has_unmerged_changes",

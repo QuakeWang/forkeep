@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -61,6 +62,19 @@ esac`)
 	t.Setenv("EXPECTED_CODEX_ARGS", `-c approval_policy="never" -c features.plugins=false -c features.apps=false app-server`)
 	if models, err := (CodexDriver{Binary: path, DisableMCP: true}).ListModels(ctx); err != nil || len(models) != 1 || models[0].ID != "codex-model" {
 		t.Errorf("codex models with MCP disabled: %+v, %v", models, err)
+	}
+}
+
+func TestSanitizeParentEnv(t *testing.T) {
+	keep := []string{"PATH=/bin", "CODEX_HOME=/codex", "CLAUDE_CONFIG_DIR=/claude", "HTTPS_PROXY=http://proxy",
+		"OPENAI_API_KEY=a=b", "CLAUDECODE_EXTRA=1", "CODEX_CI_EXTRA=2", "ORCA=3"}
+	env := append([]string{
+		"CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=id", "CLAUDE_CODE_ENTRYPOINT=cli",
+		"CODEX_THREAD_ID=id", "CODEX_SESSION_ID=id", "CODEX_TOOL_CALL_ID=id", "CODEX_CI=",
+		"ORCA_TASK_ID=id", "ORCA_OTHER=value",
+	}, keep...)
+	if got := SanitizeParentEnv(env); !slices.Equal(got, keep) {
+		t.Fatalf("sanitized environment = %q, want %q", got, keep)
 	}
 }
 
@@ -142,8 +156,9 @@ func TestCodexPreparedCommands(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("EXPECTED_DIR", dir)
 	t.Setenv("GIT_DIR", "/wrong/repo")
+	t.Setenv("CODEX_THREAD_ID", "parent")
 	d := CodexDriver{DisableMCP: true, Binary: fakeBinary(t, `
-[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] || exit 1
+[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] && [ -z "$CODEX_THREAD_ID" ] || exit 1
 [ "$*" = "-c features.plugins=false -c features.apps=false mcp list --json" ] || exit 2
 printf '%s\n' '[{"name":"foo.bar","env":{"key":"secret"}},{"name":"a\\b"},{"name":"a\"b"},{"name":"foo-bar"},{"name":"foo.bar"}]'`)}
 	spec, err := d.PrepareLaunch(context.Background(), LaunchSpec{WorkDir: dir, WritableDirs: []string{"/one", "/two words"}})
@@ -166,7 +181,7 @@ printf '%s\n' '[{"name":"foo.bar","env":{"key":"secret"}},{"name":"a\\b"},{"name
 			t.Errorf("%s session %q: %q, %v", sandbox, session, cmd.Args, err)
 		}
 	}
-	check(protocol.SandboxReadonly, "", fresh, "-s", "read-only")
+	check(protocol.SandboxReadonly, "", fresh, "-s", "read-only", "-c", `approval_policy="never"`)
 	check(protocol.SandboxFullAccess, "", fresh, "--dangerously-bypass-approvals-and-sandbox")
 	check(protocol.SandboxReadonly, "s1", resume, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 	check(protocol.SandboxFullAccess, "s1", resume, "--dangerously-bypass-approvals-and-sandbox")
@@ -198,7 +213,7 @@ func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
 	}
 	prepared, probeErr := d.PrepareLaunch(context.Background(), spec)
 	cmd, err := d.BuildCommand(prepared)
-	want := []string{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-c", "features.plugins=false", "-c", "features.apps=false", "-"}
+	want := []string{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-c", `approval_policy="never"`, "-c", "features.plugins=false", "-c", "features.apps=false", "-"}
 	if probeErr != nil || err != nil || !slices.Equal(cmd.Args, want) {
 		t.Fatalf("empty policy: %q, %v, %v", cmd.Args, probeErr, err)
 	}
@@ -208,9 +223,88 @@ func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
 	}
 }
 
+func TestServiceTierCommands(t *testing.T) {
+	d := CodexDriver{}
+	for _, tier := range []string{"", "fast", "default", "priority", "flex", "UltraFast"} {
+		cmd, err := d.BuildCommand(LaunchSpec{Sandbox: protocol.SandboxReadonly, ServiceTier: tier})
+		if err != nil || (tier == "" && slices.Contains(cmd.Args, "--service-tier")) ||
+			(tier != "" && !hasFlagValue(cmd.Args, "--service-tier", tier)) {
+			t.Errorf("tier %q: %q, %v", tier, cmd.Args, err)
+		}
+	}
+	for _, tc := range []struct {
+		drv           Driver
+		tier, session string
+	}{
+		{d, "two words", ""}, {d, "a\x00b", ""}, {d, "fast", "s1"},
+		{ClaudeDriver{}, "fast", ""}, {AgyDriver{}, "fast", ""}, {CursorDriver{}, "fast", ""},
+	} {
+		spec := LaunchSpec{Sandbox: protocol.SandboxReadonly, ServiceTier: tc.tier, ResumeSessionID: tc.session}
+		if _, err := tc.drv.BuildCommand(spec); err == nil || !strings.Contains(err.Error(), "--service-tier") {
+			t.Errorf("%s tier %q session %q: %v", tc.drv.ID(), tc.tier, tc.session, err)
+		}
+	}
+}
+
+func TestCodexServiceTierProbe(t *testing.T) {
+	ctx := context.Background()
+	binary := fakeBinary(t, `
+if [ "$*" = "exec --help" ]; then echo '  -s, --service-tier=<TIER>'; else echo '[]'; fi`)
+	for _, disableMCP := range []bool{false, true} {
+		d := CodexDriver{Binary: binary, DisableMCP: disableMCP}
+		spec, err := d.PrepareLaunch(ctx, LaunchSpec{ServiceTier: "fast"})
+		if err != nil || spec.ServiceTier != "fast" || (spec.MCPPolicy != nil) != disableMCP {
+			t.Fatalf("disable_mcp=%t: %+v, %v", disableMCP, spec, err)
+		}
+	}
+	for _, script := range []string{`echo '--model <MODEL>'`, `echo '--service-tier-preview'`,
+		`echo 'warning: --service-tier is not supported' >&2`, `echo '--service-tier'; exit 2`} {
+		d := CodexDriver{Binary: fakeBinary(t, script)}
+		if _, err := d.PrepareLaunch(ctx, LaunchSpec{}); err != nil {
+			t.Errorf("empty tier should skip probe: %v", err)
+		}
+		_, err := d.PrepareLaunch(ctx, LaunchSpec{ServiceTier: "default"})
+		if body, ok := err.(*protocol.ErrorBody); !ok || body.Code != "unsupported_service_tier" ||
+			!strings.Contains(strings.Join(body.NextSteps, " "), "0.180.0+") {
+			t.Errorf("script %q: %v", script, err)
+		}
+	}
+}
+
+func TestCodexListModelServiceTiers(t *testing.T) {
+	d := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready; read -r list
+echo '{"id":2,"result":{"data":[{"id":"new","serviceTiers":[{"id":" UltraFast "},{"id":"ultrafast"}],"additionalSpeedTiers":["ignored"]},{"id":"old","additionalSpeedTiers":["Flex","PRIORITY","flex"]}]}}'`)}
+	models, err := d.ListModels(context.Background())
+	if err != nil || len(models) != 2 || !slices.Equal(models[0].SupportedServiceTiers, []string{"UltraFast"}) ||
+		!slices.Equal(models[1].SupportedServiceTiers, []string{"Flex", "PRIORITY"}) {
+		t.Fatalf("model tiers: %+v, %v", models, err)
+	}
+}
+
+func TestCodexMCPProbeRedactsStderr(t *testing.T) {
+	d := CodexDriver{Binary: fakeBinary(t, "echo stderr-secret >&2; exit 2"), DisableMCP: true}
+	log, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	original := os.Stderr
+	os.Stderr = log
+	defer func() { os.Stderr = original }()
+	if _, err := d.PrepareLaunch(context.Background(), LaunchSpec{}); err == nil {
+		t.Fatal("expected probe failure")
+	}
+	raw, err := os.ReadFile(log.Name())
+	if err != nil || strings.Contains(string(raw), "stderr-secret") || !strings.Contains(string(raw), "exit status 2") {
+		t.Fatalf("expected only safe failure details, got %q, %v", raw, err)
+	}
+}
+
 func TestCodexMCPProbeFailsClosed(t *testing.T) {
 	for _, tc := range []struct{ name, script, hint string }{
-		{"exit", "echo stdout-secret; echo stderr-secret >&2; exit 2", "daemon.log"},
+		{"exit", "echo stdout-secret; echo stderr-secret >&2; exit 2", "command exited with error (exit status 2)"},
 		{"invalid_json", "echo null", "JSON array"},
 		{"invalid_name", `printf '%s' '[{"name":"secret\u007f"}]'`, "invalid MCP server name"},
 		{"timeout", "sleep 10 & wait", "deadline exceeded"},
@@ -224,7 +318,7 @@ func TestCodexMCPProbeFailsClosed(t *testing.T) {
 		_, err := d.PrepareLaunch(ctx, LaunchSpec{})
 		cancel()
 		body, ok := err.(*protocol.ErrorBody)
-		if !ok || body.Code != "mcp_probe_failed" || !strings.Contains(body.Message, tc.hint) ||
+		if !ok || body.Code != "mcp_probe_failed" || !strings.Contains(body.Message, tc.hint) || strings.Contains(body.Message, "daemon.log") ||
 			len(body.NextSteps) == 0 || strings.Contains(body.Error()+strings.Join(body.NextSteps, ""), "secret") {
 			t.Errorf("%s: missing safe probe error or hint", tc.name)
 		}
@@ -246,8 +340,90 @@ func TestAgyWritableDirs(t *testing.T) {
 	}
 }
 
+func TestCodexEffortProbe(t *testing.T) {
+	check := func(t *testing.T, path, session string, modern bool) {
+		t.Helper()
+		cmd, err := (CodexDriver{Binary: path}).BuildCommand(LaunchSpec{
+			Sandbox: protocol.SandboxReadonly, ResumeSessionID: session, Effort: "persistent",
+		})
+		if err != nil || hasFlagValue(cmd.Args, "--effort", "persistent") != modern ||
+			hasFlagValue(cmd.Args, "-c", `model_reasoning_effort="persistent"`) == modern {
+			t.Errorf("session=%q modern=%t: %q, %v", session, modern, cmd.Args, err)
+		}
+	}
+	for _, tc := range []struct{ name, fresh, resume string }{
+		{"modern", "--effort", "--effort"},
+		{"legacy", "--config", "--config"},
+		{"different flag", "--effort-level", "--effort-level"},
+		{"fresh only", "--effort", "--config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := fakeBinary(t, `echo "$*" >> "$0.probes"
+case "$*" in
+  "exec --help") printf 'warning: ' >&2; echo "  `+tc.fresh+` <VALUE>" ;;
+  "exec resume --help") printf 'warning: '; echo "  `+tc.resume+` <VALUE>" >&2 ;;
+esac`)
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					check(t, path, "", tc.fresh == "--effort")
+					check(t, path, "session", tc.resume == "--effort")
+				}()
+			}
+			wg.Wait()
+			if got, err := os.ReadFile(path + ".probes"); err != nil || string(got) != "exec --help\nexec resume --help\n" {
+				t.Fatalf("probes: %q, %v", got, err)
+			}
+		})
+	}
+	path := fakeBinary(t, `echo "--effort <LEVEL>"
+case "$TEST_PROBE" in failure) exit 1 ;; timeout) exec sleep 20 ;; esac`)
+	for _, tc := range []struct{ name, session string }{{"failure", ""}, {"timeout", "session"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_PROBE", tc.name)
+			old := codexEffortProbeTimeout
+			if tc.name == "timeout" {
+				codexEffortProbeTimeout = 100 * time.Millisecond
+			}
+			start := time.Now()
+			check(t, path, tc.session, false)
+			codexEffortProbeTimeout = old
+			if time.Since(start) > 2*time.Second {
+				t.Fatal("probe fallback exceeded its time bound")
+			}
+			t.Setenv("TEST_PROBE", "")
+			check(t, path, tc.session, true) // Transient failures are not cached.
+		})
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho legacy\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check(t, path, "", false) // Replacing the binary invalidates the cache.
+	// Retargeting a symlink to an equal-size, equal-mtime target invalidates the cache.
+	modern := fakeBinary(t, "echo '  --effort <V>'")
+	legacy := fakeBinary(t, "echo '  --config <V>'")
+	now := time.Now().Truncate(time.Second)
+	_ = os.Chtimes(modern, now, now)
+	_ = os.Chtimes(legacy, now, now)
+	link := filepath.Join(t.TempDir(), "codex-link")
+	if err := os.Symlink(modern, link); err != nil {
+		t.Fatal(err)
+	}
+	check(t, link, "", true)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(legacy, link); err != nil {
+		t.Fatal(err)
+	}
+	check(t, link, "", false)
+	check(t, path+".missing", "", false)
+}
+
 func TestCodexCommandAndParsing(t *testing.T) {
-	d := CodexDriver{}
+	d := CodexDriver{Binary: fakeBinary(t, "echo legacy")}
 
 	fresh, err := d.BuildCommand(LaunchSpec{
 		WorkDir: "/tmp/repo", Prompt: "do work", Model: "test-model-alpha", Effort: "high", Sandbox: protocol.SandboxWorkspaceWrite,
@@ -279,16 +455,20 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	if evs := d.ParseLine([]byte(`{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}`)); len(evs) != 1 || evs[0].Text != "OK" {
 		t.Fatalf("unexpected agent_message: %+v", evs)
 	}
+	const missingMessage = `{"type":"turn.failed"}`
+	if evs := d.ParseLine([]byte(missingMessage)); len(evs) != 1 || !evs[0].TerminalError || !evs[0].ErrorFallback || evs[0].Text != missingMessage {
+		t.Errorf("expected raw terminal fallback: %+v", evs)
+	}
 	for _, tc := range []struct{ line, id, phase, text string }{
 		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "c", protocol.ToolPhaseStarted, "bash: pwd"},
-		{`{"type":"item.started","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseStarted, ""},
+		{`{"type":"item.started","item":{"id":"c","type":"command_execution","exit_code":7}}`, "c", protocol.ToolPhaseStarted, ""},
 		{`{"type":"item.started","item":{"type":"command_execution","command":"pwd"}}`, "", protocol.ToolPhaseStarted, "bash: pwd"},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"pwd","aggregated_output":"output"}}`, "c", protocol.ToolPhaseCompleted, ""},
 		{`{"type":"item.completed","item":{"id":"c","type":"command_execution"}}`, "c", protocol.ToolPhaseCompleted, ""},
 	} {
 		evs := d.ParseLine([]byte(tc.line))
 		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolID != tc.id ||
-			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil {
+			evs[0].ToolPhase != tc.phase || evs[0].Text != tc.text || evs[0].Raw != nil || evs[0].ExitCode != nil {
 			t.Errorf("unexpected command event for %s: %+v", tc.line, evs)
 		}
 	}
@@ -321,6 +501,33 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	if bare := d.ParseLine([]byte(`{"type":"turn.completed"}`)); len(bare) != 1 || bare[0].Kind != protocol.EventTurnCompleted || !bare[0].TurnCompleted {
 		t.Fatalf("expected TurnCompleted on bare turn.completed: %+v", bare)
+	}
+}
+
+func TestCodexCommandExitCode(t *testing.T) {
+	for _, tc := range []struct{ value, want string }{
+		{"0", "0"},
+		{"7", "7"},
+		{"-1", "-1"},
+		{"null", ""},
+		{"1.5", ""},
+		{"3000000000", ""},
+		{"-3000000000", ""},
+		{`"7"`, ""},
+	} {
+		line := `{"type":"item.completed","item":{"id":"c","type":"command_execution","exit_code":` + tc.value + `}}`
+		evs := (CodexDriver{}).ParseLine([]byte(line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseCompleted || evs[0].ToolID != "c" {
+			t.Errorf("exit_code=%s: unexpected completion: %+v", tc.value, evs)
+			continue
+		}
+		var got string
+		if code := evs[0].ExitCode; code != nil {
+			got = strconv.Itoa(*code)
+		}
+		if got != tc.want {
+			t.Errorf("exit_code=%s: got %q, want %q", tc.value, got, tc.want)
+		}
 	}
 }
 
@@ -589,10 +796,24 @@ func TestAgyDeniedActionsParsing(t *testing.T) {
 			line: `{"event":"result","result":{"status":"ERROR","response":"","denied_actions":[{"action":"write_file","display_name":"Edit"}]}}`,
 			want: "agy headless permission denied: write_file (Edit)",
 		},
+		{
+			name: "explicit_error",
+			line: `{"event":"result","result":{"status":"ERROR","error":"Permission denied","denied_actions":["command"]}}`,
+			want: "agy headless permission denied: command: Permission denied",
+		},
+		{
+			name: "already_prefixed_message",
+			line: `{"event":"result","result":{"status":"ERROR","message":{"detail":"agy headless permission denied: read access required"},"denied_actions":["read_file"]}}`,
+			want: "agy headless permission denied: read access required",
+		},
 	} {
 		got := d.ParseLine([]byte(tc.line))
-		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].Text != tc.want {
-			t.Errorf("%s: got %+v, want EventError %q", tc.name, got, tc.want)
+		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].Text != tc.want || !got[0].TerminalError || got[0].ErrorFallback {
+			t.Fatalf("%s: got %+v, want terminal EventError %q", tc.name, got, tc.want)
+		}
+		kind, retry := protocol.ClassifyFailure(protocol.ExecCrashed, d.ID(), got[0].Text)
+		if kind != protocol.FailurePermissionDenied || retry == nil || *retry {
+			t.Errorf("%s: expected non-retryable permission denial, got %s, %v", tc.name, kind, retry)
 		}
 	}
 

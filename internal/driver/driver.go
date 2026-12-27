@@ -44,6 +44,7 @@ type LaunchSpec struct {
 	Prompt          string
 	Model           string
 	Effort          string
+	ServiceTier     string
 	Sandbox         protocol.SandboxPolicy
 	ResumeSessionID string
 	WritableDirs    []string
@@ -116,8 +117,41 @@ func (out *probeOutput) firstLine() string {
 	return strings.TrimSpace(line)
 }
 
+func (out *probeOutput) hasFlag(name string) bool {
+	for _, line := range strings.Split(out.buf.String(), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "-") {
+			continue
+		}
+		for _, field := range strings.Fields(line) {
+			flag, _, _ := strings.Cut(field, "=")
+			if strings.TrimSuffix(flag, ",") == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SanitizeParentEnv keeps independent workers from inheriting an agent session.
+func SanitizeParentEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+			"CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_CI":
+			continue
+		}
+		if !strings.HasPrefix(key, "ORCA_") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 func probeCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = SanitizeParentEnv(cmd.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

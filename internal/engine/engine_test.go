@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,13 +21,16 @@ import (
 	"github.com/QuakeWang/forkeep/internal/driver"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
+	"github.com/QuakeWang/forkeep/internal/supervisor"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
 type fakeDriver struct {
-	id       string
-	script   string
-	listHook func()
+	id         string
+	script     string
+	models     []protocol.ModelInfo
+	listHook   func()
+	resumeHook func()
 }
 
 func (f fakeDriver) ID() string         { return f.id }
@@ -37,31 +42,41 @@ func (f fakeDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) {
 	if f.listHook != nil {
 		f.listHook()
 	}
+	if f.models != nil {
+		return f.models, nil
+	}
 	return []protocol.ModelInfo{{AgentID: f.id, ID: "test-model", DisplayName: "Test Model", SupportedEfforts: []string{"low", "high"}}}, nil
 }
 func (f fakeDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
 	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", f.script, "worker", spec.ResumeSessionID}, Stdin: spec.Prompt}, nil
 }
 func (f fakeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
-	var m map[string]string
+	var m struct {
+		Type, ID, Text, Phase string
+		ExitCode              *int  `json:"exit_code"`
+		Timestamp             int64 `json:"ts"`
+	}
 	if json.Unmarshal(line, &m) != nil {
 		return nil
 	}
-	switch m["type"] {
+	switch m.Type {
 	case "session":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventSessionBound, ProviderSessionID: m["id"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventSessionBound, ProviderSessionID: m.ID}}
 	case "msg":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m["text"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: m.Text, Timestamp: m.Timestamp}}
 	case "tool":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m["text"], ToolID: m["id"], ToolPhase: m["phase"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventToolCall, Text: m.Text, ToolID: m.ID, ToolPhase: m.Phase, ExitCode: m.ExitCode}}
 	case "err":
-		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m["text"]}}
+		return []protocol.NormalizedEvent{{Kind: protocol.EventError, Text: m.Text}}
 	case "usage":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventUsage, Usage: &protocol.TokenUsage{InputTokens: 1000, CachedInputTokens: 800, OutputTokens: 50}}}
 	}
 	return nil
 }
 func (f fakeDriver) ResumeHint(sessionID, workDir string) string {
+	if f.resumeHook != nil {
+		f.resumeHook()
+	}
 	if sessionID == "" {
 		return ""
 	}
@@ -152,23 +167,31 @@ func (d preparingDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpe
 }
 
 func TestResolveIdleTimeout(t *testing.T) {
-	zero, fifteen, fortyFive := 0, 15, 45
+	zero, fifteen, twoMinutes, fiveMinutes := 0, 15, 120, 300
 	for _, tc := range []struct {
 		name     string
 		cfgSec   int
+		effort   string
 		override *int
 		want     time.Duration
 		disabled bool
+		warn     time.Duration
 	}{
-		{"inherit default", 300, nil, 300 * time.Second, false},
-		{"disable", 300, &zero, 0, true},
-		{"inherit disabled", 0, nil, 0, true},
-		{"re-enable", 0, &fifteen, 15 * time.Second, false},
-		{"override", 300, &fortyFive, 45 * time.Second, false},
+		{"inherit default", 300, "", nil, 5 * time.Minute, false, 0},
+		{"high", 300, "high", nil, 5 * time.Minute, false, 0},
+		{"persistent", 300, "persistent", nil, 15 * time.Minute, false, 5 * time.Minute},
+		{"case insensitive", 300, "Persistent", nil, 15 * time.Minute, false, 5 * time.Minute},
+		{"disable", 300, "persistent", &zero, 0, true, 0},
+		{"inherit disabled", 0, "persistent", nil, 0, true, 0},
+		{"re-enable", 0, "", &fifteen, 15 * time.Second, false, 0},
+		{"override", 300, "persistent", &twoMinutes, 2 * time.Minute, false, 0},
+		{"explicit default", 300, "persistent", &fiveMinutes, 5 * time.Minute, false, 0},
+		{"short config", 120, "persistent", nil, 2 * time.Minute, false, 0},
+		{"long config", 1200, "persistent", nil, 20 * time.Minute, false, 0},
 	} {
-		got, disabled := resolveIdleTimeout(tc.cfgSec, tc.override)
-		if got != tc.want || disabled != tc.disabled {
-			t.Errorf("%s: got (%v, %t), want (%v, %t)", tc.name, got, disabled, tc.want, tc.disabled)
+		got, disabled, warn := resolveIdleTimeout(tc.cfgSec, tc.effort, tc.override)
+		if got != tc.want || disabled != tc.disabled || warn != tc.warn {
+			t.Errorf("%s: got (%v, %t, %v), want (%v, %t, %v)", tc.name, got, disabled, warn, tc.want, tc.disabled, tc.warn)
 		}
 	}
 }
@@ -276,10 +299,13 @@ func TestRecentToolActions(t *testing.T) {
 	ctx := context.Background()
 	const script = `cat >/dev/null
 		echo '{"type":"tool","id":"a","phase":"started","text":"bash: pwd"}'
-		echo '{"type":"tool","id":"a","phase":"completed","text":"finished"}'
+		echo '{"type":"tool","id":"a","phase":"completed","text":"finished","exit_code":0}'
+		echo '{"type":"tool","id":"b","phase":"started","text":"bash: grep pattern a.go"}'
+		echo '{"type":"tool","id":"b","phase":"completed","text":"finished","exit_code":1}'
 		echo '{"type":"tool","text":"file_change: a.go"}'
 		echo '{"type":"session","id":"live"}'
-		exec sleep 30`
+		while [ ! -f "$FORKEEP_HOME/finish" ]; do sleep 0.02; done
+		echo '{"type":"msg","text":"OUTCOME: done"}'`
 	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: script})
 	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief})
 	if err != nil {
@@ -287,13 +313,148 @@ func TestRecentToolActions(t *testing.T) {
 	}
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID})
 	waitBound(t, eng, sp.TaskID)
+	// RecentActions is only available while the dispatch is running.
 	ps, err := eng.PS(ctx, repo, true, false, protocol.DefaultPSLimit)
-	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, []string{"bash: pwd", "file_change: a.go"}) {
+	wantActions := []string{"bash: pwd", "bash: grep pattern a.go", "file_change: a.go"}
+	if err != nil || len(ps.Tasks) != 1 || !slices.Equal(ps.Tasks[0].RecentActions, wantActions) {
 		t.Fatalf("recent actions: %+v, %v", ps, err)
 	}
+	if err := os.WriteFile(filepath.Join(eng.paths.DataDir, "finish"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		w.Dispatches[0].ExitCode == nil || *w.Dispatches[0].ExitCode != 0 {
+		t.Fatalf("expected successful dispatch despite nonzero tool exit: %+v, %v", w, err)
+	}
 	logs, err := eng.Logs(ctx, protocol.LogsRequest{DispatchID: sp.DispatchID})
-	if err != nil || len(logs.Events) < 3 || logs.Events[1].ToolPhase != protocol.ToolPhaseCompleted || logs.Events[1].ToolID != "a" {
-		t.Fatalf("tool log: %+v, %v", logs, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes := make(map[string]int)
+	for _, ev := range logs.Events {
+		if ev.Kind == protocol.EventToolCall && ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ExitCode != nil {
+			codes[ev.ToolID] = *ev.ExitCode
+		}
+	}
+	if !reflect.DeepEqual(codes, map[string]int{"a": 0, "b": 1}) {
+		t.Errorf("unexpected tool exit codes: %v", codes)
+	}
+}
+
+func TestDispatchActivityOnSettleAndStop(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+	const events = `echo '{"type":"msg","text":"activity","ts":130}'
+echo '{"type":"msg","text":"late event","ts":120}'`
+	for _, op := range []string{"settle", "stop", "stop_all"} {
+		task := protocol.Task{ID: "task_" + op, Status: protocol.TaskRunning, Mode: protocol.ModeReadonly, ActiveDispatchID: "disp_" + op, WorktreePath: repo}
+		d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, ExecStatus: protocol.ExecRunning, StartedAt: 100, LastActivityAt: 100, ArtifactDir: t.TempDir()}
+		if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+		script, want := events, protocol.ExecCompleted
+		if op != "settle" {
+			script, want = events+"; exec sleep 20", protocol.ExecStopped
+		}
+		logs, unsub := eng.SubscribeLogs(d.ID)
+		t.Cleanup(unsub)
+		eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10, nil)
+		// Wait for both events to reach OnEvent before taking the stop snapshot.
+		for range 2 {
+			select {
+			case <-logs:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: missing activity", op)
+			}
+		}
+		if last, _, active := eng.activeSnapshot(d.ID); op != "settle" && (!active || last != 130) {
+			t.Errorf("%s: activity regressed to %d", op, last)
+		}
+		var err error
+		switch op {
+		case "settle":
+			_, err = eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 5})
+		case "stop":
+			_, err = eng.Stop(ctx, protocol.StopRequest{DispatchID: d.ID})
+		case "stop_all":
+			err = eng.StopAllActive(ctx, "shutdown")
+		}
+		got, readErr := eng.store.GetDispatch(ctx, d.ID)
+		if err != nil || readErr != nil || got.ExecStatus != want || got.LastActivityAt != 130 {
+			t.Fatalf("%s: dispatch=%+v errors=%v, %v", op, got, err, readErr)
+		}
+	}
+}
+
+func TestWaitContracts(t *testing.T) {
+	ctx := context.Background()
+	during, cancel := context.WithCancel(ctx)
+	defer cancel()
+	drv := &fakeDriver{id: "fake", resumeHook: cancel}
+	eng, repo, _ := setupEngineTest(t, drv)
+	legacy := time.Now().Unix() - 60
+	for _, d := range []protocol.Dispatch{
+		{ID: "disp_run", ExecStatus: protocol.ExecRunning},
+		{ID: "disp_done", ExecStatus: protocol.ExecCompleted, LastActivityAt: 120, EndedAt: 135, AgentID: "fake", ProviderSessionID: "s1"},
+		{ID: "disp_skew", ExecStatus: protocol.ExecCompleted, LastActivityAt: 140, EndedAt: 135},
+		{ID: "disp_legacy", ExecStatus: protocol.ExecCompleted, LastActivityAt: legacy},
+	} {
+		d.TaskID = "task_" + d.ID
+		task := protocol.Task{ID: d.TaskID, Name: strings.TrimPrefix(d.ID, "disp_"), RepoRoot: repo, Status: protocol.TaskDormant}
+		if d.ExecStatus == protocol.ExecRunning {
+			task.Status, task.ActiveDispatchID = protocol.TaskRunning, d.ID
+		}
+		if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ResumeHint cancels the first response. Subsequent lookups start canceled.
+	for _, tc := range []struct{ id, cwd string }{{"disp_done", ""}, {"disp_run", ""}, {"done", ""}, {"done", repo}} {
+		req := protocol.WaitRequest{DispatchIDs: []string{tc.id}, Cwd: tc.cwd}
+		if w, err := eng.Wait(during, req); !errors.Is(err, context.Canceled) || !reflect.DeepEqual(w, protocol.WaitResponse{}) {
+			t.Fatalf("wait %+v: got %+v, %v", req, w, err)
+		}
+	}
+	req := protocol.WaitRequest{DispatchIDs: []string{"disp_run"}, BudgetSec: 1}
+	if w, err := eng.Wait(ctx, req); err != nil || w.AllSettled || w.WaitReason != protocol.WaitReasonBudgetExhausted || len(w.Dispatches) != 1 {
+		t.Fatalf("budget: %+v, %v", w, err)
+	}
+	blocked, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if _, err := eng.Wait(blocked, req); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting caller: %v", err)
+	}
+	if _, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{"disp_missing"}}); !isErrorCode(err, "dispatch_not_found") {
+		t.Fatalf("missing: %v", err)
+	}
+	// Settle after the first ID was read, without a notification. Only the budget refresh can see it.
+	drv.resumeHook = sync.OnceFunc(func() {
+		const msg = "worker exceeded wall timeout after provider error: request VIOLATES OUR USAGE POLICY"
+		if _, err := eng.store.SettleDispatch(ctx, "disp_run", protocol.ExecTimedOut, nil, nil, msg, "", "", 0); err != nil {
+			t.Fatal(err)
+		}
+	})
+	req.DispatchIDs = append(req.DispatchIDs, "disp_done", "disp_skew", "disp_legacy")
+	for _, anyMode := range []bool{false, true} {
+		req.Any = anyMode
+		w, err := eng.Wait(ctx, req)
+		if err != nil || !w.AllSettled || w.WaitReason != protocol.WaitReasonAllSettled || len(w.Dispatches) != 4 ||
+			w.Dispatches[1].LastActivityAgeSec != 15 || w.Dispatches[2].LastActivityAgeSec != 0 ||
+			w.Dispatches[3].LastActivityAgeSec < 60 || w.Dispatches[3].LastActivityAgeSec > time.Now().Unix()-legacy {
+			t.Fatalf("terminal activity (any=%t): %+v, %v", req.Any, w, err)
+		}
+		raw, err := json.Marshal(w)
+		if err != nil || !strings.Contains(string(raw), `"wait_reason":"all_settled"`) ||
+			!strings.Contains(string(raw), `"failure_kind":"safety_policy"`) || !strings.Contains(string(raw), `"retryable":false`) {
+			t.Fatalf("wait JSON: %s, %v", raw, err)
+		}
+	}
+	if err := eng.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Wait(ctx, req); err == nil || isErrorCode(err, "dispatch_not_found") {
+		t.Fatalf("closed store: %v", err)
 	}
 }
 
@@ -324,7 +485,7 @@ func TestWaitAgyPermissionDeniedHints(t *testing.T) {
 		forbid                       []string
 	}{
 		{"readonly", "s1", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--promote-edit", "resume_command", "agy -r s1"}, []string{"writable_dirs"}},
+			[]string{"denied actions", "--promote-edit", "resume_command", "agy -r s1"}, []string{"writable_dirs"}},
 		{"unbound", "", repo, repo, "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
 			[]string{"forkeep spawn --agent agy --mode edit --cwd " + driver.ShellQuote(repo)}, []string{"--promote-edit", "resume_command"}},
 		{"unborn", "", repo, repo, workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
@@ -401,6 +562,96 @@ func TestWaitTeardownTimeoutHint(t *testing.T) {
 	}
 }
 
+func TestServiceTierLifecycle(t *testing.T) {
+	ctx := context.Background()
+	codex := preparingDriver{
+		fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo "$FAKE_CODEX_SESSION_EVENT"`},
+		prepare:    func(driver.LaunchSpec) error { return nil },
+		built:      make(chan driver.LaunchSpec, 1),
+	}
+	eng, repo, brief := setupEngineTest(t, codex, fakeDriver{id: "claude", script: "cat >/dev/null"})
+	check := func(sp protocol.SpawnResponse, err error, kind protocol.DispatchKind, tier string) {
+		t.Helper()
+		if err != nil || sp.ResolvedServiceTier != tier {
+			t.Fatalf("expected %s tier %q: %+v, %v", kind, tier, sp, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 ||
+			w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].ResolvedServiceTier != tier {
+			t.Fatalf("wait for %s tier %q: %+v, %v", kind, tier, w, err)
+		}
+		d, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+		if err != nil || d.Kind != kind || d.ResolvedServiceTier != tier {
+			t.Fatalf("stored %s tier %q: %+v, %v", kind, tier, d, err)
+		}
+		if sp.AgentID == "codex" {
+			spec := <-codex.built
+			cmd, err := (driver.CodexDriver{}).BuildCommand(spec)
+			if err != nil || spec.ServiceTier != tier || slices.Contains(cmd.Args, "--service-tier") != (tier != "") ||
+				slices.Contains(cmd.Args, "resume") != (kind == protocol.DispatchFollowup) {
+				t.Fatalf("unexpected %s launch: %q, %v", kind, cmd.Args, err)
+			}
+		}
+	}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", `{"type":"session","id":"s1"}`)
+	for _, tier := range []string{"fast", "default"} {
+		req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: tier, ServiceTier: tier}
+		sp, err := eng.Spawn(ctx, req)
+		check(sp, err, protocol.DispatchInitial, tier)
+		req.Reuse = true
+		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+			t.Fatalf("reuse of bound session with tier %q: %v", tier, err)
+		}
+		sent, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
+		check(sent, err, protocol.DispatchFollowup, "")
+		rt, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
+		check(rt, err, protocol.DispatchRetry, tier)
+	}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", "")
+	req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: "coder",
+		ServiceTier: "fast", Model: "test-model", Effort: "low"}
+	sp, err := eng.Spawn(ctx, req)
+	check(sp, err, protocol.DispatchInitial, "fast")
+	retry := protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: " Codex "}
+	rt, err := eng.Retry(ctx, retry)
+	check(rt, err, protocol.DispatchRetry, "fast")
+	if rt.ResolvedModel != "test-model" || rt.ResolvedEffort != "low" {
+		t.Fatalf("same-agent retry lost model or effort: %+v", rt)
+	}
+	retry.ServiceTier = "default"
+	rt, err = eng.Retry(ctx, retry)
+	check(rt, err, protocol.DispatchRetry, "default")
+	req.Reuse, req.ServiceTier = true, "flex"
+	rt, err = eng.Spawn(ctx, req)
+	check(rt, err, protocol.DispatchRetry, "flex")
+	if !rt.Reused || rt.TaskID != sp.TaskID {
+		t.Fatalf("expected reuse of %s, got %+v", sp.TaskID, rt)
+	}
+	rt, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: "claude"})
+	check(rt, err, protocol.DispatchRetry, "")
+	if rt.AgentID != "claude" {
+		t.Fatalf("retry did not switch agent: %+v", rt)
+	}
+}
+
+func TestServiceTierRejectedBeforeWorktreeCreation(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "claude"}, fakeDriver{id: "codex"})
+	req := protocol.SpawnRequest{Agent: "claude", ServiceTier: "fast", Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "exit 1"}
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+		t.Fatalf("non-Codex tier: %v", err)
+	}
+	req.Agent, req.ServiceTier = "codex", "unknown"
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_service_tier") {
+		t.Fatalf("unknown tier: %v", err)
+	}
+	if entries, err := os.ReadDir(eng.paths.WorktreesDir); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected worktrees: %v, %v", entries, err)
+	}
+}
+
 func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	ctx := context.Background()
 	var worktree string
@@ -420,7 +671,7 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 		return nil
 	}
 	eng, repo, brief := setupEngineTest(t, drv)
-	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
+	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "git switch --detach"})
 	if _, statErr := os.Stat(worktree); !isErrorCode(err, "launch_prepare_failed") || worktree == "" || !os.IsNotExist(statErr) {
 		t.Fatalf("worktree %q: prepare=%v stat=%v", worktree, err, statErr)
 	}
@@ -443,6 +694,39 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	}
 }
 
+func TestSpawnRollbackPreservesActiveWorktree(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		code       string
+		prepareErr error
+	}{{"launch_prepare_failed", os.ErrInvalid}, {"workspace_busy", nil}} {
+		t.Run(tc.code, func(t *testing.T) {
+			drv := &preparingDriver{fakeDriver: fakeDriver{id: "creator"}}
+			writer := fakeDriver{id: "writer", script: `cat >/dev/null; echo keep > work.txt; echo '{"type":"session","id":"active"}'; exec sleep 30`}
+			eng, repo, brief := setupEngineTest(t, drv, writer)
+			var file string
+			drv.prepare = func(spec driver.LaunchSpec) error {
+				sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: writer.ID(), Mode: protocol.ModeEdit,
+					Worktree: protocol.PlacementCurrent, Cwd: spec.WorkDir, SpecFile: brief})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _, _ = eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID}) })
+				waitBound(t, eng, sp.TaskID)
+				file = filepath.Join(spec.WorkDir, "work.txt")
+				return tc.prepareErr
+			}
+			_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
+			if !isErrorCode(err, tc.code) {
+				t.Fatalf("creator: %v", err)
+			}
+			if data, err := os.ReadFile(file); err != nil || string(data) != "keep\n" {
+				t.Fatalf("active writer's file: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -457,7 +741,8 @@ func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	eng, repo, brief := setupEngineTest(t, &drv)
 	cache := t.TempDir()
 	eng.cfg.WritableDirs = []string{cache}
-	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree}
+	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit,
+		Worktree: protocol.PlacementNewWorktree, SetupCmd: "git switch --detach"}
 	eng.lifecycle.Lock()
 	go func() {
 		_, err := eng.Spawn(context.Background(), req)
@@ -724,6 +1009,79 @@ func TestWriteLeaseMutexSymlinkInterruptAndValidation(t *testing.T) {
 	}
 }
 
+func TestRetryBreakerFailureWindows(t *testing.T) {
+	ctx := context.Background()
+	binary := func(script string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "agent")
+		script = "#!/bin/sh\ncat >/dev/null\n" + script + "\n" + `case "$TEST_OUTCOME" in T|W) exec sleep 20 ;; esac`
+		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	longPolicy := strings.Repeat("x", 5000) + " Request violates our usage policy"
+	codex := driver.CodexDriver{Binary: binary(`
+case "$*" in
+  'exec --json --skip-git-repo-check -C '*' -s read-only -c approval_policy="never" -') ;;
+  *) echo "unexpected args: $*" >&2; exit 2 ;;
+esac
+echo '{"type":"thread.started","thread_id":"session"}'
+echo '{"type":"error","message":"` + longPolicy + `"}'
+echo '{"type":"turn.failed","message":"unknown error"}'`)}
+	agy := driver.AgyDriver{Binary: binary(`echo '{"event":"result","result":{"conversation_id":"session","status":"ERROR","denied_actions":["command"],"error":"Permission denied: ` + longPolicy + `"}}'`)}
+	eng, repo, brief := setupEngineTest(t, codex, agy, fakeDriver{id: "infra", script: "cat >/dev/null; exit 1"})
+	outcomes := map[rune]struct {
+		agent   string
+		status  protocol.ExecStatus
+		kind    protocol.FailureKind
+		wallSec int
+	}{
+		'I': {"infra", protocol.ExecCrashed, protocol.FailureProcessCrashed, 0},
+		'P': {"codex", protocol.ExecCrashed, protocol.FailureSafetyPolicy, 0},
+		'T': {"codex", protocol.ExecTimedOut, protocol.FailureSafetyPolicy, 1},
+		'A': {"agy", protocol.ExecCrashed, protocol.FailurePermissionDenied, 0},
+		'W': {"agy", protocol.ExecTimedOut, protocol.FailurePermissionDenied, 1},
+	}
+	// Retry checks each prefix (including IIP and PPP). Check the final window explicitly.
+	for _, history := range []string{"IIPI", "PPPP", "PIII", "AAA", "IIA", "IIT", "IIW"} {
+		t.Run(history, func(t *testing.T) {
+			var sp protocol.SpawnResponse
+			var err error
+			for i, code := range history {
+				want := outcomes[code]
+				t.Setenv("TEST_OUTCOME", string(code))
+				if i == 0 {
+					sp, err = eng.Spawn(ctx, protocol.SpawnRequest{Agent: want.agent, Cwd: repo, SpecFile: brief})
+				} else {
+					sp, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, Agent: want.agent, SpecFile: brief, WallTimeoutSec: want.wallSec})
+				}
+				if err != nil {
+					t.Fatalf("dispatch %d: %v", i, err)
+				}
+				w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+				if err != nil || !w.AllSettled || len(w.Dispatches) != 1 {
+					t.Fatalf("wait %d: %+v, %v", i, w, err)
+				}
+				it := w.Dispatches[0]
+				if it.ExecStatus != want.status || it.Report != nil || it.FailureKind != want.kind || it.Retryable == nil || *it.Retryable != (code == 'I') {
+					t.Fatalf("dispatch %d: want %+v, got %+v", i, want, it)
+				}
+				steps := strings.Join(w.NextSteps, "\n")
+				if it.FailureKind == protocol.FailureSafetyPolicy && (!strings.Contains(steps, "forkeep logs "+it.DispatchID+" --json") ||
+					!strings.Contains(steps, "narrow") || !strings.Contains(steps, "authorized security work") ||
+					strings.Contains(steps, "forkeep send") || strings.Contains(steps, "forkeep retry")) {
+					t.Fatalf("unsafe policy guidance: %s", steps)
+				}
+			}
+			err = eng.checkRetryBreaker(ctx, protocol.Task{ID: sp.TaskID})
+			if open := history == "PIII"; isErrorCode(err, "retry_circuit_open") != open || (!open && err != nil) {
+				t.Fatalf("want open=%t, got %v", open, err)
+			}
+		})
+	}
+}
+
 func TestParallelWaitAnyBreakerInheritanceAndHistoricalWait(t *testing.T) {
 	ctx := context.Background()
 	fast := `cat > /dev/null; echo '{"type":"session","id":"s-fast"}'; echo '{"type":"msg","text":"fast\nOUTCOME: done"}'`
@@ -740,7 +1098,7 @@ func TestParallelWaitAnyBreakerInheritanceAndHistoricalWait(t *testing.T) {
 	defer eng.Stop(ctx, protocol.StopRequest{DispatchID: spS.DispatchID})
 	spF, _ := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "fast", Model: "Test Model High", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
 	wAny, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spS.DispatchID, spF.DispatchID}, Any: true, BudgetSec: 10})
-	if err != nil || wAny.AllSettled || wAny.Dispatches[1].ExecStatus != protocol.ExecCompleted {
+	if err != nil || wAny.AllSettled || wAny.WaitReason != protocol.WaitReasonAnySettled || wAny.Dispatches[1].ExecStatus != protocol.ExecCompleted {
 		t.Fatalf("wait --any: %+v err=%v", wAny, err)
 	}
 
@@ -900,7 +1258,7 @@ func TestCumulativeUsageAcrossDispatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := &protocol.WorkerReport{Usage: tokenUsage(30, 12, 10, 0)}
-	if ok, err := eng.store.SettleDispatch(ctx, legacy.ID, protocol.ExecCompleted, rep, nil, "", "", ""); err != nil || !ok {
+	if ok, err := eng.store.SettleDispatch(ctx, legacy.ID, protocol.ExecCompleted, rep, nil, "", "", "", 0); err != nil || !ok {
 		t.Fatalf("settle legacy: %t, %v", ok, err)
 	}
 	turn(protocol.DispatchFollowup, "s2", tokenUsage(40, 15, 20, 8), tokenUsage(10, 3, 10, 0))
@@ -1073,6 +1431,66 @@ printf '%s\n' "$body"`
 	wantDelta := tokenUsage(30, 20, 10, 3)
 	if r := w2.Dispatches[0].Report; r == nil || !reflect.DeepEqual(r.Usage, wantDelta) || !reflect.DeepEqual(r.UsageTotal, turn2Total) {
 		t.Fatalf("turn2 report=%+v, want usage=%+v total=%+v", r, wantDelta, turn2Total)
+	}
+}
+
+func TestResumeCommandGating(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t, fakeDriver{id: "test"})
+	for _, task := range []protocol.Task{{}, {Status: protocol.TaskRunning}, {Status: protocol.TaskDormant, ActiveDispatchID: "disp_1"}} {
+		if hint := eng.resumeHint(task, "test", "s1"); hint != "" {
+			t.Errorf("task %+v exposed %q", task, hint)
+		}
+	}
+	task := protocol.Task{ID: "task_1", Status: protocol.TaskRunning, ActiveDispatchID: "disp_1", WorktreePath: repo,
+		SessionAgentID: "test", ProviderSessionID: "s1"}
+	d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, AgentID: "test", ProviderSessionID: "s1", ExecStatus: protocol.ExecRunning}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	check := func(status protocol.TaskStatus, want string) {
+		t.Helper()
+		w, waitErr := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 1})
+		ps, psErr := eng.PS(ctx, "", true, false, protocol.DefaultPSLimit)
+		if waitErr != nil || psErr != nil || len(w.Dispatches) != 1 || len(ps.Tasks) != 1 ||
+			ps.Tasks[0].Task.Status != status || w.Dispatches[0].ResumeCommand != want || ps.Tasks[0].ResumeCommand != want {
+			t.Errorf("want %s resume %q: wait=%+v (%v), ps=%+v (%v)", status, want, w, waitErr, ps, psErr)
+		}
+	}
+	check(protocol.TaskRunning, "")
+	if ok, err := eng.store.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0); err != nil || !ok {
+		t.Fatalf("settle: %v, %v", ok, err)
+	}
+	check(protocol.TaskDormant, "cd "+repo+" && test -r s1")
+
+	// Settlement can commit between the dispatch and task reads.
+	task.ID, task.Status, task.ActiveDispatchID = "task_race", protocol.TaskDormant, ""
+	d.ID, d.TaskID = "disp_race", task.ID
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	w, _, err := eng.buildWaitResponse(ctx, []string{d.ID}, false)
+	if err != nil || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecRunning || w.Dispatches[0].ResumeCommand != "" {
+		t.Errorf("running dispatch with dormant task: %+v, %v", w, err)
+	}
+}
+
+func TestFinalMessagePathIncludesFooterBytes(t *testing.T) {
+	ctx := context.Background()
+	body := strings.Repeat("a", supervisor.MaxSummaryBytes)
+	script := `printf '%s\n' '{"type":"msg","text":"` + body + `\nOUTCOME: done"}'`
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "test", script: script})
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "test", Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 {
+		t.Fatalf("wait: %+v, %v", w, err)
+	}
+	report := w.Dispatches[0].Report
+	if report == nil || report.Summary != body || report.FinalMessagePath == "" {
+		t.Fatal("expected the intact summary and a full message path")
 	}
 }
 
@@ -1285,7 +1703,7 @@ func TestCloseBulkReconciliation(t *testing.T) {
 		if _, err := eng.store.StartFollowupOrRetryDispatch(ctx, tc.id, d, false, false, tc.promote); err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := eng.store.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
+		if ok, err := eng.store.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0); err != nil || !ok {
 			t.Fatalf("settle %s: %v, %v", tc.id, ok, err)
 		}
 	}
@@ -1316,7 +1734,7 @@ func TestCloseBulkLifecycle(t *testing.T) {
 	defer terminateDispatch(ap, 0, 0)
 	waitBound(t, eng, sp.TaskID)
 	// Exercise the window where SQLite has settled but the worker is still tracked.
-	if ok, err := eng.store.SettleDispatch(ctx, sp.DispatchID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
+	if ok, err := eng.store.SettleDispatch(ctx, sp.DispatchID, protocol.ExecCompleted, nil, nil, "", "", "", 0); err != nil || !ok {
 		t.Fatalf("settle: %v, %v", ok, err)
 	}
 	setTaskUpdatedAt(t, eng, sp.TaskID, 1)
@@ -1405,6 +1823,181 @@ func TestRepoRootCancellationAndDeletedWorkspace(t *testing.T) {
 	}
 }
 
+func TestWorktreeGCTTL(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := setupEngineTest(t)
+	if _, err := eng.GC(ctx, protocol.GCRequest{MaxAgeHr: -1}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("negative override: %v", err)
+	}
+	eng.cfg.WorktreeTTLHours = 3000000
+	if _, err := eng.GC(ctx, protocol.GCRequest{}); !isErrorCode(err, "invalid_argument") {
+		t.Fatalf("invalid default TTL: %v", err)
+	}
+}
+
+func setupWorktreeGC(t *testing.T, status protocol.TaskStatus) (*Engine, protocol.Task) {
+	t.Helper()
+	eng, repo, _ := setupEngineTest(t)
+	wt, err := workspace.CreateWorktree(context.Background(), repo, eng.paths.WorktreesDir, "task_gc", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := protocol.Task{ID: "task_gc", RepoRoot: repo, WorktreePath: wt.WorktreePath, BranchName: wt.BranchName,
+		BaseCommit: wt.BaseCommit, Placement: protocol.PlacementNewWorktree, Status: status, UpdatedAt: 1}
+	d := protocol.Dispatch{ID: "disp_gc", TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
+	if err := eng.store.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	return eng, task
+}
+
+func TestCloseTaskWorktreeBlocked(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	for _, tc := range []struct{ command, reason string }{
+		{"git worktree lock .", "worktree_locked"},
+		{"git worktree unlock . && git switch --detach", "branch_mismatch"},
+	} {
+		cmd := exec.Command("sh", "-c", tc.command)
+		cmd.Dir = task.WorktreePath
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v, %s", tc.command, err, out)
+		}
+		for _, discard := range []bool{false, true} {
+			_, err := eng.CloseTask(ctx, protocol.CloseRequest{TaskID: task.ID, CleanupWorktree: true, DiscardChanges: discard})
+			body, ok := err.(*protocol.ErrorBody)
+			if !ok || body.Code != "worktree_cleanup_blocked" || !strings.Contains(body.Message, tc.reason) ||
+				len(body.NextSteps) == 0 || strings.Contains(strings.Join(body.NextSteps, " "), "--discard-changes") {
+				t.Errorf("close %s discard=%t: %+v", tc.reason, discard, body)
+			}
+		}
+	}
+}
+
+func TestWorktreeGCClosedTaskMissingRepo(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
+	if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		if res, err := eng.GC(ctx, protocol.GCRequest{DryRun: dry}); err != nil || len(res.Items) != 0 {
+			t.Errorf("missing repo dry_run=%t: %+v, %v", dry, res, err)
+		}
+	}
+
+	// A regular file in the path must surface ENOTDIR even for a closed task.
+	if err := os.Symlink(filepath.Join(eng.paths.DBPath, "repo"), task.RepoRoot); err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.GC(ctx, protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "retained_dirty" ||
+		!strings.HasPrefix(res.Items[0].Reason, "worktree_lookup_failed") || !strings.Contains(res.Items[0].Reason, syscall.ENOTDIR.Error()) {
+		t.Fatalf("invalid repo path: %+v, %v", res, err)
+	}
+}
+
+func TestWorktreeGCMissingDirWithUnmergedBranch(t *testing.T) {
+	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = task.RepoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("-C", task.WorktreePath, "commit", "--allow-empty", "-m", "unmerged task commit")
+	git("branch", "upstream", task.BranchName)
+	git("branch", "--set-upstream-to=upstream", task.BranchName)
+	ref := "refs/heads/" + task.BranchName
+	head := git("rev-parse", "--verify", ref)
+	if err := os.RemoveAll(task.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		res, err := eng.GC(context.Background(), protocol.GCRequest{DryRun: dry})
+		if err != nil || len(res.Items) != 1 || res.Items[0].Action != "retained_dirty" || res.Items[0].Reason != "unmerged_commits(1)" {
+			t.Errorf("GC dry_run=%t: %+v, %v", dry, res, err)
+		}
+		if got := git("rev-parse", "--verify", ref); got != head {
+			t.Fatalf("GC dry_run=%t moved %s from %s to %s", dry, ref, head, got)
+		}
+	}
+}
+
+func TestWorktreeGCBranchDeleteFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []protocol.TaskStatus{protocol.TaskDormant, protocol.TaskClosed} {
+		t.Run(string(status), func(t *testing.T) {
+			eng, task := setupWorktreeGC(t, status)
+			lock := filepath.Join(task.RepoRoot, ".git", "refs", "heads", task.BranchName+".lock")
+			if err := os.WriteFile(lock, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := eng.GC(ctx, protocol.GCRequest{})
+			if err != nil || len(res.Items) != 1 || res.Items[0].Action != "partial_cleanup" || !strings.Contains(res.Items[0].Reason, task.BranchName) {
+				t.Fatalf("expected partial cleanup: %+v, %v", res, err)
+			}
+			if err := os.Remove(lock); err != nil {
+				t.Fatal(err)
+			}
+			checkWorktreeGCRetry(t, eng, task)
+		})
+	}
+}
+
+func TestWorktreeGCStatusFailure(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	db, err := sql.Open("sqlite", eng.paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_close BEFORE UPDATE OF status ON tasks
+		BEGIN SELECT RAISE(ABORT, 'close failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GC(ctx, protocol.GCRequest{}); !isErrorCode(err, "store_error") ||
+		!strings.Contains(err.Error(), task.ID) || !strings.Contains(err.Error(), "close failed") {
+		t.Fatalf("expected task status failure: %v", err)
+	}
+	if _, err := db.Exec("DROP TRIGGER fail_close"); err != nil {
+		t.Fatal(err)
+	}
+	checkWorktreeGCRetry(t, eng, task)
+}
+
+func checkWorktreeGCRetry(t *testing.T, eng *Engine, task protocol.Task) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := os.Stat(task.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree still present: %v", err)
+	}
+	if got, err := eng.store.GetTask(ctx, task.ID); err != nil || got.Status != task.Status {
+		t.Fatalf("expected %s task: %+v, %v", task.Status, got, err)
+	}
+	if res, err := eng.GC(ctx, protocol.GCRequest{}); err != nil || len(res.Items) != 1 || res.Items[0].Action != "removed" {
+		t.Fatalf("retry: %+v, %v", res, err)
+	}
+	if out, err := exec.Command("git", "-C", task.RepoRoot, "branch", "--list", task.BranchName).Output(); err != nil || len(out) != 0 {
+		t.Fatalf("branch after retry: %q, %v", out, err)
+	}
+	if got, err := eng.store.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed {
+		t.Fatalf("retry did not close task: %+v, %v", got, err)
+	}
+	setTaskUpdatedAt(t, eng, task.ID, 1)
+	if res, err := eng.GC(ctx, protocol.GCRequest{}); err != nil || len(res.Items) != 0 {
+		t.Fatalf("fully cleaned task: %+v, %v", res, err)
+	}
+}
+
 func TestWorktreeSetupConcurrencyInUseAndGC(t *testing.T) {
 	ctx := context.Background()
 	quick := `cat > /dev/null; echo '{"type":"session","id":"s-wt"}'; echo '{"type":"msg","text":"ok"}'`
@@ -1457,6 +2050,74 @@ func TestWorktreeSetupConcurrencyInUseAndGC(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestStopAllActiveContracts(t *testing.T) {
+	ctx := context.Background()
+	seed := func(t *testing.T, eng *Engine, id string, d protocol.Dispatch) context.Context {
+		t.Helper()
+		task := protocol.Task{ID: "task_" + id, Status: protocol.TaskRunning, ActiveDispatchID: id}
+		d.ID, d.TaskID = cmp.Or(d.ID, id), task.ID
+		if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+			t.Fatal(err)
+		}
+		run, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		ap := &activeProcess{taskID: task.ID, cancel: cancel, done: make(chan struct{})}
+		close(ap.done)
+		eng.active[d.ID] = ap
+		return run
+	}
+	t.Run("lost CAS and lingering leases", func(t *testing.T) {
+		eng, _, _ := setupEngineTest(t)
+		runs := make(map[protocol.ExecStatus]context.Context)
+		for _, status := range []protocol.ExecStatus{protocol.ExecCompleted, protocol.ExecCrashed, protocol.ExecTimedOut, protocol.ExecStopped} {
+			runs[status] = seed(t, eng, string(status), protocol.Dispatch{ExecStatus: status})
+		}
+		// Completion won after the running snapshot. Only the earlier stop may be retried.
+		stale := []protocol.Dispatch{{ID: string(protocol.ExecCompleted), ExecStatus: protocol.ExecRunning}}
+		eng.lifecycle.Lock()
+		defer eng.lifecycle.Unlock()
+		if err := eng.stopAllActiveLocked(ctx, stale, "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+		for status, run := range runs {
+			task, err := eng.store.GetTask(ctx, "task_"+string(status))
+			want := status == protocol.ExecStopped
+			if err != nil || (run.Err() != nil) != want || (task.Status == protocol.TaskDormant) != want {
+				t.Errorf("%s: canceled=%v task=%+v err=%v", status, run.Err(), task, err)
+			}
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := eng.stopAllActiveLocked(canceled, nil, "shutdown"); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "list running tasks:") {
+			t.Errorf("lost task enumeration error: %v", err)
+		}
+	})
+	t.Run("shutdown errors are joined", func(t *testing.T) {
+		eng, _, _ := setupEngineTest(t)
+		run := seed(t, eng, "running", protocol.Dispatch{ExecStatus: protocol.ExecRunning})
+		seed(t, eng, "missing", protocol.Dispatch{ID: "previous", ExecStatus: protocol.ExecCompleted})
+		seed(t, eng, "dead", protocol.Dispatch{ExecStatus: protocol.ExecStopped})
+		seed(t, eng, "live", protocol.Dispatch{ExecStatus: protocol.ExecStopped})
+		// The finished supervisor checks liveness without signaling the group.
+		eng.active["live"].pgid = syscall.Getpgrp()
+		ro, err := store.Open(eng.paths.DBPath + "?_pragma=query_only(ON)&")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ro.Close()
+		eng.store = ro
+		err = eng.StopAllActive(ctx, "shutdown")
+		if !errors.Is(err, store.ErrNotFound) || run.Err() != nil {
+			t.Fatalf("lost lookup error or signaled without CAS: %v, canceled=%v", err, run.Err())
+		}
+		for _, want := range []string{"stop dispatch running:", "get dispatch missing:", "terminate dispatch live: process exit unconfirmed", "release task task_dead dispatch dead:"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("missing %q: %v", want, err)
+			}
+		}
+	})
 }
 
 func TestProcessReapStopAllActiveAndOrphanReconciliation(t *testing.T) {
@@ -1556,6 +2217,16 @@ func TestProcessReapStopAllActiveAndOrphanReconciliation(t *testing.T) {
 	}
 }
 
+func TestModelsQueryCodexEffortSuffix(t *testing.T) {
+	model := protocol.ModelInfo{ID: "gpt-5.1-codex-max", SupportedEfforts: []string{"high", "xhigh"}, SupportedServiceTiers: []string{"UltraFast"}}
+	eng, _, _ := setupEngineTest(t, fakeDriver{id: "codex", models: []protocol.ModelInfo{model}})
+	resp, err := eng.Models(context.Background(), protocol.ModelsRequest{Agent: "codex", Query: "Codex Max", Effort: "extra high"})
+	if err != nil || resp.Resolved == nil || resp.Resolved.ModelID != model.ID || resp.Resolved.Effort != "xhigh" ||
+		!slices.Equal(resp.Resolved.SupportedServiceTiers, model.SupportedServiceTiers) {
+		t.Fatalf("Codex Max: %+v, %v", resp.Resolved, err)
+	}
+}
+
 func TestModelsQueryNormalizesCursorAgentAndRequiresExactEffortID(t *testing.T) {
 	ctx := context.Background()
 	fakeAgent := filepath.Join(t.TempDir(), "fake-cursor-agent")
@@ -1580,6 +2251,12 @@ func TestModelsQueryNormalizesCursorAgentAndRequiresExactEffortID(t *testing.T) 
 	for _, q := range []string{"claude-opus-5-5-high", "gpt-5.3-codex-high"} {
 		if _, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: q}); !isErrorCode(err, "model_not_found") {
 			t.Fatalf("expected model_not_found for %q, got %v", q, err)
+		}
+	}
+	for _, tc := range []struct{ effort, code string }{{"", "invalid_effort"}, {"xhigh", "effort_conflict"}} {
+		resp, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: "Codex 5.3 High", Effort: tc.effort})
+		if !isErrorCode(err, tc.code) {
+			t.Errorf("Codex 5.3 High effort=%q: want %s, got %+v, %v", tc.effort, tc.code, resp.Resolved, err)
 		}
 	}
 	resp, err := eng.Models(ctx, protocol.ModelsRequest{Agent: "Cursor", Query: "Claude Opus 5.6", Effort: "medium"})
