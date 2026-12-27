@@ -29,6 +29,18 @@ func mcpProbeError(reason string) *protocol.ErrorBody {
 }
 
 func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (LaunchSpec, error) {
+	if spec.ServiceTier != "" {
+		if spec.ResumeSessionID != "" {
+			return LaunchSpec{}, &protocol.ErrorBody{
+				Code:      "unsupported_service_tier",
+				Message:   "codex exec resume does not support --service-tier.",
+				NextSteps: []string{"Omit --service-tier or start a fresh session with `forkeep retry`."},
+			}
+		}
+		if err := d.probeServiceTier(ctx, spec.WorkDir); err != nil {
+			return LaunchSpec{}, err
+		}
+	}
 	if !d.DisableMCP {
 		return spec, nil
 	}
@@ -98,6 +110,27 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 	slices.Sort(names)
 	spec.MCPPolicy = &MCPPolicy{DisabledServers: slices.Compact(names)}
 	return spec, nil
+}
+
+func (d CodexDriver) probeServiceTier(ctx context.Context, workDir string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := probeCommand(ctx, d.BinaryName(), "exec", "--help")
+	cmd.Dir = workDir
+	cmd.Env = workspace.SanitizeGitEnv(cmd.Env)
+	var stdout, stderr probeOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	message := "`codex exec --help` does not list --service-tier."
+	if err := runProbeCommand(cmd); err != nil {
+		message = fmt.Sprintf("Could not check --service-tier support with `codex exec --help`: %v.", err)
+	} else if stdout.hasFlag("--service-tier") || stderr.hasFlag("--service-tier") {
+		return nil
+	}
+	return &protocol.ErrorBody{
+		Code:      "unsupported_service_tier",
+		Message:   message,
+		NextSteps: []string{"Upgrade to Codex CLI 0.180.0+ or omit --service-tier."},
+	}
 }
 
 func tomlBasicString(s string) (string, error) {

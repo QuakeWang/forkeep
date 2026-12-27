@@ -27,6 +27,9 @@ func (d ClaudeDriver) ResumeHint(sessionID, workDir string) string {
 }
 
 func (d ClaudeDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	if spec.ServiceTier != "" {
+		return CommandSpec{}, fmt.Errorf("%s does not support --service-tier", d.ID())
+	}
 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	if spec.ResumeSessionID != "" {
 		args = append(args, "-r", spec.ResumeSessionID)

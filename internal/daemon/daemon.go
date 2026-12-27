@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -155,11 +156,12 @@ func Serve(ctx context.Context, paths config.Paths) error {
 
 	mux.HandleFunc("/v1/health", touch(func(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, protocol.HealthCheckResponse{
-			Status:    "ok",
-			PID:       os.Getpid(),
-			Version:   Version,
-			UptimeSec: eng.UptimeSec(),
-			Active:    eng.ActiveCount(),
+			Status:       "ok",
+			PID:          os.Getpid(),
+			Version:      Version,
+			UptimeSec:    eng.UptimeSec(),
+			Active:       eng.ActiveCount(),
+			Capabilities: []string{"service_tier"},
 		})
 	}))
 	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {
@@ -571,12 +573,17 @@ func (c *Client) Health(ctx context.Context) (protocol.HealthCheckResponse, erro
 }
 
 func (c *Client) EnsureStarted(ctx context.Context) error {
-	_, err := c.Health(ctx)
+	_, err := c.ensureStartedHealth(ctx)
+	return err
+}
+
+func (c *Client) ensureStartedHealth(ctx context.Context) (protocol.HealthCheckResponse, error) {
+	h, err := c.Health(ctx)
 	if err == nil {
-		return nil
+		return h, nil
 	}
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-		return &protocol.ErrorBody{
+		return h, &protocol.ErrorBody{
 			Code:    "sandbox_access_denied",
 			Message: fmt.Sprintf("Permission denied dialing %s (sandbox blocked Unix socket access).", c.paths.SocketPath),
 			NextSteps: []string{
@@ -584,25 +591,38 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 			},
 		}
 	}
+	h, err = c.startDaemon(ctx)
+	var body *protocol.ErrorBody
+	if err == nil || errors.As(err, &body) {
+		return h, err
+	}
+	return h, &protocol.ErrorBody{
+		Code:      "daemon_unavailable",
+		Message:   err.Error(),
+		NextSteps: []string{"Inspect " + c.paths.DaemonLog + " or run `forkeep daemon status`."},
+	}
+}
+
+func (c *Client) startDaemon(ctx context.Context) (protocol.HealthCheckResponse, error) {
 	if err := config.EnsureDirs(c.paths); err != nil {
-		return err
+		return protocol.HealthCheckResponse{}, err
 	}
 	lockFile, err := os.OpenFile(c.paths.LockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("open daemon lock: %w", err)
+		return protocol.HealthCheckResponse{}, fmt.Errorf("open daemon lock: %w", err)
 	}
 	defer lockFile.Close()
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("flock daemon lock: %w", err)
+		return protocol.HealthCheckResponse{}, fmt.Errorf("flock daemon lock: %w", err)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
 	// Double-check after acquiring lock in case another CLI started it concurrently.
-	if _, err := c.Health(ctx); err == nil {
-		return nil
+	if h, err := c.Health(ctx); err == nil {
+		return h, nil
 	}
 	if _, err := config.Load(c.paths); err != nil {
-		return &protocol.ErrorBody{
+		return protocol.HealthCheckResponse{}, &protocol.ErrorBody{
 			Code:      "invalid_config",
 			Message:   fmt.Sprintf("Invalid config %s: %v", c.paths.ConfigPath, err),
 			NextSteps: []string{"Fix " + c.paths.ConfigPath + " and retry."},
@@ -611,14 +631,14 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return protocol.HealthCheckResponse{}, err
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
 	logFile, err := os.OpenFile(c.paths.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return protocol.HealthCheckResponse{}, err
 	}
 	defer logFile.Close()
 
@@ -631,22 +651,37 @@ func (c *Client) EnsureStarted(ctx context.Context) error {
 		"FORKEEP_SOCK="+c.paths.SocketPath,
 	)
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start daemon: %w", err)
+		return protocol.HealthCheckResponse{}, fmt.Errorf("start daemon: %w", err)
 	}
 	_ = cmd.Process.Release()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := c.Health(ctx); err == nil {
-			return nil
+		if h, err := c.Health(ctx); err == nil {
+			return h, nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	return fmt.Errorf("daemon failed to become healthy within 5s (see %s)", c.paths.DaemonLog)
+	return protocol.HealthCheckResponse{}, fmt.Errorf("daemon failed to become healthy within 5s (see %s)", c.paths.DaemonLog)
 }
 
 func (c *Client) Call(ctx context.Context, path string, req any, out any) error {
 	return c.do(ctx, http.MethodPost, path, req, out, true)
+}
+
+func (c *Client) CallWithCapability(ctx context.Context, capability, path string, req any, out any) error {
+	h, err := c.ensureStartedHealth(ctx)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(h.Capabilities, capability) {
+		return &protocol.ErrorBody{
+			Code:      "daemon_outdated",
+			Message:   fmt.Sprintf("Running forkeepd does not support --%s.", strings.ReplaceAll(capability, "_", "-")),
+			NextSteps: []string{"Wait for active dispatches to finish, then run `forkeep daemon restart` and retry."},
+		}
+	}
+	return c.do(ctx, http.MethodPost, path, req, out, false)
 }
 
 func (c *Client) Get(ctx context.Context, path string, out any) error {
@@ -715,17 +750,7 @@ func (c *Client) StreamLogs(ctx context.Context, dispatchID string, onEvent func
 func (c *Client) do(ctx context.Context, method, path string, reqBody any, out any, autoStart bool) error {
 	if autoStart {
 		if err := c.EnsureStarted(ctx); err != nil {
-			var eb *protocol.ErrorBody
-			if errors.As(err, &eb) {
-				return eb
-			}
-			return &protocol.ErrorBody{
-				Code:    "daemon_unavailable",
-				Message: err.Error(),
-				NextSteps: []string{
-					"Inspect " + c.paths.DaemonLog + " or run `forkeep daemon status`.",
-				},
-			}
+			return err
 		}
 	}
 	var bodyReader io.Reader

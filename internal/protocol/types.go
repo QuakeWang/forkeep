@@ -147,28 +147,29 @@ type WorkerReport struct {
 }
 
 type Dispatch struct {
-	ID                string        `json:"id"`
-	TaskID            string        `json:"task_id"`
-	SeqNo             int           `json:"seq_no"`
-	Kind              DispatchKind  `json:"kind"`
-	Depth             int           `json:"depth"`
-	AgentID           string        `json:"agent_id"`
-	ResolvedModel     string        `json:"resolved_model,omitempty"`
-	ResolvedEffort    string        `json:"resolved_effort,omitempty"`
-	SandboxPolicy     SandboxPolicy `json:"sandbox_policy"`
-	ProviderSessionID string        `json:"provider_session_id,omitempty"`
-	PID               int           `json:"pid,omitempty"`
-	PGID              int           `json:"pgid,omitempty"`
-	ExecStatus        ExecStatus    `json:"exec_status"`
-	WorkOutcome       WorkOutcome   `json:"work_outcome"`
-	DeltaInjected     bool          `json:"delta_injected"`
-	ArtifactDir       string        `json:"artifact_dir"`
-	Report            *WorkerReport `json:"report,omitempty"`
-	ExitCode          *int          `json:"exit_code,omitempty"`
-	ErrorMessage      string        `json:"error_message,omitempty"`
-	LastActivityAt    int64         `json:"last_activity_at"`
-	StartedAt         int64         `json:"started_at"`
-	EndedAt           int64         `json:"ended_at,omitempty"`
+	ID                  string        `json:"id"`
+	TaskID              string        `json:"task_id"`
+	SeqNo               int           `json:"seq_no"`
+	Kind                DispatchKind  `json:"kind"`
+	Depth               int           `json:"depth"`
+	AgentID             string        `json:"agent_id"`
+	ResolvedModel       string        `json:"resolved_model,omitempty"`
+	ResolvedEffort      string        `json:"resolved_effort,omitempty"`
+	ResolvedServiceTier string        `json:"resolved_service_tier,omitempty"`
+	SandboxPolicy       SandboxPolicy `json:"sandbox_policy"`
+	ProviderSessionID   string        `json:"provider_session_id,omitempty"`
+	PID                 int           `json:"pid,omitempty"`
+	PGID                int           `json:"pgid,omitempty"`
+	ExecStatus          ExecStatus    `json:"exec_status"`
+	WorkOutcome         WorkOutcome   `json:"work_outcome"`
+	DeltaInjected       bool          `json:"delta_injected"`
+	ArtifactDir         string        `json:"artifact_dir"`
+	Report              *WorkerReport `json:"report,omitempty"`
+	ExitCode            *int          `json:"exit_code,omitempty"`
+	ErrorMessage        string        `json:"error_message,omitempty"`
+	LastActivityAt      int64         `json:"last_activity_at"`
+	StartedAt           int64         `json:"started_at"`
+	EndedAt             int64         `json:"ended_at,omitempty"`
 }
 
 type NormalizedEvent struct {
@@ -187,12 +188,13 @@ type NormalizedEvent struct {
 }
 
 type ModelInfo struct {
-	AgentID          string   `json:"agent_id"`
-	ID               string   `json:"id"`
-	DisplayName      string   `json:"display_name"`
-	SupportedEfforts []string `json:"supported_efforts,omitempty"`
-	DefaultEffort    string   `json:"default_effort,omitempty"`
-	IsDefault        bool     `json:"is_default,omitempty"`
+	AgentID               string   `json:"agent_id"`
+	ID                    string   `json:"id"`
+	DisplayName           string   `json:"display_name"`
+	SupportedEfforts      []string `json:"supported_efforts,omitempty"`
+	SupportedServiceTiers []string `json:"supported_service_tiers,omitempty"`
+	DefaultEffort         string   `json:"default_effort,omitempty"`
+	IsDefault             bool     `json:"is_default,omitempty"`
 }
 
 type HealthReport struct {
@@ -210,6 +212,7 @@ type SpawnRequest struct {
 	Agent             string        `json:"agent"`
 	Model             string        `json:"model,omitempty"`
 	Effort            string        `json:"effort,omitempty"`
+	ServiceTier       string        `json:"service_tier,omitempty"`
 	Mode              TaskMode      `json:"mode"`
 	Worktree          Placement     `json:"worktree"`
 	Name              string        `json:"name,omitempty"`
@@ -228,19 +231,20 @@ type SpawnRequest struct {
 }
 
 type SpawnResponse struct {
-	TaskID         string        `json:"task_id"`
-	TaskName       string        `json:"task_name,omitempty"`
-	Reused         bool          `json:"reused,omitempty"`
-	DispatchID     string        `json:"dispatch_id"`
-	AgentID        string        `json:"agent_id"`
-	ResolvedModel  string        `json:"resolved_model,omitempty"`
-	ResolvedEffort string        `json:"resolved_effort,omitempty"`
-	SandboxPolicy  SandboxPolicy `json:"sandbox_policy"`
-	WorktreePath   string        `json:"worktree_path"`
-	BranchName     string        `json:"branch_name,omitempty"`
-	ExecStatus     ExecStatus    `json:"exec_status"`
-	Warnings       []string      `json:"warnings,omitempty"`
-	NextSteps      []string      `json:"next_steps,omitempty"`
+	TaskID              string        `json:"task_id"`
+	TaskName            string        `json:"task_name,omitempty"`
+	Reused              bool          `json:"reused,omitempty"`
+	DispatchID          string        `json:"dispatch_id"`
+	AgentID             string        `json:"agent_id"`
+	ResolvedModel       string        `json:"resolved_model,omitempty"`
+	ResolvedEffort      string        `json:"resolved_effort,omitempty"`
+	ResolvedServiceTier string        `json:"resolved_service_tier,omitempty"`
+	SandboxPolicy       SandboxPolicy `json:"sandbox_policy"`
+	WorktreePath        string        `json:"worktree_path"`
+	BranchName          string        `json:"branch_name,omitempty"`
+	ExecStatus          ExecStatus    `json:"exec_status"`
+	Warnings            []string      `json:"warnings,omitempty"`
+	NextSteps           []string      `json:"next_steps,omitempty"`
 }
 
 type SendRequest struct {
@@ -252,6 +256,7 @@ type SendRequest struct {
 	AllowSharedEdit bool   `json:"allow_shared_edit,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
+	ServiceTier     string `json:"service_tier,omitempty"`
 	WallTimeoutSec  int    `json:"wall_timeout_sec,omitempty"`
 	IdleTimeoutSec  *int   `json:"idle_timeout_sec,omitempty"`
 }
@@ -264,6 +269,7 @@ type RetryRequest struct {
 	Agent          string `json:"agent,omitempty"`
 	Model          string `json:"model,omitempty"`
 	Effort         string `json:"effort,omitempty"`
+	ServiceTier    string `json:"service_tier,omitempty"`
 	WallTimeoutSec int    `json:"wall_timeout_sec,omitempty"`
 	IdleTimeoutSec *int   `json:"idle_timeout_sec,omitempty"`
 }
@@ -276,25 +282,26 @@ type WaitRequest struct {
 }
 
 type WaitDispatchItem struct {
-	DispatchID         string        `json:"dispatch_id"`
-	TaskID             string        `json:"task_id"`
-	TaskName           string        `json:"task_name,omitempty"`
-	AgentID            string        `json:"agent_id"`
-	ResolvedModel      string        `json:"resolved_model,omitempty"`
-	ResolvedEffort     string        `json:"resolved_effort,omitempty"`
-	ExecStatus         ExecStatus    `json:"exec_status"`
-	WorkOutcome        WorkOutcome   `json:"work_outcome"`
-	ElapsedSec         int64         `json:"elapsed_sec"`
-	LastActivityAgeSec int64         `json:"last_activity_age_sec"`
-	TurnCount          int           `json:"turn_count"`
-	WorktreePath       string        `json:"worktree_path"`
-	BranchName         string        `json:"branch_name,omitempty"`
-	ArtifactDir        string        `json:"artifact_dir"`
-	ResumeCommand      string        `json:"resume_command,omitempty"`
-	ExitCode           *int          `json:"exit_code,omitempty"`
-	ErrorMessage       string        `json:"error_message,omitempty"`
-	RecentActions      []string      `json:"recent_actions,omitempty"`
-	Report             *WorkerReport `json:"report,omitempty"`
+	DispatchID          string        `json:"dispatch_id"`
+	TaskID              string        `json:"task_id"`
+	TaskName            string        `json:"task_name,omitempty"`
+	AgentID             string        `json:"agent_id"`
+	ResolvedModel       string        `json:"resolved_model,omitempty"`
+	ResolvedEffort      string        `json:"resolved_effort,omitempty"`
+	ResolvedServiceTier string        `json:"resolved_service_tier,omitempty"`
+	ExecStatus          ExecStatus    `json:"exec_status"`
+	WorkOutcome         WorkOutcome   `json:"work_outcome"`
+	ElapsedSec          int64         `json:"elapsed_sec"`
+	LastActivityAgeSec  int64         `json:"last_activity_age_sec"`
+	TurnCount           int           `json:"turn_count"`
+	WorktreePath        string        `json:"worktree_path"`
+	BranchName          string        `json:"branch_name,omitempty"`
+	ArtifactDir         string        `json:"artifact_dir"`
+	ResumeCommand       string        `json:"resume_command,omitempty"`
+	ExitCode            *int          `json:"exit_code,omitempty"`
+	ErrorMessage        string        `json:"error_message,omitempty"`
+	RecentActions       []string      `json:"recent_actions,omitempty"`
+	Report              *WorkerReport `json:"report,omitempty"`
 }
 
 type WaitResponse struct {
@@ -410,10 +417,11 @@ type ModelsRequest struct {
 }
 
 type ResolvedModelInfo struct {
-	AgentID     string `json:"agent_id"`
-	ModelID     string `json:"model_id"`
-	DisplayName string `json:"display_name"`
-	Effort      string `json:"effort,omitempty"`
+	AgentID               string   `json:"agent_id"`
+	ModelID               string   `json:"model_id"`
+	DisplayName           string   `json:"display_name"`
+	Effort                string   `json:"effort,omitempty"`
+	SupportedServiceTiers []string `json:"supported_service_tiers,omitempty"`
 }
 
 type ModelsResponse struct {
@@ -475,9 +483,10 @@ type GCArtifactsResponse struct {
 }
 
 type HealthCheckResponse struct {
-	Status    string `json:"status"`
-	PID       int    `json:"pid"`
-	Version   string `json:"version"`
-	UptimeSec int64  `json:"uptime_sec"`
-	Active    int    `json:"active_dispatches"`
+	Status       string   `json:"status"`
+	PID          int      `json:"pid"`
+	Version      string   `json:"version"`
+	UptimeSec    int64    `json:"uptime_sec"`
+	Active       int      `json:"active_dispatches"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }

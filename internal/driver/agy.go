@@ -38,6 +38,9 @@ const (
 )
 
 func (d AgyDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	if spec.ServiceTier != "" {
+		return CommandSpec{}, fmt.Errorf("%s does not support --service-tier", d.ID())
+	}
 	args := []string{"--print=", "--input-format=stream-json", "--output-format=stream-json"}
 	if spec.ResumeSessionID != "" {
 		args = append(args, "-r", spec.ResumeSessionID)

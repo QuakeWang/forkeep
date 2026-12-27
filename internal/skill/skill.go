@@ -43,6 +43,7 @@ const CoreGuide = `# Forkeep coordinator guide
 
 1. Write a self-contained brief file (goal, editable scope, constraints, verification checks) and spawn directly (omit --model to use the provider default, or pass --model "<name>" from forkeep models; spawn validates binary availability and model + effort strictly).
    forkeep spawn --agent codex --name coder --reuse --mode edit --worktree new --spec-file /tmp/brief.md --json
+   For fresh Codex sessions only, spawn and retry accept --service-tier <id> (e.g. fast or default). Omit it on send or when --reuse resumes a session. A same-agent retry inherits the previous dispatch's tier override unless you supply a new one. After send, retry inherits the override set when the session began.
    Run forkeep doctor or forkeep models --agent <id> --json when troubleshooting or browsing available models.
    Use readonly for review, current for in-place editing (add --allow-shared-edit only when intentionally partitioning disjoint modules/files across parallel workers), new for isolated parallel editors (add --setup-cmd if needed).
    --worktree new branches from HEAD; pass --base-ref <branch> (e.g. main) for independent work off the current branch.

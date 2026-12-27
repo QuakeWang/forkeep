@@ -198,6 +198,49 @@ func normalizeAgentID(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
+// ResolveServiceTier preserves explicit tier IDs, including "default". An empty tier leaves the choice to the provider.
+func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (string, error) {
+	trimmed := strings.TrimSpace(rawTier)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsFunc(trimmed, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", &protocol.ErrorBody{
+			Code:      "invalid_service_tier",
+			Message:   "Service tier cannot contain whitespace or control characters.",
+			NextSteps: []string{"Pass a single tier ID or omit --service-tier."},
+		}
+	}
+	agentID = normalizeAgentID(agentID)
+	if agentID != "codex" {
+		return "", &protocol.ErrorBody{
+			Code:      "unsupported_service_tier",
+			Message:   fmt.Sprintf("Agent %q does not support --service-tier.", agentID),
+			NextSteps: []string{"Use --agent codex or omit --service-tier."},
+		}
+	}
+	builtins := []string{"default", "fast", "priority", "flex"}
+	if tier := strings.ToLower(trimmed); slices.Contains(builtins, tier) {
+		return tier, nil
+	}
+	idx := slices.IndexFunc(supportedTiers, func(id string) bool { return strings.EqualFold(strings.TrimSpace(id), trimmed) })
+	if idx >= 0 {
+		return strings.TrimSpace(supportedTiers[idx]), nil
+	}
+	steps := []string{
+		"Choose a built-in tier (" + strings.Join(builtins, ", ") + ") or omit --service-tier.",
+		"Run `forkeep models --agent codex --refresh --json` to check for additional tiers supported by your model.",
+	}
+	if len(supportedTiers) == 0 {
+		steps = append(steps, "For model-specific tiers, pass --model with a model that advertises the tier.")
+	}
+	return "", &protocol.ErrorBody{
+		Code:      "invalid_service_tier",
+		Message:   fmt.Sprintf("Unknown Codex service tier %q.", rawTier),
+		NextSteps: steps,
+	}
+}
+
 // Cursor receives effort through --model, so the ID and the reported effort must agree.
 func resolveCursorParameters(query, effort string) (protocol.ResolvedModelInfo, error) {
 	id := strings.TrimSuffix(query, "]")
@@ -289,10 +332,11 @@ func validateEffort(agentID string, m protocol.ModelInfo, effort string) (protoc
 		effort = m.SupportedEfforts[idx]
 	}
 	return protocol.ResolvedModelInfo{
-		AgentID:     agentID,
-		ModelID:     m.ID,
-		DisplayName: m.DisplayName,
-		Effort:      effort,
+		AgentID:               agentID,
+		ModelID:               m.ID,
+		DisplayName:           m.DisplayName,
+		Effort:                effort,
+		SupportedServiceTiers: m.SupportedServiceTiers,
 	}, nil
 }
 

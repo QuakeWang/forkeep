@@ -222,6 +222,118 @@ func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
 	}
 }
 
+func TestServiceTierCommands(t *testing.T) {
+	spec := LaunchSpec{Sandbox: protocol.SandboxReadonly, Effort: "high"}
+	d := CodexDriver{}
+	for _, tier := range []string{"", "fast", "default", "priority", "flex", "UltraFast"} {
+		spec.ServiceTier = tier
+		cmd, err := d.BuildCommand(spec)
+		want := []string{"exec", "--json", "--skip-git-repo-check", "-c", `model_reasoning_effort="high"`}
+		if tier != "" {
+			want = append(want, "--service-tier", tier)
+		}
+		if err != nil || !slices.Equal(cmd.Args, append(want, "-s", "read-only", "-")) {
+			t.Errorf("tier %q: %q, %v", tier, cmd.Args, err)
+		}
+	}
+	for _, tier := range []string{" fast", "f ast", "fast\n", "a\u2003b", "a\x00b"} {
+		spec.ServiceTier = tier
+		if _, err := d.BuildCommand(spec); err == nil {
+			t.Errorf("accepted malformed tier %q", tier)
+		}
+	}
+	spec.ServiceTier = "fast"
+	for _, drv := range []Driver{ClaudeDriver{}, AgyDriver{}, CursorDriver{}} {
+		if _, err := drv.BuildCommand(spec); err == nil || !strings.Contains(err.Error(), "--service-tier") {
+			t.Errorf("%s: expected unsupported tier, got %v", drv.ID(), err)
+		}
+	}
+	spec.ResumeSessionID = "s1"
+	if _, err := d.BuildCommand(spec); err == nil || err.Error() != "codex exec resume does not support --service-tier" {
+		t.Errorf("resume: %v", err)
+	}
+}
+
+func TestCodexServiceTierProbe(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EXPECTED_DIR", dir)
+	t.Setenv("GIT_DIR", "/wrong/repo")
+	t.Setenv("CODEX_THREAD_ID", "parent")
+	binary := fakeBinary(t, `
+[ . -ef "$EXPECTED_DIR" ] && [ -z "$GIT_DIR" ] && [ -z "$CODEX_THREAD_ID" ] || exit 1
+case "$*" in
+  "exec --help")
+    echo help >> probes
+    echo '    --service-tier <SERVICE_TIER>' ;;
+  "-c features.plugins=false -c features.apps=false mcp list --json") echo '[]' ;;
+  *) exit 2 ;;
+esac`)
+	ctx := context.Background()
+	for _, disableMCP := range []bool{false, true} {
+		d := CodexDriver{Binary: binary, DisableMCP: disableMCP}
+		for _, tier := range []string{"", "fast"} {
+			spec, err := d.PrepareLaunch(ctx, LaunchSpec{WorkDir: dir, ServiceTier: tier})
+			if err != nil || spec.ServiceTier != tier || (spec.MCPPolicy != nil) != disableMCP {
+				t.Fatalf("disable_mcp=%t tier=%q: %+v, %v", disableMCP, tier, spec, err)
+			}
+		}
+		_, err := d.PrepareLaunch(ctx, LaunchSpec{WorkDir: dir, ServiceTier: "fast", ResumeSessionID: "s1"})
+		if body, ok := err.(*protocol.ErrorBody); !ok || body.Code != "unsupported_service_tier" || !strings.Contains(body.Message, "resume") {
+			t.Fatalf("resume: %v", err)
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "probes")); err != nil || string(raw) != "help\nhelp\n" {
+		t.Fatalf("expected one help probe per fresh tier override, got %q, %v", raw, err)
+	}
+	for _, script := range []string{
+		`echo '      --service-tier <TIER>'`,
+		`echo '  -s, --service-tier <TIER>'`,
+		`echo 'Usage: codex exec [--service-tier=<TIER>]' >&2`,
+		`echo 'Usage: codex exec [--service-tier <TIER>]'`,
+		`printf '%65536s' '--service-tier'`,
+		`printf '  --service-tier <TIER>\n%65536s' ''`,
+	} {
+		d := CodexDriver{Binary: fakeBinary(t, script)}
+		if _, err := d.PrepareLaunch(ctx, LaunchSpec{ServiceTier: "default"}); err != nil {
+			t.Errorf("script %q: %v", script, err)
+		}
+	}
+}
+
+func TestCodexServiceTierProbeFailsClosed(t *testing.T) {
+	for _, script := range []string{
+		`echo '  --model <MODEL>'`,
+		`echo '  --service-tier-preview'`,
+		`echo 'warning: --service-tier is not supported in this version' >&2`,
+		`echo '  --service-tier' >&2; exit 2`,
+		`printf '%65536s --service-tier\n' ''`,
+		`printf '%65536s-preview\n' '--service-tier'`,
+	} {
+		d := CodexDriver{Binary: fakeBinary(t, script)}
+		_, err := d.PrepareLaunch(context.Background(), LaunchSpec{ServiceTier: "fast"})
+		if body, ok := err.(*protocol.ErrorBody); !ok || body.Code != "unsupported_service_tier" ||
+			!strings.Contains(strings.Join(body.NextSteps, " "), "0.180.0+") {
+			t.Errorf("script %q: %v", script, err)
+		}
+	}
+}
+
+func TestCodexListModelServiceTiers(t *testing.T) {
+	d := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready; read -r list
+echo '{"id":2,"result":{"data":[{"id":"new","serviceTiers":[{"id":" Fast "},{"id":""},{"id":"UltraFast"},{"id":"fast"},{"id":"ultrafast"}],"additionalSpeedTiers":["ignored"]},{"id":"old","serviceTiers":[],"additionalSpeedTiers":["Flex","","PRIORITY","flex"]},{"id":"none"}]}}'`)}
+	models, err := d.ListModels(context.Background())
+	if err != nil || len(models) != 3 {
+		t.Fatalf("model/list: %+v, %v", models, err)
+	}
+	for i, want := range [][]string{{"Fast", "UltraFast"}, {"Flex", "PRIORITY"}, nil} {
+		if !slices.Equal(models[i].SupportedServiceTiers, want) {
+			t.Errorf("%s tiers: got %v, want %v", models[i].ID, models[i].SupportedServiceTiers, want)
+		}
+	}
+}
+
 func TestCodexMCPProbeRedactsStderr(t *testing.T) {
 	d := CodexDriver{Binary: fakeBinary(t, "echo stderr-secret >&2; exit 2"), DisableMCP: true}
 	log, err := os.CreateTemp(t.TempDir(), "stderr")

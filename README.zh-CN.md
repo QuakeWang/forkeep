@@ -145,7 +145,7 @@ forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to st
 
 | Agent ID | Provider CLI | 默认命令 | 说明 |
 | --- | --- | --- | --- |
-| `codex` | OpenAI Codex CLI | `codex` | 需要 `v0.147.0+` 以支持 `--approve-for-me`。每轮默认禁用工作区的 MCP 服务，缩短启动时间并隔离无关工具。 |
+| `codex` | OpenAI Codex CLI | `codex` | `--approve-for-me` 需要 `v0.147.0+`。用 `spawn` 或 `retry` 新建会话时，可在 `v0.180.0+` 上通过 `--service-tier` 指定服务档位。每轮默认禁用工作区的 MCP 服务，缩短启动时间并隔离无关工具。 |
 | `agy` | Antigravity CLI | `agy` | 支持无头运行、统计 token 用量和实时跟踪操作。 |
 | `claude` | Claude Code CLI | `claude` | 支持无头运行。 |
 | `cursor` | Cursor CLI | `agent` | 实时查询可用模型，解析 `stream-json` 输出。 |

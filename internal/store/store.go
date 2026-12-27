@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
 	agent_id TEXT NOT NULL,
 	resolved_model TEXT NOT NULL DEFAULT '',
 	resolved_effort TEXT NOT NULL DEFAULT '',
+	resolved_service_tier TEXT NOT NULL DEFAULT '',
 	sandbox_policy TEXT NOT NULL,
 	provider_session_id TEXT NOT NULL DEFAULT '',
 	pid INTEGER NOT NULL DEFAULT 0,
@@ -92,7 +93,25 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
 	}
+	if err := migrateDispatchServiceTier(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate dispatch service tier: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+func migrateDispatchServiceTier(db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatches') WHERE name = 'resolved_service_tier')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := db.Exec(`ALTER TABLE dispatches ADD COLUMN resolved_service_tier TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := db.Exec("SELECT resolved_service_tier FROM dispatches LIMIT 0")
+	return err
 }
 
 func (s *Store) Close() error {
@@ -113,7 +132,7 @@ func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 const taskColumns = `id, name, repo_root, title, mode, placement, worktree_path, branch_name, base_commit,
 	status, active_dispatch_id, session_agent_id, provider_session_id, last_head_sha, last_dirty_hash, created_at, updated_at`
-const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, sandbox_policy,
+const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, resolved_service_tier, sandbox_policy,
 	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, report_json, exit_code,
 	error_message, last_activity_at, started_at, ended_at`
 
@@ -133,7 +152,7 @@ func scanTask(row scanner, extra ...any) (protocol.Task, error) {
 func scanDispatch(row scanner) (protocol.Dispatch, error) {
 	var d protocol.Dispatch
 	var report string
-	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.SandboxPolicy,
+	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.ResolvedServiceTier, &d.SandboxPolicy,
 		&d.ProviderSessionID, &d.PID, &d.PGID, &d.ExecStatus, &d.WorkOutcome, &d.DeltaInjected, &d.ArtifactDir, &report, &d.ExitCode,
 		&d.ErrorMessage, &d.LastActivityAt, &d.StartedAt, &d.EndedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -161,6 +180,17 @@ func (s *Store) FindOpenTasksByName(ctx context.Context, name string) ([]protoco
 
 func (s *Store) GetDispatch(ctx context.Context, id string) (protocol.Dispatch, error) {
 	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE id = ?", id))
+}
+
+func (s *Store) SessionServiceTier(ctx context.Context, taskID, agentID, providerSessionID string) (string, error) {
+	var tier string
+	err := s.db.QueryRowContext(ctx, `SELECT resolved_service_tier FROM dispatches
+		WHERE task_id = ? AND agent_id = ? AND provider_session_id = ? AND kind != 'followup'
+		ORDER BY seq_no DESC LIMIT 1`, taskID, agentID, providerSessionID).Scan(&tier)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return tier, err
 }
 
 // PreviousSessionUsage scans back to the latest earlier usage for the same task,
@@ -298,8 +328,8 @@ func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string,
 }
 
 func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.SandboxPolicy,
+	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.ResolvedServiceTier, d.SandboxPolicy,
 		d.ProviderSessionID, d.PID, d.PGID, d.ExecStatus, d.WorkOutcome, d.DeltaInjected, d.ArtifactDir, "", d.ExitCode,
 		d.ErrorMessage, d.LastActivityAt, d.StartedAt, d.EndedAt)
 	return err

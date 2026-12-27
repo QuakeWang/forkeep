@@ -44,6 +44,7 @@ type LaunchSpec struct {
 	Prompt          string
 	Model           string
 	Effort          string
+	ServiceTier     string
 	Sandbox         protocol.SandboxPolicy
 	ResumeSessionID string
 	WritableDirs    []string
@@ -101,19 +102,46 @@ func (r *Registry) IDs() []string {
 }
 
 type probeOutput struct {
-	buf strings.Builder
+	buf       strings.Builder
+	truncated bool
 }
 
 func (out *probeOutput) Write(p []byte) (int, error) {
 	const limit = 64 << 10
 	// Keep draining the pipe after the cap so the child can finish.
-	out.buf.Write(p[:min(len(p), limit-out.buf.Len())])
+	n := min(len(p), limit-out.buf.Len())
+	if n < len(p) {
+		out.truncated = true
+	}
+	out.buf.Write(p[:n])
 	return len(p), nil
 }
 
 func (out *probeOutput) firstLine() string {
 	line, _, _ := strings.Cut(strings.TrimSpace(out.buf.String()), "\n")
 	return strings.TrimSpace(line)
+}
+
+func (out *probeOutput) hasFlag(name string) bool {
+	help := out.buf.String()
+	if out.truncated {
+		// A partial last line could end in the middle of a longer flag.
+		help = help[:strings.LastIndexByte(help, '\n')+1]
+	}
+	for _, line := range strings.Split(help, "\n") {
+		options := strings.HasPrefix(strings.TrimSpace(line), "-")
+		for _, field := range strings.Fields(line) {
+			flag, bracketed := strings.CutPrefix(field, "[")
+			if !options && !bracketed {
+				continue
+			}
+			flag, _, _ = strings.Cut(flag, "=")
+			if strings.TrimRight(flag, "],") == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SanitizeParentEnv keeps independent workers from inheriting an agent session.

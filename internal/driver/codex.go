@@ -10,8 +10,10 @@ import (
 	"math"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
@@ -35,11 +37,14 @@ func (d CodexDriver) ResumeHint(sessionID, workDir string) string {
 }
 
 func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
+	resume := spec.ResumeSessionID != ""
+	if resume && spec.ServiceTier != "" {
+		return CommandSpec{}, errors.New("codex exec resume does not support --service-tier")
+	}
 	if d.DisableMCP && spec.MCPPolicy == nil {
 		return CommandSpec{}, errors.New("codex MCP pruning enabled without prepared MCP policy")
 	}
 
-	resume := spec.ResumeSessionID != ""
 	args := []string{"exec"}
 	if resume {
 		args = append(args, "resume")
@@ -53,6 +58,12 @@ func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	}
 	if spec.Effort != "" {
 		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+	}
+	if spec.ServiceTier != "" {
+		if strings.ContainsFunc(spec.ServiceTier, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return CommandSpec{}, errors.New("invalid --service-tier: whitespace and control characters are not allowed")
+		}
+		args = append(args, "--service-tier", spec.ServiceTier)
 	}
 	switch spec.Sandbox {
 	case protocol.SandboxReadonly:
@@ -260,7 +271,7 @@ func parseCodexUsage(v any) *protocol.TokenUsage {
 	return u
 }
 
-// ListModels queries live models and supported reasoning efforts via `codex app-server` JSON-RPC.
+// ListModels queries live models, reasoning efforts and service tiers via `codex app-server` JSON-RPC.
 func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error) {
 	path, err := exec.LookPath(d.BinaryName())
 	if err != nil {
@@ -370,6 +381,10 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 					SupportedReasoningEfforts []struct {
 						ReasoningEffort string `json:"reasoningEffort"`
 					} `json:"supportedReasoningEfforts"`
+					ServiceTiers []struct {
+						ID string `json:"id"`
+					} `json:"serviceTiers"`
+					AdditionalSpeedTiers []string `json:"additionalSpeedTiers"`
 				} `json:"data"`
 				NextCursor string `json:"nextCursor"`
 			}
@@ -397,13 +412,29 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 						efforts = append(efforts, strings.ToLower(e.ReasoningEffort))
 					}
 				}
+				var tiers []string
+				addTier := func(id string) {
+					tier := strings.TrimSpace(id)
+					if tier != "" && !slices.ContainsFunc(tiers, func(existing string) bool { return strings.EqualFold(existing, tier) }) {
+						tiers = append(tiers, tier)
+					}
+				}
+				for _, tier := range row.ServiceTiers {
+					addTier(tier.ID)
+				}
+				if len(tiers) == 0 {
+					for _, tier := range row.AdditionalSpeedTiers {
+						addTier(tier)
+					}
+				}
 				models = append(models, protocol.ModelInfo{
-					AgentID:          d.ID(),
-					ID:               id,
-					DisplayName:      label,
-					SupportedEfforts: efforts,
-					DefaultEffort:    strings.ToLower(row.DefaultReasoningEffort),
-					IsDefault:        row.IsDefault,
+					AgentID:               d.ID(),
+					ID:                    id,
+					DisplayName:           label,
+					SupportedEfforts:      efforts,
+					SupportedServiceTiers: tiers,
+					DefaultEffort:         strings.ToLower(row.DefaultReasoningEffort),
+					IsDefault:             row.IsDefault,
 				})
 			}
 			pendingCursor = page.NextCursor

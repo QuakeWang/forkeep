@@ -145,7 +145,7 @@ You'll need Git (`2.36+` for `--worktree new`) and at least one authenticated ag
 
 | Agent ID | Provider CLI | Default Binary | Notes |
 | --- | --- | --- | --- |
-| `codex` | OpenAI Codex CLI | `codex` | Requires `v0.147.0+` for `--approve-for-me`. Disables workspace MCP servers per turn by default for faster startup and better isolation. |
+| `codex` | OpenAI Codex CLI | `codex` | Requires `v0.147.0+` for `--approve-for-me` and `v0.180.0+` for optional `--service-tier` on fresh `spawn` or `retry` sessions. Disables workspace MCP servers per turn by default for faster startup and better isolation. |
 | `agy` | Antigravity CLI | `agy` | Runs headlessly and tracks token usage and live actions. |
 | `claude` | Claude Code CLI | `claude` | Runs headlessly. |
 | `cursor` | Cursor CLI | `agent` | Discovers models live and parses `stream-json` output. |
