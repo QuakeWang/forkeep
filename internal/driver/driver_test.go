@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -180,7 +181,7 @@ printf '%s\n' '[{"name":"foo.bar","env":{"key":"secret"}},{"name":"a\\b"},{"name
 			t.Errorf("%s session %q: %q, %v", sandbox, session, cmd.Args, err)
 		}
 	}
-	check(protocol.SandboxReadonly, "", fresh, "-s", "read-only")
+	check(protocol.SandboxReadonly, "", fresh, "-s", "read-only", "-c", `approval_policy="never"`)
 	check(protocol.SandboxFullAccess, "", fresh, "--dangerously-bypass-approvals-and-sandbox")
 	check(protocol.SandboxReadonly, "s1", resume, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 	check(protocol.SandboxFullAccess, "s1", resume, "--dangerously-bypass-approvals-and-sandbox")
@@ -212,7 +213,7 @@ func TestCodexMCPPolicyRequiredAndOptOut(t *testing.T) {
 	}
 	prepared, probeErr := d.PrepareLaunch(context.Background(), spec)
 	cmd, err := d.BuildCommand(prepared)
-	want := []string{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-c", "features.plugins=false", "-c", "features.apps=false", "-"}
+	want := []string{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-c", `approval_policy="never"`, "-c", "features.plugins=false", "-c", "features.apps=false", "-"}
 	if probeErr != nil || err != nil || !slices.Equal(cmd.Args, want) {
 		t.Fatalf("empty policy: %q, %v, %v", cmd.Args, probeErr, err)
 	}
@@ -339,8 +340,90 @@ func TestAgyWritableDirs(t *testing.T) {
 	}
 }
 
+func TestCodexEffortProbe(t *testing.T) {
+	check := func(t *testing.T, path, session string, modern bool) {
+		t.Helper()
+		cmd, err := (CodexDriver{Binary: path}).BuildCommand(LaunchSpec{
+			Sandbox: protocol.SandboxReadonly, ResumeSessionID: session, Effort: "persistent",
+		})
+		if err != nil || hasFlagValue(cmd.Args, "--effort", "persistent") != modern ||
+			hasFlagValue(cmd.Args, "-c", `model_reasoning_effort="persistent"`) == modern {
+			t.Errorf("session=%q modern=%t: %q, %v", session, modern, cmd.Args, err)
+		}
+	}
+	for _, tc := range []struct{ name, fresh, resume string }{
+		{"modern", "--effort", "--effort"},
+		{"legacy", "--config", "--config"},
+		{"different flag", "--effort-level", "--effort-level"},
+		{"fresh only", "--effort", "--config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := fakeBinary(t, `echo "$*" >> "$0.probes"
+case "$*" in
+  "exec --help") printf 'warning: ' >&2; echo "  `+tc.fresh+` <VALUE>" ;;
+  "exec resume --help") printf 'warning: '; echo "  `+tc.resume+` <VALUE>" >&2 ;;
+esac`)
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					check(t, path, "", tc.fresh == "--effort")
+					check(t, path, "session", tc.resume == "--effort")
+				}()
+			}
+			wg.Wait()
+			if got, err := os.ReadFile(path + ".probes"); err != nil || string(got) != "exec --help\nexec resume --help\n" {
+				t.Fatalf("probes: %q, %v", got, err)
+			}
+		})
+	}
+	path := fakeBinary(t, `echo "--effort <LEVEL>"
+case "$TEST_PROBE" in failure) exit 1 ;; timeout) exec sleep 20 ;; esac`)
+	for _, tc := range []struct{ name, session string }{{"failure", ""}, {"timeout", "session"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_PROBE", tc.name)
+			old := codexEffortProbeTimeout
+			if tc.name == "timeout" {
+				codexEffortProbeTimeout = 100 * time.Millisecond
+			}
+			start := time.Now()
+			check(t, path, tc.session, false)
+			codexEffortProbeTimeout = old
+			if time.Since(start) > 2*time.Second {
+				t.Fatal("probe fallback exceeded its time bound")
+			}
+			t.Setenv("TEST_PROBE", "")
+			check(t, path, tc.session, true) // Transient failures are not cached.
+		})
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho legacy\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	check(t, path, "", false) // Replacing the binary invalidates the cache.
+	// Retargeting a symlink to an equal-size, equal-mtime target invalidates the cache.
+	modern := fakeBinary(t, "echo '  --effort <V>'")
+	legacy := fakeBinary(t, "echo '  --config <V>'")
+	now := time.Now().Truncate(time.Second)
+	_ = os.Chtimes(modern, now, now)
+	_ = os.Chtimes(legacy, now, now)
+	link := filepath.Join(t.TempDir(), "codex-link")
+	if err := os.Symlink(modern, link); err != nil {
+		t.Fatal(err)
+	}
+	check(t, link, "", true)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(legacy, link); err != nil {
+		t.Fatal(err)
+	}
+	check(t, link, "", false)
+	check(t, path+".missing", "", false)
+}
+
 func TestCodexCommandAndParsing(t *testing.T) {
-	d := CodexDriver{}
+	d := CodexDriver{Binary: fakeBinary(t, "echo legacy")}
 
 	fresh, err := d.BuildCommand(LaunchSpec{
 		WorkDir: "/tmp/repo", Prompt: "do work", Model: "test-model-alpha", Effort: "high", Sandbox: protocol.SandboxWorkspaceWrite,
@@ -371,6 +454,10 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	}
 	if evs := d.ParseLine([]byte(`{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}`)); len(evs) != 1 || evs[0].Text != "OK" {
 		t.Fatalf("unexpected agent_message: %+v", evs)
+	}
+	const missingMessage = `{"type":"turn.failed"}`
+	if evs := d.ParseLine([]byte(missingMessage)); len(evs) != 1 || !evs[0].TerminalError || !evs[0].ErrorFallback || evs[0].Text != missingMessage {
+		t.Errorf("expected raw terminal fallback: %+v", evs)
 	}
 	for _, tc := range []struct{ line, id, phase, text string }{
 		{`{"type":"item.started","item":{"id":"c","type":"command_execution","command":"pwd"}}`, "c", protocol.ToolPhaseStarted, "bash: pwd"},
@@ -709,10 +796,24 @@ func TestAgyDeniedActionsParsing(t *testing.T) {
 			line: `{"event":"result","result":{"status":"ERROR","response":"","denied_actions":[{"action":"write_file","display_name":"Edit"}]}}`,
 			want: "agy headless permission denied: write_file (Edit)",
 		},
+		{
+			name: "explicit_error",
+			line: `{"event":"result","result":{"status":"ERROR","error":"Permission denied","denied_actions":["command"]}}`,
+			want: "agy headless permission denied: command: Permission denied",
+		},
+		{
+			name: "already_prefixed_message",
+			line: `{"event":"result","result":{"status":"ERROR","message":{"detail":"agy headless permission denied: read access required"},"denied_actions":["read_file"]}}`,
+			want: "agy headless permission denied: read access required",
+		},
 	} {
 		got := d.ParseLine([]byte(tc.line))
-		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].Text != tc.want {
-			t.Errorf("%s: got %+v, want EventError %q", tc.name, got, tc.want)
+		if len(got) != 1 || got[0].Kind != protocol.EventError || got[0].Text != tc.want || !got[0].TerminalError || got[0].ErrorFallback {
+			t.Fatalf("%s: got %+v, want terminal EventError %q", tc.name, got, tc.want)
+		}
+		kind, retry := protocol.ClassifyFailure(protocol.ExecCrashed, d.ID(), got[0].Text)
+		if kind != protocol.FailurePermissionDenied || retry == nil || *retry {
+			t.Errorf("%s: expected non-retryable permission denial, got %s, %v", tc.name, kind, retry)
 		}
 	}
 

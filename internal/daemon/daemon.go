@@ -339,7 +339,9 @@ func Serve(ctx context.Context, paths config.Paths) error {
 		_ = srv.Shutdown(shutCtx)
 		if forceShutdown.Load() {
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = eng.StopAllActive(stopCtx, "daemon_shutdown")
+			if err := eng.StopAllActive(stopCtx, "daemon_shutdown"); err != nil {
+				fmt.Fprintf(os.Stderr, "%s [daemon] stop_all_active_failed error=%q\n", time.Now().UTC().Format(time.RFC3339), err)
+			}
 			stopCancel()
 		}
 	}()

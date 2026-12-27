@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -135,9 +136,18 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 
-	baseQuery, parsedEffort := splitTrailingEffort(query)
-	if effort == "" {
-		effort = parsedEffort
+	baseQuery, queryEfforts := splitTrailingEfforts(query, models, agentID)
+	var distinct []string
+	for _, level := range append(queryEfforts, effort) {
+		if level != "" && !slices.Contains(distinct, level) {
+			distinct = append(distinct, level)
+		}
+	}
+	if len(distinct) > 1 {
+		return protocol.ResolvedModelInfo{}, effortConflict(models, agentID, rawModel, baseQuery, distinct)
+	}
+	if len(distinct) == 1 {
+		effort = distinct[0]
 	}
 	if effort != "" {
 		if m, ok := exactMatch(models, baseQuery+" "+effort); ok {
@@ -148,8 +158,8 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 	scored := scoreCandidates(models, agentID, baseQuery, effort)
-	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
-		return validateEffort(agentID, scored[0].model, effort)
+	if m, ok := uniqueMatch(scored); ok {
+		return validateEffort(agentID, m, effort)
 	}
 
 	// Claude lists aliases only. Cursor can validate ordinary IDs when discovery succeeds.
@@ -162,6 +172,27 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	}
 
 	return resolutionError(scored, agentID, rawModel, effort, true)
+}
+
+func effortConflict(models []protocol.ModelInfo, agentID, rawModel, baseQuery string, efforts []string) *protocol.ErrorBody {
+	data := map[string]any{"agent": agentID, "query": rawModel, "conflicting_efforts": efforts}
+	m, ok := exactMatch(models, baseQuery)
+	if !ok {
+		m, ok = uniqueMatch(scoreCandidates(models, agentID, baseQuery, ""))
+	}
+	if ok {
+		data["model"] = m.ID
+		data["supported_efforts"] = m.SupportedEfforts
+	}
+	return &protocol.ErrorBody{
+		Code:    "effort_conflict",
+		Message: fmt.Sprintf("Conflicting efforts for %s model %q: %s.", agentID, rawModel, strings.Join(efforts, ", ")),
+		Data:    data,
+		NextSteps: []string{
+			"Use an exact --model ID and specify a single supported --effort value.",
+			fmt.Sprintf("Run `forkeep models --agent %s --json` to inspect supported efforts.", agentID),
+		},
+	}
 }
 
 func resolutionError(scored []scoredModel, agentID, rawModel, effort string, allowAmbiguous bool) (protocol.ResolvedModelInfo, error) {
@@ -358,6 +389,13 @@ type scoredModel struct {
 	score int
 }
 
+func uniqueMatch(scored []scoredModel) (protocol.ModelInfo, bool) {
+	if len(scored) > 0 && scored[0].score >= 100 && (len(scored) == 1 || scored[0].score > scored[1].score) {
+		return scored[0].model, true
+	}
+	return protocol.ModelInfo{}, false
+}
+
 // Normalization turns both "5.5" and "5-5" into "5 5". Token membership
 // alone would let "5 6" match both occurrences of "5".
 var cursorVersion = regexp.MustCompile(`\b[0-9]+( [0-9]+)*\b`)
@@ -387,7 +425,8 @@ func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort str
 		}
 		score := (matched * 100) / len(qTokens)
 		if score == 100 && effort != "" {
-			if strings.HasSuffix(strings.ToLower(m.ID), "-"+effort) {
+			id := strings.ReplaceAll(strings.ToLower(m.ID), "extra-high", "xhigh")
+			if strings.HasSuffix(id, "-"+effort) {
 				score += 20
 			} else if slices.Contains(m.SupportedEfforts, effort) {
 				score += 10
@@ -401,23 +440,64 @@ func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort str
 	return out
 }
 
-func splitTrailingEffort(query string) (string, string) {
-	fields := strings.Fields(strings.TrimSpace(query))
-	if len(fields) < 2 {
-		return query, ""
+func matchesIntrinsicModelName(models []protocol.ModelInfo, agentID, candidate, trailingToken string) bool {
+	if _, ok := exactMatch(models, candidate); ok {
+		return true
 	}
-	// Check two-word "extra high" first.
-	if len(fields) >= 3 {
-		lastTwo := strings.ToLower(strings.Trim(fields[len(fields)-2]+" "+fields[len(fields)-1], "()[]"))
-		if lastTwo == "extra high" {
-			return strings.Join(fields[:len(fields)-2], " "), "xhigh"
+	m, ok := uniqueMatch(scoreCandidates(models, agentID, candidate, ""))
+	suffix := strings.Fields(normalizeTokens(trailingToken))
+	if !ok || len(m.SupportedEfforts) == 1 || len(suffix) == 0 {
+		return false
+	}
+	query := strings.Fields(normalizeTokens(candidate))
+	// A suffix like "Max" must belong to the same name as every other query token.
+names:
+	for _, name := range []string{m.ID, m.DisplayName} {
+		tokens := strings.Fields(strings.ReplaceAll(normalizeTokens(name), "extra high", "xhigh"))
+		if len(tokens) < len(suffix) || !slices.Equal(tokens[len(tokens)-len(suffix):], suffix) {
+			continue
+		}
+		for _, token := range query {
+			i := slices.Index(tokens, token)
+			if i < 0 {
+				continue names
+			}
+			tokens[i] = "" // Each occurrence can match only once.
+		}
+		return true
+	}
+	return false
+}
+
+func splitTrailingEfforts(query string, models []protocol.ModelInfo, agentID string) (string, []string) {
+	fields := strings.Fields(query)
+	if len(fields) < 2 {
+		return query, nil
+	}
+	levels := maps.Clone(knownEfforts)
+	for _, m := range models {
+		for _, level := range m.SupportedEfforts {
+			levels[strings.ToLower(level)] = normalizeEffort(level)
 		}
 	}
-	last := strings.ToLower(strings.Trim(fields[len(fields)-1], "()[]"))
-	if eff, ok := knownEfforts[last]; ok {
-		return strings.Join(fields[:len(fields)-1], " "), eff
+	var efforts []string
+	for len(fields) > 1 {
+		i := len(fields) - 1
+		last := strings.ToLower(strings.Trim(fields[i], "()[]"))
+		if i > 1 && strings.EqualFold(strings.Trim(fields[i-1]+" "+fields[i], "()[]"), "extra high") {
+			last = "extra high"
+			i--
+		}
+		level, ok := levels[last]
+		if !ok || matchesIntrinsicModelName(models, agentID, query, last) {
+			break
+		}
+		efforts = append(efforts, level)
+		fields = fields[:i]
+		query = strings.Join(fields, " ")
 	}
-	return query, ""
+	slices.Reverse(efforts)
+	return query, efforts
 }
 
 func normalizeEffort(raw string) string {

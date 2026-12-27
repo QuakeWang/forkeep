@@ -346,12 +346,18 @@ func (e *Engine) closeBulkCandidates(ctx context.Context, req protocol.CloseBulk
 }
 
 func (e *Engine) checkRetryBreaker(ctx context.Context, task protocol.Task) error {
-	statuses, err := e.store.RecentDispatchStatuses(ctx, task.ID, retryBreakerThreshold)
+	outcomes, err := e.store.RecentDispatchStatuses(ctx, task.ID, retryBreakerThreshold)
 	if err != nil {
 		return err
 	}
-	if len(statuses) != retryBreakerThreshold || !allInfraFailures(statuses) {
+	if len(outcomes) != retryBreakerThreshold {
 		return nil
+	}
+	for _, d := range outcomes {
+		kind, _ := protocol.ClassifyFailure(d.ExecStatus, d.AgentID, d.ErrorMessage)
+		if !d.ExecStatus.IsInfraFailure() || !kind.CountsTowardCircuitBreaker() {
+			return nil
+		}
 	}
 	latestID := task.ID
 	if prev, perr := e.store.LatestDispatch(ctx, task.ID); perr == nil {
@@ -618,13 +624,4 @@ func newID(prefix string) string {
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])
 	return fmt.Sprintf("%s_%x", prefix, buf)
-}
-
-func allInfraFailures(statuses []protocol.ExecStatus) bool {
-	for _, s := range statuses {
-		if !s.IsInfraFailure() {
-			return false
-		}
-	}
-	return len(statuses) > 0
 }

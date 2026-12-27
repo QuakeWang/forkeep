@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -36,6 +38,68 @@ func (d CodexDriver) ResumeHint(sessionID, workDir string) string {
 	return formatResumeHint(workDir, d.BinaryName(), "resume", sessionID)
 }
 
+type codexEffortKey struct {
+	path    string
+	target  string
+	size    int64
+	modTime int64
+	resume  bool
+}
+
+var (
+	codexEffortProbeTimeout = 3 * time.Second
+	codexEffortMu           sync.Mutex
+	codexEffortProbes       = make(map[codexEffortKey]func() bool)
+)
+
+func (d CodexDriver) supportsEffort(resume bool) bool {
+	path, err := exec.LookPath(d.BinaryName())
+	if err != nil {
+		return false
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	target := path
+	if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil {
+		target = resolved
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return false
+	}
+	key := codexEffortKey{path, target, info.Size(), info.ModTime().UnixNano(), resume}
+	// Share in-flight probes without blocking unrelated binaries or subcommands.
+	codexEffortMu.Lock()
+	probe := codexEffortProbes[key]
+	if probe == nil {
+		probe = sync.OnceValue(key.probe)
+		codexEffortProbes[key] = probe
+	}
+	codexEffortMu.Unlock()
+	return probe()
+}
+
+func (key codexEffortKey) probe() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), codexEffortProbeTimeout)
+	defer cancel()
+	args := []string{"exec", "--help"}
+	if key.resume {
+		args = []string{"exec", "resume", "--help"}
+	}
+	cmd := probeCommand(ctx, key.path, args...)
+	var stdout, stderr probeOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := runProbeCommand(cmd); err != nil || ctx.Err() != nil {
+		codexEffortMu.Lock()
+		delete(codexEffortProbes, key)
+		codexEffortMu.Unlock()
+		return false
+	}
+	return stdout.hasFlag("--effort") || stderr.hasFlag("--effort")
+}
+
 func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 	resume := spec.ResumeSessionID != ""
 	if resume && spec.ServiceTier != "" {
@@ -57,7 +121,11 @@ func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 		args = append(args, "-m", spec.Model)
 	}
 	if spec.Effort != "" {
-		args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+		if d.supportsEffort(resume) {
+			args = append(args, "--effort", spec.Effort)
+		} else {
+			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
+		}
 	}
 	if spec.ServiceTier != "" {
 		if strings.ContainsFunc(spec.ServiceTier, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
@@ -70,7 +138,7 @@ func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 		if resume {
 			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 		} else {
-			args = append(args, "-s", "read-only")
+			args = append(args, "-s", "read-only", "-c", `approval_policy="never"`)
 		}
 	case protocol.SandboxWorkspaceWrite:
 		if resume {
@@ -213,14 +281,17 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				msg, _ = errObj["message"].(string)
 			}
 		}
-		if msg == "" {
+		fallback := msg == ""
+		if fallback {
 			msg = string(line)
 		}
 		return []protocol.NormalizedEvent{{
-			Timestamp: now,
-			Kind:      protocol.EventError,
-			Text:      msg,
-			Raw:       append([]byte(nil), line...),
+			Timestamp:     now,
+			Kind:          protocol.EventError,
+			ErrorFallback: fallback,
+			TerminalError: evType == "turn.failed",
+			Text:          msg,
+			Raw:           append([]byte(nil), line...),
 		}}
 	}
 	return nil

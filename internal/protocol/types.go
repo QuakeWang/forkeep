@@ -1,6 +1,9 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 type SandboxPolicy string
 
@@ -57,6 +60,60 @@ func (s ExecStatus) IsTerminal() bool {
 
 func (s ExecStatus) IsInfraFailure() bool {
 	return s == ExecStartFailed || s == ExecTimedOut || s == ExecCrashed
+}
+
+type FailureKind string
+
+const (
+	FailureSafetyPolicy     FailureKind = "safety_policy"
+	FailurePermissionDenied FailureKind = "permission_denied"
+	FailureStartFailed      FailureKind = "start_failed"
+	FailureTimedOut         FailureKind = "timed_out"
+	FailureProcessCrashed   FailureKind = "process_crashed"
+)
+
+func (k FailureKind) CountsTowardCircuitBreaker() bool {
+	return k != "" && k != FailureSafetyPolicy && k != FailurePermissionDenied
+}
+
+// These prefixes preserve provider failure kinds in the stored error message.
+const (
+	SafetyPolicyRejectedPrefix = "safety policy rejected:"
+	AgyPermissionDeniedPrefix  = "agy headless permission denied"
+)
+
+func IsSafetyPolicyRejection(msg string) bool {
+	msg = strings.ToLower(msg)
+	return hasProviderErrorPrefix(msg, SafetyPolicyRejectedPrefix) ||
+		strings.Contains(msg, "flagged for possible cybersecurity risk") ||
+		strings.Contains(msg, "violates our usage policy")
+}
+
+func hasProviderErrorPrefix(msg, prefix string) bool {
+	_, after, ok := strings.Cut(msg, " after provider error: ")
+	return strings.HasPrefix(msg, prefix) || (ok && strings.HasPrefix(after, prefix))
+}
+
+// ClassifyFailure uses only persisted fields so historical dispatches need no report.
+func ClassifyFailure(execStatus ExecStatus, agentID, errMsg string) (FailureKind, *bool) {
+	if !execStatus.IsInfraFailure() {
+		return "", nil
+	}
+	var kind FailureKind
+	retryable := true
+	switch {
+	case execStatus == ExecStartFailed:
+		kind = FailureStartFailed
+	case agentID == "agy" && hasProviderErrorPrefix(errMsg, AgyPermissionDeniedPrefix):
+		kind, retryable = FailurePermissionDenied, false
+	case IsSafetyPolicyRejection(errMsg):
+		kind, retryable = FailureSafetyPolicy, false
+	case execStatus == ExecTimedOut:
+		kind = FailureTimedOut
+	default:
+		kind = FailureProcessCrashed
+	}
+	return kind, &retryable
 }
 
 type WorkOutcome string
@@ -167,6 +224,8 @@ type Dispatch struct {
 	Report              *WorkerReport `json:"report,omitempty"`
 	ExitCode            *int          `json:"exit_code,omitempty"`
 	ErrorMessage        string        `json:"error_message,omitempty"`
+	FailureKind         FailureKind   `json:"failure_kind,omitempty"`
+	Retryable           *bool         `json:"retryable,omitempty"`
 	LastActivityAt      int64         `json:"last_activity_at"`
 	StartedAt           int64         `json:"started_at"`
 	EndedAt             int64         `json:"ended_at,omitempty"`
@@ -182,6 +241,7 @@ type NormalizedEvent struct {
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
 	ErrorFallback     bool            `json:"-"` // Use only if no earlier error supplied a message.
+	TerminalError     bool            `json:"-"`
 	Usage             *TokenUsage     `json:"usage,omitempty"`
 	TurnCompleted     bool            `json:"turn_completed,omitempty"`
 	Raw               json.RawMessage `json:"raw,omitempty"`
@@ -299,12 +359,21 @@ type WaitDispatchItem struct {
 	ResumeCommand       string        `json:"resume_command,omitempty"`
 	ExitCode            *int          `json:"exit_code,omitempty"`
 	ErrorMessage        string        `json:"error_message,omitempty"`
+	FailureKind         FailureKind   `json:"failure_kind,omitempty"`
+	Retryable           *bool         `json:"retryable,omitempty"`
 	RecentActions       []string      `json:"recent_actions,omitempty"`
 	Report              *WorkerReport `json:"report,omitempty"`
 }
 
+const (
+	WaitReasonAllSettled      = "all_settled"
+	WaitReasonAnySettled      = "any_settled"
+	WaitReasonBudgetExhausted = "budget_exhausted"
+)
+
 type WaitResponse struct {
 	AllSettled bool               `json:"all_settled"`
+	WaitReason string             `json:"wait_reason,omitempty"`
 	Dispatches []WaitDispatchItem `json:"dispatches"`
 	NextSteps  []string           `json:"next_steps,omitempty"`
 }

@@ -53,20 +53,32 @@ func (e *Engine) Wait(ctx context.Context, req protocol.WaitRequest) (protocol.W
 		e.mu.Unlock()
 	}()
 
+	budgetExhausted := false
 	for {
 		resp, anySettled, err := e.buildWaitResponse(ctx, dispatchIDs, req.Any)
+		if err := ctx.Err(); err != nil {
+			return protocol.WaitResponse{}, err
+		}
 		if err != nil {
 			return protocol.WaitResponse{}, err
 		}
-		if resp.AllSettled || (req.Any && anySettled) {
+		switch {
+		case resp.AllSettled:
+			resp.WaitReason = protocol.WaitReasonAllSettled
+			return resp, nil
+		case req.Any && anySettled:
+			resp.WaitReason = protocol.WaitReasonAnySettled
+			return resp, nil
+		case budgetExhausted:
+			resp.WaitReason = protocol.WaitReasonBudgetExhausted
 			return resp, nil
 		}
 		select {
 		case <-ctx.Done():
-			return resp, nil
+			return protocol.WaitResponse{}, ctx.Err()
 		case <-deadline.C:
-			resp, _, err = e.buildWaitResponse(ctx, dispatchIDs, req.Any)
-			return resp, err
+			// Refresh once more in case settlement raced the deadline.
+			budgetExhausted = true
 		case <-notifyCh:
 		}
 	}
@@ -84,12 +96,21 @@ func (e *Engine) resolveWaitTargets(ctx context.Context, rawSelectors []string, 
 		if !strings.HasPrefix(sel, "disp_") {
 			task, err := e.resolveTask(ctx, sel, cwd)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, err
 			}
 			if task.ActiveDispatchID != "" {
 				dispID = task.ActiveDispatchID
 			} else {
 				d, err := e.store.LatestDispatch(ctx, task.ID)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				if errors.Is(err, store.ErrNotFound) {
 					return nil, notFoundErr("dispatch", sel)
 				}
@@ -153,13 +174,16 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 
 	for _, id := range ids {
 		d, err := e.store.GetDispatch(ctx, id)
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			return protocol.WaitResponse{}, false, notFoundErr("dispatch", id)
 		}
+		if err != nil {
+			return protocol.WaitResponse{}, false, err
+		}
 		task, taskErr := e.store.GetTask(ctx, d.TaskID)
-		elapsed := now - d.StartedAt
-		if d.EndedAt > 0 {
-			elapsed = d.EndedAt - d.StartedAt
+		asOf := now
+		if d.ExecStatus.IsTerminal() && d.EndedAt > 0 {
+			asOf = d.EndedAt
 		}
 		var recent []string
 		if d.ExecStatus == protocol.ExecRunning {
@@ -189,8 +213,8 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			ResolvedServiceTier: d.ResolvedServiceTier,
 			ExecStatus:          d.ExecStatus,
 			WorkOutcome:         d.WorkOutcome,
-			ElapsedSec:          max(0, elapsed),
-			LastActivityAgeSec:  max(0, now-d.LastActivityAt),
+			ElapsedSec:          max(0, asOf-d.StartedAt),
+			LastActivityAgeSec:  max(0, asOf-d.LastActivityAt),
 			TurnCount:           d.SeqNo,
 			WorktreePath:        task.WorktreePath,
 			BranchName:          task.BranchName,
@@ -198,6 +222,8 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			ResumeCommand:       resumeCommand,
 			ExitCode:            d.ExitCode,
 			ErrorMessage:        d.ErrorMessage,
+			FailureKind:         d.FailureKind,
+			Retryable:           d.Retryable,
 			RecentActions:       recent,
 			Report:              d.Report,
 		})
@@ -227,8 +253,10 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				}
 			}
 			canResume := isCurrentDormant && it.ResumeCommand != ""
-			if isCurrentDormant && it.AgentID == "agy" && isAgyPermissionDeniedError(it.ErrorMessage) {
+			if isCurrentDormant && it.AgentID == "agy" && it.FailureKind == protocol.FailurePermissionDenied {
 				parts = append(parts, agyPermissionDeniedSteps(it, tk, latestDisp, canResume, e.paths.ConfigPath)...)
+			} else if isCurrentDormant && it.FailureKind == protocol.FailureSafetyPolicy {
+				parts = append(parts, fmt.Sprintf("Inspect the safety policy rejection with `forkeep logs %s --json`. Rephrase the prompt or narrow the scope before retrying. For authorized security work, check your provider's policy and access requirements.", it.DispatchID))
 			} else if canResume && it.ExecStatus == protocol.ExecTimedOut {
 				var timeoutFlag string
 				switch it.ErrorMessage {
@@ -261,15 +289,6 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		Dispatches: items,
 		NextSteps:  nextSteps,
 	}, anySettled, nil
-}
-
-func isAgyPermissionDeniedError(msg string) bool {
-	const prefix = "agy headless permission denied"
-	if strings.HasPrefix(msg, prefix) {
-		return true
-	}
-	_, after, ok := strings.Cut(msg, " after provider error: ")
-	return ok && strings.HasPrefix(after, prefix)
 }
 
 func agyPermissionDeniedSteps(it protocol.WaitDispatchItem, tk protocol.Task, latestDisp protocol.Dispatch, canResume bool, configPath string) []string {

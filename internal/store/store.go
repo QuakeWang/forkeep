@@ -161,6 +161,7 @@ func scanDispatch(row scanner) (protocol.Dispatch, error) {
 	if err == nil && report != "" {
 		err = json.Unmarshal([]byte(report), &d.Report)
 	}
+	d.FailureKind, d.Retryable = protocol.ClassifyFailure(d.ExecStatus, d.AgentID, d.ErrorMessage)
 	return d, err
 }
 
@@ -358,7 +359,7 @@ func (s *Store) BindDispatchSession(ctx context.Context, dispatchID, taskID, ses
 	})
 }
 
-func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string) (bool, error) {
+func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string, lastActivityAt int64) (bool, error) {
 	outcome := protocol.OutcomeUnreported
 	var reportJSON string
 	if report != nil {
@@ -371,8 +372,9 @@ func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.E
 	var settled bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
-		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = ?, work_outcome = ?, report_json = ?, exit_code = ?, error_message = ?, ended_at = ?, last_activity_at = ?
-			WHERE id = ? AND exec_status = 'running'`, status, outcome, reportJSON, exitCode, errMsg, now, now, id)
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = ?, work_outcome = ?, report_json = ?, exit_code = ?, error_message = ?, ended_at = ?,
+			last_activity_at = CASE WHEN ? > 0 THEN MAX(last_activity_at, ?) ELSE last_activity_at END
+			WHERE id = ? AND exec_status = 'running'`, status, outcome, reportJSON, exitCode, errMsg, now, lastActivityAt, lastActivityAt, id)
 		if err != nil {
 			return err
 		}
@@ -391,13 +393,14 @@ func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.E
 
 // Only the caller that wins the transition may signal the process group.
 // Task lease release happens separately via ReleaseTaskDispatch once process exit is confirmed.
-func (s *Store) StopDispatch(ctx context.Context, id, reason string) (protocol.Dispatch, bool, error) {
+func (s *Store) StopDispatch(ctx context.Context, id, reason string, lastActivityAt int64) (protocol.Dispatch, bool, error) {
 	var d protocol.Dispatch
 	var stopped bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		now := time.Now().Unix()
-		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = 'stopped', error_message = ?, ended_at = ?, last_activity_at = ?
-			WHERE id = ? AND exec_status = 'running'`, reason, now, now, id)
+		res, err := tx.ExecContext(ctx, `UPDATE dispatches SET exec_status = 'stopped', error_message = ?, ended_at = ?,
+			last_activity_at = CASE WHEN ? > 0 THEN MAX(last_activity_at, ?) ELSE last_activity_at END
+			WHERE id = ? AND exec_status = 'running'`, reason, now, lastActivityAt, lastActivityAt, id)
 		if err != nil {
 			return err
 		}
@@ -564,16 +567,22 @@ func (s *Store) LatestDispatch(ctx context.Context, taskID string) (protocol.Dis
 	return scanDispatch(s.db.QueryRowContext(ctx, "SELECT "+dispatchColumns+" FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT 1", taskID))
 }
 
-func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]protocol.ExecStatus, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT exec_status FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
+type RecentDispatchOutcome struct {
+	ExecStatus   protocol.ExecStatus
+	AgentID      string
+	ErrorMessage string
+}
+
+func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]RecentDispatchOutcome, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT exec_status, agent_id, error_message FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []protocol.ExecStatus
+	var out []RecentDispatchOutcome
 	for rows.Next() {
-		var st protocol.ExecStatus
-		if err := rows.Scan(&st); err != nil {
+		var st RecentDispatchOutcome
+		if err := rows.Scan(&st.ExecStatus, &st.AgentID, &st.ErrorMessage); err != nil {
 			return nil, err
 		}
 		out = append(out, st)

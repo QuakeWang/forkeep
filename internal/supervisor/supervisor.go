@@ -41,6 +41,7 @@ type RunParams struct {
 	LaunchSpec         driver.LaunchSpec
 	WallTimeout        time.Duration
 	IdleTimeout        time.Duration
+	IdleWarnAfter      time.Duration
 	DisableIdleTimeout bool
 	TeardownGrace      time.Duration
 	OnStarted          func(pid, pgid int)
@@ -221,6 +222,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		lastErr                string
 		fallbackErr            string
 		terminalErr            bool
+		hardTerminalErr        bool
 		skippedOversizedStdout bool
 		oversizedAfterLastMsg  bool
 		boundSession           string
@@ -245,6 +247,14 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			recordActivity()
 		}
 		activeToolCount.Store(int32(len(activeTools)))
+	}
+	providerFailureKind := func(msg string) protocol.FailureKind {
+		kind, _ := protocol.ClassifyFailure(protocol.ExecCrashed, agentID, msg)
+		return kind
+	}
+	isClassified := func(msg string) bool {
+		kind := providerFailureKind(msg)
+		return kind == protocol.FailureSafetyPolicy || kind == protocol.FailurePermissionDenied
 	}
 	cumulativeUsage := driver.ReportsCumulativeUsage(p.Driver)
 	recordEvent := func(ev protocol.NormalizedEvent) {
@@ -288,18 +298,29 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		case protocol.EventMessage:
 			if strings.TrimSpace(ev.Text) != "" {
 				lastMsg = ev.Text
-				terminalErr = false
-				lastErr = ""
-				fallbackErr = ""
 				oversizedAfterLastMsg = false
+				if !hardTerminalErr {
+					terminalErr = false
+					lastErr = ""
+					fallbackErr = ""
+				}
 			}
 		case protocol.EventError:
 			terminalErr = true
+			if ev.TerminalError {
+				hardTerminalErr = true
+			} else if hardTerminalErr {
+				// A later transient error cannot replace a failed turn's cause.
+				break
+			}
 			if strings.TrimSpace(ev.Text) != "" {
 				if ev.ErrorFallback {
 					if fallbackErr == "" {
 						fallbackErr = ev.Text
 					}
+				} else if ev.TerminalError && isGenericTurnFailureMessage(ev.Text) && !isClassified(ev.Text) && isClassified(lastErr) {
+					// A generic failed turn can wrap an earlier classified provider error.
+					break
 				} else {
 					lastErr = ev.Text
 				}
@@ -346,9 +367,12 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			defer idleTick.Stop()
 			idleTickC = idleTick.C
 		}
-		idleAge := func() time.Duration {
-			return max(0, awakeSince()-time.Duration(lastActivityAwakeNs.Load()))
+		idleAge := func() (time.Duration, int64) {
+			now := awakeSince()
+			activity := lastActivityAwakeNs.Load()
+			return max(0, now-time.Duration(activity)), activity
 		}
+		var warnedAtAwakeNs int64 = -1
 
 		for {
 			select {
@@ -384,7 +408,8 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 					continue
 				}
 				timedOutKind = "wall"
-				ageSec := int64(idleAge() / time.Second)
+				awakeIdle, _ := idleAge()
+				ageSec := int64(awakeIdle / time.Second)
 				fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
@@ -393,7 +418,13 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				if turnCompleted.Load() || activeToolCount.Load() > 0 {
 					continue
 				}
-				if awakeIdle := idleAge(); awakeIdle >= idle {
+				awakeIdle, curActivityNs := idleAge()
+				if p.IdleWarnAfter > 0 && p.IdleWarnAfter < idle && awakeIdle >= p.IdleWarnAfter && warnedAtAwakeNs != curActivityNs {
+					fmt.Fprintf(logW, "%s [supervisor] stall_warning dispatch=%s pgid=%d idle_age=%ds idle_timeout=%ds\n",
+						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, awakeIdle/time.Second, idle/time.Second)
+					warnedAtAwakeNs = curActivityNs
+				}
+				if awakeIdle >= idle {
 					timedOutKind = "idle"
 					ageSec := int64(awakeIdle / time.Second)
 					fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
@@ -554,6 +585,19 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			result.ErrorMessage = truncateStderr(stderrJoined)
 		}
 	}
+	rawErr := strings.TrimSpace(lastErr)
+	if rawErr == "" {
+		rawErr = strings.TrimSpace(stderrJoined)
+	}
+	if rawErr == "" {
+		rawErr = strings.TrimSpace(fallbackErr)
+	}
+	// Truncation can remove the only policy phrase used to classify stored failures.
+	if (result.ExecStatus == protocol.ExecCrashed || (result.ExecStatus == protocol.ExecTimedOut && terminalErr)) &&
+		providerFailureKind(rawErr) == protocol.FailureSafetyPolicy && !protocol.IsSafetyPolicyRejection(result.ErrorMessage) {
+		msg := protocol.SafetyPolicyRejectedPrefix + " " + result.ErrorMessage
+		result.ErrorMessage = truncateAtLimit(msg, summaryTruncationNotice, MaxSummaryBytes-len(summaryTruncationNotice))
+	}
 	return result
 }
 
@@ -701,6 +745,15 @@ const (
 	stderrTruncationNotice  = "\n... [truncated at 4 KiB; see raw.stderr.log in artifact_dir for full stderr]"
 )
 
+func isGenericTurnFailureMessage(msg string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.TrimRight(strings.TrimSpace(msg), ".!"))) {
+	case "unknown error", "turn failed", "turn.failed", "request failed", "error":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string) string {
 	if msg := strings.TrimSpace(lastErr); msg != "" {
 		return TruncateSummary(fmt.Sprintf("%s after provider error: %s", prefix, msg))
@@ -715,19 +768,19 @@ func formatTimeoutWithError(prefix, lastErr, fallbackErr, stderrJoined string) s
 }
 
 func TruncateSummary(s string) string {
-	return truncateAtLimit(s, summaryTruncationNotice)
+	return truncateAtLimit(s, summaryTruncationNotice, MaxSummaryBytes)
 }
 
 func truncateStderr(s string) string {
-	return truncateAtLimit(s, stderrTruncationNotice)
+	return truncateAtLimit(s, stderrTruncationNotice, MaxSummaryBytes)
 }
 
-func truncateAtLimit(s, notice string) string {
+func truncateAtLimit(s, notice string, limit int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= MaxSummaryBytes {
+	if len(s) <= limit {
 		return s
 	}
-	cut := MaxSummaryBytes
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

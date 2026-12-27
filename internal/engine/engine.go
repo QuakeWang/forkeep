@@ -135,6 +135,7 @@ func (e *Engine) ReconcileOnStartup(ctx context.Context) error {
 				"process not found during daemon startup reconciliation",
 				"",
 				"",
+				0,
 			); err != nil {
 				return err
 			}
@@ -233,6 +234,7 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 						"orphaned process exited after daemon restart",
 						head,
 						dirty,
+						0,
 					)
 					settleCancel()
 					if serr != nil {
@@ -251,6 +253,16 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 	}()
 }
 
+func (e *Engine) activeForStop(id string) (*activeProcess, int64) {
+	e.mu.Lock()
+	ap := e.active[id]
+	e.mu.Unlock()
+	if ap == nil {
+		return nil, 0
+	}
+	return ap, ap.lastActivityAt.Load()
+}
+
 // StopAllActive terminates and settles all running dispatches concurrently before a forced daemon shutdown.
 func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	e.lifecycle.Lock()
@@ -260,25 +272,38 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
+	return e.stopAllActiveLocked(ctx, running, reason)
+}
+
+func (e *Engine) stopAllActiveLocked(ctx context.Context, running []protocol.Dispatch, reason string) error {
 	type stopTarget struct {
 		dispatch protocol.Dispatch
 		ap       *activeProcess
 	}
 	targets := make([]stopTarget, 0, len(running))
 	seen := make(map[string]struct{}, len(running))
+	var errs []error
 	for _, d := range running {
-		stoppedDisp, _, serr := e.store.StopDispatch(ctx, d.ID, reason)
+		ap, lastAct := e.activeForStop(d.ID)
+		stoppedDisp, stopped, serr := e.store.StopDispatch(ctx, d.ID, reason, lastAct)
 		if serr != nil {
+			errs = append(errs, fmt.Errorf("stop dispatch %s: %w", d.ID, serr))
+			continue
+		}
+		if !stopped {
+			// Natural settlement can win after the running snapshot was taken.
+			if stoppedDisp.ExecStatus != protocol.ExecStopped {
+				seen[d.ID] = struct{}{}
+			}
 			continue
 		}
 		seen[d.ID] = struct{}{}
-		e.mu.Lock()
-		ap := e.active[d.ID]
-		e.mu.Unlock()
 		targets = append(targets, stopTarget{dispatch: stoppedDisp, ap: ap})
 	}
 	// Also include tasks left running after an earlier unconfirmed stop.
-	if runningTasks, terr := e.store.ListRunningTasks(ctx); terr == nil {
+	if runningTasks, terr := e.store.ListRunningTasks(ctx); terr != nil {
+		errs = append(errs, fmt.Errorf("list running tasks: %w", terr))
+	} else {
 		for _, t := range runningTasks {
 			if t.ActiveDispatchID == "" {
 				continue
@@ -286,10 +311,10 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 			if _, ok := seen[t.ActiveDispatchID]; ok {
 				continue
 			}
-			if d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID); derr == nil {
-				e.mu.Lock()
-				ap := e.active[d.ID]
-				e.mu.Unlock()
+			if d, derr := e.store.GetDispatch(ctx, t.ActiveDispatchID); derr != nil {
+				errs = append(errs, fmt.Errorf("get dispatch %s: %w", t.ActiveDispatchID, derr))
+			} else if d.ExecStatus == protocol.ExecStopped {
+				ap, _ := e.activeForStop(d.ID)
 				targets = append(targets, stopTarget{dispatch: d, ap: ap})
 			}
 		}
@@ -307,12 +332,14 @@ func (e *Engine) StopAllActive(ctx context.Context, reason string) error {
 	wg.Wait()
 
 	for i, tgt := range targets {
-		if confirmed[i] {
-			_ = e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID)
+		if !confirmed[i] {
+			errs = append(errs, fmt.Errorf("terminate dispatch %s: process exit unconfirmed", tgt.dispatch.ID))
+		} else if rerr := e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID); rerr != nil {
+			errs = append(errs, fmt.Errorf("release task %s dispatch %s: %w", tgt.dispatch.TaskID, tgt.dispatch.ID, rerr))
 		}
 		e.notifyWaiters(tgt.dispatch.ID)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (e *Engine) releaseTaskDispatch(taskID, dispatchID string) error {
@@ -1007,12 +1034,18 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	}, nil
 }
 
-func resolveIdleTimeout(cfgSec int, override *int) (time.Duration, bool) {
-	sec := cfgSec
+const (
+	persistentDefaultIdleTimeoutSec = 900
+	persistentIdleWarnAfter         = 5 * time.Minute
+)
+
+func resolveIdleTimeout(cfgSec int, resolvedEffort string, override *int) (idle time.Duration, disable bool, warnAfter time.Duration) {
 	if override != nil {
-		sec = *override
+		cfgSec = *override
+	} else if strings.EqualFold(resolvedEffort, "persistent") && cfgSec == config.DefaultConfig().IdleTimeoutSec {
+		return persistentDefaultIdleTimeoutSec * time.Second, false, persistentIdleWarnAfter
 	}
-	return time.Duration(sec) * time.Second, sec == 0
+	return time.Duration(cfgSec) * time.Second, cfgSec == 0, 0
 }
 
 func resolveCumulativeUsage(current, prev *protocol.TokenUsage, legacyBaseline bool) (delta, total *protocol.TokenUsage) {
@@ -1045,6 +1078,14 @@ func resolveCumulativeUsage(current, prev *protocol.TokenUsage, legacyBaseline b
 	return &d, &tot
 }
 
+func storeMaxInt64(dst *atomic.Int64, value int64) {
+	for old := dst.Load(); old < value; old = dst.Load() {
+		if dst.CompareAndSwap(old, value) {
+			return
+		}
+	}
+}
+
 func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec int, idleSec *int) {
 	launchSpec.WorkDir = task.WorktreePath
 	launchSpec.Model = disp.ResolvedModel
@@ -1063,7 +1104,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	if wallSec <= 0 {
 		wallSec = e.cfg.WallTimeoutSec
 	}
-	idleTimeout, disableIdleTimeout := resolveIdleTimeout(e.cfg.IdleTimeoutSec, idleSec)
+	idleTimeout, disableIdleTimeout, idleWarnAfter := resolveIdleTimeout(e.cfg.IdleTimeoutSec, disp.ResolvedEffort, idleSec)
 
 	go func() {
 		defer func() {
@@ -1086,6 +1127,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			LaunchSpec:         launchSpec,
 			WallTimeout:        time.Duration(wallSec) * time.Second,
 			IdleTimeout:        idleTimeout,
+			IdleWarnAfter:      idleWarnAfter,
 			DisableIdleTimeout: disableIdleTimeout,
 			OnStarted: func(pid, pgid int) {
 				ap.pgid = pgid
@@ -1098,7 +1140,9 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				_ = e.store.BindDispatchSession(context.Background(), disp.ID, task.ID, sessionID)
 			},
 			OnEvent: func(ev protocol.NormalizedEvent) {
-				ap.lastActivityAt.Store(ev.Timestamp)
+				if ev.Timestamp > 0 {
+					storeMaxInt64(&ap.lastActivityAt, ev.Timestamp)
+				}
 				if ev.Kind == protocol.EventToolCall && ev.ToolPhase != protocol.ToolPhaseCompleted && ev.Text != "" {
 					ap.mu.Lock()
 					ap.recentActions = append(ap.recentActions, ev.Text)
@@ -1198,6 +1242,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			res.ErrorMessage,
 			snap.HeadSHA,
 			snap.DirtyHash,
+			ap.lastActivityAt.Load(),
 		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "settle dispatch %s: %v\n", disp.ID, err)
@@ -1216,7 +1261,8 @@ func (e *Engine) Stop(ctx context.Context, req protocol.StopRequest) (protocol.S
 }
 
 func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (protocol.StopResponse, error) {
-	d, stopped, err := e.store.StopDispatch(ctx, dispatchID, reason)
+	ap, lastAct := e.activeForStop(dispatchID)
+	d, stopped, err := e.store.StopDispatch(ctx, dispatchID, reason, lastAct)
 	if errors.Is(err, store.ErrNotFound) {
 		return protocol.StopResponse{}, notFoundErr("dispatch", dispatchID)
 	}
@@ -1234,10 +1280,6 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 		}
 		return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
 	}
-
-	e.mu.Lock()
-	ap := e.active[d.ID]
-	e.mu.Unlock()
 
 	// The supervisor owns termination, including cancellation during startup.
 	confirmed := terminateDispatch(ap, d.PID, d.PGID)

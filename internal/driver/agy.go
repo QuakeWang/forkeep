@@ -164,12 +164,13 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		status, _ := res["status"].(string)
 		respText, _ := res["response"].(string)
 		if status != "SUCCESS" {
-			msg, fallback := agyResultError(res, status)
+			msg, fallback, terminal := agyResultError(res, status)
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventError,
 				Text:          msg,
 				ErrorFallback: fallback,
+				TerminalError: terminal,
 				Raw:           append([]byte(nil), line...),
 			})
 		} else if strings.TrimSpace(respText) != "" {
@@ -182,10 +183,11 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			})
 		} else if deniedErr := formatAgyDeniedActionsError(res["denied_actions"]); deniedErr != "" {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp: now,
-				Kind:      protocol.EventError,
-				Text:      deniedErr,
-				Raw:       append([]byte(nil), line...),
+				Timestamp:     now,
+				Kind:          protocol.EventError,
+				Text:          deniedErr,
+				TerminalError: true,
+				Raw:           append([]byte(nil), line...),
 			})
 		} else {
 			events = append(events, protocol.NormalizedEvent{
@@ -306,22 +308,26 @@ func extractAgyErrorText(root any) string {
 	return ""
 }
 
-func agyResultError(res map[string]any, status string) (string, bool) {
+func agyResultError(res map[string]any, status string) (msg string, fallback, terminal bool) {
+	deniedMsg := formatAgyDeniedActionsError(res["denied_actions"])
 	for _, key := range []string{"error", "message"} {
 		if msg := extractAgyErrorText(res[key]); msg != "" {
-			return msg, false
+			if deniedMsg != "" && !strings.HasPrefix(msg, protocol.AgyPermissionDeniedPrefix) {
+				msg = deniedMsg + ": " + msg
+			}
+			return msg, false, deniedMsg != ""
 		}
 	}
-	if msg := formatAgyDeniedActionsError(res["denied_actions"]); msg != "" {
-		return msg, false
+	if deniedMsg != "" {
+		return deniedMsg, false, true
 	}
 	if msg := extractAgyErrorText(res["response"]); msg != "" {
-		return msg, true
+		return msg, true, false
 	}
 	if status = strings.TrimSpace(status); status != "" {
-		return fmt.Sprintf("agy reported status %s", status), true
+		return fmt.Sprintf("agy reported status %s", status), true, false
 	}
-	return "agy reported an error", true
+	return "agy reported an error", true, false
 }
 
 func formatAgyDeniedActionsError(v any) string {
@@ -360,9 +366,9 @@ func formatAgyDeniedActionsError(v any) string {
 		labels = append(labels, label)
 	}
 	if len(labels) == 0 {
-		return "agy headless permission denied (unknown action)"
+		return protocol.AgyPermissionDeniedPrefix + " (unknown action)"
 	}
-	return fmt.Sprintf("agy headless permission denied: %s", strings.Join(labels, ", "))
+	return protocol.AgyPermissionDeniedPrefix + ": " + strings.Join(labels, ", ")
 }
 
 func modelIDCarriesEffort(modelID, effort string) bool {
