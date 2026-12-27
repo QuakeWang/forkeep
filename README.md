@@ -61,6 +61,7 @@ Use Go `1.22.2+` and put Go's binary directory (normally `$(go env GOPATH)/bin`)
 ```bash
 go install github.com/QuakeWang/forkeep/cmd/forkeep@main
 
+forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
 forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
 ```
@@ -114,12 +115,15 @@ Here's a trimmed result from `forkeep wait coder --json`.
   "ok": true,
   "result": {
     "all_settled": true,
+    "wait_reason": "all_settled",
     "dispatches": [
       {
         "task_name": "coder",
         "agent_id": "codex",
         "exec_status": "completed",
         "work_outcome": "done",
+        "effective_wall_timeout_sec": 2400,
+        "effective_idle_timeout_sec": 300,
         "branch_name": "forkeep/task_7b4648d4417d",
         "resume_command": "cd /Users/you/.forkeep/worktrees/... && codex resume 0195...",
         "report": {
@@ -132,6 +136,10 @@ Here's a trimmed result from `forkeep wait coder --json`.
   }
 }
 ```
+
+`wait_reason` explains why the wait returned. Workers may still be running after `budget_exhausted`. Check `failure_kind` and `retryable` before retrying a failed dispatch. For `effort_conflict`, use the exact model ID with one supported `--effort`.
+
+`ps --json` and `wait --json` report the timeouts applied to each dispatch. With `persistent` effort and the default 300-second idle setting, the daemon logs a `stall_warning` at 300 idle seconds and stops the worker at 900. Pass `--idle-timeout 300` to keep the shorter limit or `--idle-timeout 0` to disable idle checks.
 
 </details>
 
@@ -152,9 +160,17 @@ You'll need Git (`2.36+` for `--worktree new`) and at least one authenticated ag
 
 The default mode is `readonly`, which always uses the current workspace. Edit tasks default to `--mode edit --worktree new`. Each CLI enforces its own sandbox settings (`readonly`, `workspace_write`, `full_access`). Use only trusted commands with `--setup-cmd` because it runs locally via `sh -c`.
 
+For Codex, fresh `workspace_write` sessions use `--approve-for-me`. Resuming one uses `-c sandbox_mode="workspace-write" -c approval_policy="never"`. Fresh `readonly` sessions use `-s read-only -c approval_policy="never"`.
+
 ## Configuration and CLI reference
 
-`forkeep` stores local state in `~/.forkeep`. Set `FORKEEP_HOME` to change that directory or `FORKEEP_SOCK` to override the socket path. After upgrading `forkeep` or editing `config.json`, run `forkeep daemon restart && forkeep doctor`.
+`forkeep` stores local state in `~/.forkeep`. Set `FORKEEP_HOME` to change that directory or `FORKEEP_SOCK` to override the socket path.
+
+`forkeep doctor` and `forkeep daemon status` compare CLI and daemon versions. If `version_mismatch` is `true` or you edited `config.json`, let active dispatches finish, then run `forkeep daemon restart && forkeep doctor`.
+
+In `forkeep doctor --json`, `storage` counts dormant tasks, dispatches with reclaimable logs, and reclaimable bytes. At 20 dormant tasks or 50 MiB of reclaimable logs, `next_steps` suggests the corresponding cleanup preview.
+
+Configuration rejects unknown keys, out-of-range values, and `null` for numeric fields. Omit a key to use its default. `worktree_ttl_hours` accepts 1–87600 and `idle_timeout_sec` accepts 0 or 10–9223372036. See [configuration fields](docs/reference.md#configuration-fields) for all bounds.
 
 | Topic | What it covers |
 | --- | --- |

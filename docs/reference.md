@@ -1,5 +1,6 @@
 # Forkeep Reference: Operations and Configuration
 
+- [Versions and diagnostics](#versions-and-diagnostics)
 - [Task lifecycle and delegation](#task-lifecycle-and-delegation)
   - [Worktrees, naming, and edit guards](#worktrees-naming-and-edit-guards)
   - [Waiting, bounded reports, and takeover](#waiting-bounded-reports-and-takeover)
@@ -14,6 +15,20 @@
   - [Per-agent binaries and Codex MCP pruning](#per-agent-binaries-and-codex-mcp-pruning)
   - [Applying changes](#applying-changes)
 
+## Versions and diagnostics
+
+`forkeep version`, `forkeep --version`, and `forkeep -v` print the CLI version without contacting the daemon. Use `forkeep version --json` for `result.version`. A link-time `-X github.com/QuakeWang/forkeep/internal/version.Version=...` override takes precedence over the Go module version. Local development builds use `0.1.0-dev+<revision>` (up to 12 characters) with a `-dirty` suffix for local changes. Without a revision they fall back to `0.1.0`.
+
+`forkeep daemon status` checks the socket without starting the daemon. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
+
+`forkeep doctor --json` includes a read-only `result.storage` summary across repositories. It checks only the log files eligible for the default 24-hour [artifact cleanup](#recovery-and-cleanup), without walking worktrees or dependency directories.
+
+| Storage field | Meaning | Suggested preview in `next_steps` |
+| --- | --- | --- |
+| `dormant_tasks` | All dormant tasks, including edit tasks and isolated worktrees | At 20 or more, `forkeep close --older-than 24h --readonly-only --dry-run` previews a subset |
+| `reclaimable_artifact_dispatches` | Dispatches with eligible logs on closed tasks | Included in the log cleanup preview |
+| `reclaimable_artifact_bytes` | Combined size of those log files | At 50 MiB or more, `forkeep gc --artifacts --dry-run` |
+
 ## Task lifecycle and delegation
 
 Write a brief with the goal, editable scope, constraints, and verification steps to an absolute path. `send`, `retry`, `diff`, and `close` address a task by `task_id` or partner name; `wait` accepts dispatch IDs, task IDs, or partner names; `logs` and `stop` take a `dispatch_id`:
@@ -24,6 +39,8 @@ forkeep wait coder --json
 forkeep diff --task coder
 forkeep send --task coder --body-file /tmp/fix.md --json
 ```
+
+If the model name contains conflicting effort levels, or its effort conflicts with `--effort`, the command returns `effort_conflict`. Inspect `error.data.conflicting_efforts`, then use an exact model ID and one supported effort from `forkeep models --agent <id> --json`.
 
 ### Worktrees, naming, and edit guards
 
@@ -36,6 +53,8 @@ forkeep send --task coder --body-file /tmp/fix.md --json
 
 - `wait` accepts dispatch IDs, task IDs, or partner names (`forkeep wait coder reviewer --any --json`). Pass `--any` to return as soon as any dispatch settles while parallel workers keep running.
 - Its soft budget defaults to `180` seconds (pass `--budget-sec 600` for deep tasks). If `all_settled` is `false`, call `wait` again on only the remaining running IDs. Workers continue until completion, a manual `stop`, or their wall/idle timeout.
+- `wait --json` returns `wait_reason` as `all_settled` when all dispatches finish, `any_settled` when `--any` returns with some still running, or `budget_exhausted` when the wait budget expires first.
+- On execution failures, `wait --json` and `ps --json` include `failure_kind` and `retryable`. The kinds `start_failed`, `timed_out`, and `process_crashed` count toward the retry limit. For `safety_policy` or `permission_denied`, `retryable` is false. Review the prompt or permissions before trying again.
 - Check `exec_status` (process execution result) and `work_outcome` (worker's reported outcome) separately. Workers end their response with an `OUTCOME:` line:
   - `done`: requested implementation or verification is complete. This is also the default when `exec_status` is `completed` and the final message is non-empty but has no recognized `OUTCOME:` line.
   - `findings_reported`: read-only review or research finished and findings were returned.
@@ -83,13 +102,15 @@ forkeep daemon status
 - `stop` targets a dispatch's POSIX process group and exits non-zero if `confirmed` is `false`. Check `confirmed` before reusing the workspace, and wait for the last dispatch to settle before closing.
 - Closing is permanent. `--cleanup-worktree` refuses dirty worktrees and unmerged commits by default.
 - By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`). `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
-- Review `forkeep gc --dry-run` before running `gc`. Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.
+- Review `forkeep gc --dry-run` before running `gc`. Worktree age starts at the latest update to any task using the same physical worktree path, including `current` tasks and symlink aliases. Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.
 - `forkeep gc --artifacts [--older-than <dur>] [--dry-run]` removes `raw.stdout.log`, `raw.stderr.log`, and `events.ndjson` for terminal dispatches of `closed` tasks across all repositories (default `24h` since dispatch completion, independent of `worktree_ttl_hours`; use `0` or `0s`/`0m`/`0h`/`0d` for immediate cleanup).
 - Artifact cleanup preserves `final_message.md` and `prompt.txt`, but raw logs cannot be recovered once deleted (including truncated stderr pointers and dispatches without `final_message.md`, such as `>16 MiB` stdout events). Automation should inspect `result.items[].action` under `--json` even on exit `0`.
 
 ## Local state and configuration
 
 `FORKEEP_HOME` defaults to `~/.forkeep` and contains `config.json` (optional), `state.db`, `worktrees/`, and `dispatches/<dispatch_id>/` (prompt, stdout, stderr, normalized events, and archived `final_message.md`). Use `FORKEEP_SOCK` to override the Unix socket path. Worker nesting starts at depth `0`, and nested spawns read `FORKEEP_DEPTH` from the environment.
+
+Forkeep upgrades SQLite databases with `user_version = 0` to version 1 on open. It preserves existing service tiers and leaves unknown historical timeout values as SQL `NULL`. A newer database version requires a newer Forkeep binary.
 
 ### Default `config.json`
 
@@ -115,15 +136,17 @@ forkeep daemon status
 
 ### Configuration fields
 
+Omit fields to keep their defaults. Forkeep rejects unknown keys, trailing JSON, and numeric fields outside the inclusive bounds below. Numeric fields must be integers and cannot be `null`, including `worktree_ttl_hours` and `idle_timeout_sec`.
+
 | Field | Default | Description |
 | --- | --- | --- |
-| `max_depth` | `2` | Maximum allowed worker nesting depth (`FORKEEP_DEPTH`). |
-| `wall_timeout_sec` | `2400` | Awake time limit in seconds from worker launch to turn completion, followed by a separate 30-second teardown grace period. |
-| `idle_timeout_sec` | `300` | Maximum awake time without activity in seconds (`0` disables idle checks, minimum non-zero value is `10`). |
-| `default_wait_budget_sec` | `180` | Default soft wait budget for `forkeep wait`. |
-| `daemon_idle_shutdown_sec` | `1800` | Idle seconds before the background daemon shuts down automatically. |
-| `worktree_ttl_hours` | `24` | Expiration threshold in hours used by worktree `forkeep gc` (`1` to `87600`; `null` and values below `1` are rejected). |
-| `model_cache_ttl_sec` | `3600` | In-memory model cache lifetime in seconds. `--refresh` bypasses the cache to re-probe providers that support live model discovery. Claude returns static aliases. If a live refresh fails and cached models exist, `forkeep` returns them with `result.warnings`. |
+| `max_depth` | `2` | Maximum worker nesting depth (`FORKEEP_DEPTH`), 1–10. |
+| `wall_timeout_sec` | `2400` | 10–9223372036 awake seconds from launch to turn completion, followed by a separate 30-second teardown grace period. |
+| `idle_timeout_sec` | `300` | 10–9223372036 awake seconds without activity, or 0 to disable idle checks. |
+| `default_wait_budget_sec` | `180` | Soft budget for `forkeep wait`, 5–3600 seconds. |
+| `daemon_idle_shutdown_sec` | `1800` | 10–9223372036 idle seconds before automatic daemon shutdown, or 0 to disable it. |
+| `worktree_ttl_hours` | `24` | Worktree expiration threshold for `forkeep gc`, 1–87600 hours. |
+| `model_cache_ttl_sec` | `3600` | In-memory model cache lifetime, 1–9223372036 seconds. `--refresh` bypasses the cache to re-probe providers that support live model discovery. Claude returns static aliases. If a live refresh fails and cached models exist, `forkeep` returns them with `result.warnings`. |
 | `allow_full_access` | `false` | Gate for permitting `full_access` sandbox mode. |
 | `writable_dirs` | `[]` | Extra host build/cache directories granted write access under `workspace_write`. |
 | `agents.<id>.binary` | provider default | Command on `PATH`, absolute path, or `~/`-prefixed path for that provider CLI. |
@@ -141,9 +164,10 @@ Set `writable_dirs` to narrow build or cache directories (such as `~/.m2/reposit
 
 - Both timeouts use the monotonic clock on macOS and Linux. OS sleep does not count toward either timeout or reset the idle window.
 - `ps` and `wait` use Unix wall-clock timestamps for elapsed and idle time (`elapsed_sec`, `last_activity_age_sec` in `wait --json`), so the display may include OS sleep and miss watchdog idle resets from raw pipe reads that produce no normalized events.
-- Set `idle_timeout_sec` to `0` to disable idle timeouts, or to at least `10` seconds (default `300`). Override per dispatch with `--idle-timeout` on `spawn`, `send`, or `retry`.
+- `spawn`, `send`, and `retry` accept per-dispatch `--wall-timeout` and `--idle-timeout` values in seconds. An explicit `--idle-timeout` takes precedence over configuration. Both `--idle-timeout 0` and `idle_timeout_sec` set to `0` disable idle checks.
+- With `persistent` effort, an idle configuration of 300 seconds, and no `--idle-timeout`, the supervisor logs a `stall_warning` after 300 idle seconds and stops the worker after 900. It warns once per idle period. A different configured timeout or any explicit override, including `--idle-timeout 300`, bypasses both special defaults.
+- The supervisor logs the applied limits at launch. `ps --json` exposes `effective_wall_timeout_sec` and `effective_idle_timeout_sec` on each `latest_dispatch`, and `wait --json` includes them in `dispatches[]`. An idle value of `0` means disabled. Older records omit unknown limits.
 - `forkeep` pauses idle checks while tracked Codex or agy tool calls run and starts a fresh idle window when the last tool call finishes. Wall timeout and manual `stop` remain active.
-- **Upgrade note**: `idle_timeout_sec: 0` and `--idle-timeout 0` disable idle checks instead of falling back to `300` / inheriting config, and values between `1` and `9` (or negative values) are rejected.
 
 ### Per-agent binaries and Codex MCP pruning
 

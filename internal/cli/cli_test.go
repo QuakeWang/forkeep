@@ -272,17 +272,84 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-func TestPrintDoctorVersionDrift(t *testing.T) {
-	for daemonVersion, mismatch := range map[string]bool{"0.0.9": true, version.Current(): false, "": false} {
-		var out bytes.Buffer
-		c := command{stdout: &out}
-		c.printDoctor(protocol.DoctorResponse{DaemonVersion: daemonVersion})
-		if strings.Contains(out.String(), "Warning:") != mismatch || strings.Contains(out.String(), "forkeep daemon restart") != mismatch {
-			t.Errorf("daemon version %q: unexpected warning output: %s", daemonVersion, &out)
-		}
-		if mismatch && (!strings.Contains(out.String(), version.Current()) || !strings.Contains(out.String(), daemonVersion)) {
-			t.Errorf("missing versions: %s", &out)
-		}
+func TestVersionDiagnostics(t *testing.T) {
+	const restart = "forkeep daemon restart"
+	for _, daemonVersion := range []string{"0.0.9", version.Current(), ""} {
+		t.Run("daemon="+daemonVersion, func(t *testing.T) {
+			paths := cliTestPaths(t)
+			ln, err := net.Listen("unix", paths.SocketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"ok":true,"result":{"status":"ok","pid":42,"version":%q}}`, daemonVersion)
+			})
+			mux.HandleFunc("/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"ok":true,"result":{"daemon_running":true,"daemon_version":%q,
+					"storage":{"dormant_tasks":20,"reclaimable_artifact_dispatches":2,"reclaimable_artifact_bytes":52428800},
+					"next_steps":["Preview cleanup."]}}`, daemonVersion)
+			})
+			srv := &http.Server{Handler: mux}
+			go srv.Serve(ln)
+			defer srv.Close()
+
+			run := func(args ...string) string {
+				t.Helper()
+				var out, stderr bytes.Buffer
+				if code := Run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+					t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+				}
+				return out.String()
+			}
+			mismatch := daemonVersion == "0.0.9"
+			for _, args := range [][]string{{"doctor"}, {"daemon", "status"}} {
+				raw := run(append(args, "--json")...)
+				var env protocol.Envelope
+				var result struct {
+					protocol.DoctorResponse
+					Running bool                         `json:"running"`
+					Health  protocol.HealthCheckResponse `json:"health"`
+					Socket  string                       `json:"socket"`
+				}
+				if json.Unmarshal([]byte(raw), &env) != nil || !env.OK || json.Unmarshal(env.Result, &result) != nil ||
+					result.DaemonVersion != daemonVersion || result.CLIVersion != version.Current() || result.VersionMismatch != mismatch ||
+					strings.Contains(strings.Join(result.NextSteps, " "), restart) != mismatch {
+					t.Fatalf("%v: unexpected versions or next steps: %s", args, raw)
+				}
+				out := run(args...)
+				if !strings.Contains(out, "cli_version="+version.Current()) || !strings.Contains(out, "daemon_version="+daemonVersion) ||
+					!strings.Contains(out, fmt.Sprintf("version_mismatch=%t", mismatch)) || strings.Contains(out, "Warning:") != mismatch ||
+					strings.Contains(out, restart) != mismatch {
+					t.Errorf("%v: unexpected version output: %s", args, out)
+				}
+				if args[0] == "daemon" {
+					if !result.Running || result.Health.PID != 42 || result.Health.Version != daemonVersion || result.Socket != paths.SocketPath {
+						t.Errorf("missing status fields: %s", raw)
+					}
+				} else if s := result.Storage; s == nil || s.DormantTasks != 20 || s.ReclaimableArtifactDispatches != 2 || s.ReclaimableArtifactBytes != 50<<20 ||
+					len(result.NextSteps) == 0 || result.NextSteps[0] != "Preview cleanup." || !strings.Contains(out, "Preview cleanup.") ||
+					!strings.Contains(out, "dormant tasks=20") || !strings.Contains(out, "dispatches=2") || !strings.Contains(out, "50.0 MiB") {
+					t.Errorf("missing storage summary or daemon steps: %s\n%s", raw, out)
+				}
+			}
+		})
+	}
+}
+
+func TestDaemonStatusStopped(t *testing.T) {
+	paths := cliTestPaths(t)
+	var out, stderr bytes.Buffer
+	var env protocol.Envelope
+	var result struct {
+		Running bool   `json:"running"`
+		Socket  string `json:"socket"`
+		protocol.DoctorResponse
+	}
+	if code := Run([]string{"daemon", "status", "--json"}, &out, &stderr); code != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+		!env.OK || json.Unmarshal(env.Result, &result) != nil || result.Running || result.Socket != paths.SocketPath ||
+		result.CLIVersion != version.Current() || result.VersionMismatch || len(result.NextSteps) != 0 {
+		t.Fatalf("status: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
 	}
 }
 

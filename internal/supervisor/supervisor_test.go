@@ -174,6 +174,30 @@ func TestRunUsageAggregation(t *testing.T) {
 	}
 }
 
+func TestRunLogsEffectiveTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		wall, idle time.Duration
+		disabled   bool
+		want       string
+	}{
+		{0, 0, false, "wall_timeout_sec=2400 idle_timeout_sec=300"},
+		{40 * time.Minute, 15 * time.Minute, false, "wall_timeout_sec=2400 idle_timeout_sec=900"},
+		{10 * time.Minute, 5 * time.Minute, false, "wall_timeout_sec=600 idle_timeout_sec=300"},
+		{40 * time.Minute, 0, true, "wall_timeout_sec=2400 idle_timeout_sec=0"},
+	} {
+		var logs bytes.Buffer
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), LogWriter: &logs,
+			Driver:      stubTurnDriver{script: "exit 0"},
+			WallTimeout: tc.wall, IdleTimeout: tc.idle, DisableIdleTimeout: tc.disabled,
+		})
+		launch, _, _ := strings.Cut(logs.String(), "\n")
+		if res.ExecStatus != protocol.ExecCompleted || !strings.Contains(launch, "[supervisor] launch ") || !strings.Contains(launch, tc.want) {
+			t.Errorf("expected %q in launch log: %s", tc.want, &logs)
+		}
+	}
+}
+
 func TestRunLogsExitSummary(t *testing.T) {
 	const crashScript = `i=0
 	while [ "$i" -lt 11 ]; do

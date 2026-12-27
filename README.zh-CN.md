@@ -61,6 +61,7 @@ ensure Go's bin directory is on PATH, then run `forkeep doctor` and
 ```bash
 go install github.com/QuakeWang/forkeep/cmd/forkeep@main
 
+forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
 forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
 ```
@@ -114,12 +115,15 @@ forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to st
   "ok": true,
   "result": {
     "all_settled": true,
+    "wait_reason": "all_settled",
     "dispatches": [
       {
         "task_name": "coder",
         "agent_id": "codex",
         "exec_status": "completed",
         "work_outcome": "done",
+        "effective_wall_timeout_sec": 2400,
+        "effective_idle_timeout_sec": 300,
         "branch_name": "forkeep/task_7b4648d4417d",
         "resume_command": "cd /Users/you/.forkeep/worktrees/... && codex resume 0195...",
         "report": {
@@ -132,6 +136,10 @@ forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to st
   }
 }
 ```
+
+`wait_reason` 说明这次等待为何返回。如果结果是 `budget_exhausted`，工作进程仍可能在运行。遇到执行失败，先查看 `failure_kind` 和 `retryable`。遇到 `effort_conflict`，请使用准确的模型 ID，并只指定一个支持的 `--effort`。
+
+`ps --json` 和 `wait --json` 会显示每次派发实际生效的超时值。使用 `persistent` 且沿用默认的 300 秒空闲配置时，守护进程在空闲 300 秒后记录 `stall_warning`，到 900 秒才终止任务。显式传入 `--idle-timeout 300` 可保留 300 秒限制，传入 `0` 可禁用空闲检查。
 
 </details>
 
@@ -152,9 +160,17 @@ forkeep send --task coder --body-file /tmp/fix.md --json # add --interrupt to st
 
 默认模式是 `readonly`，只读任务始终在当前工作区运行。编辑任务默认使用 `--mode edit --worktree new`。各 CLI 自行执行沙箱策略（`readonly`、`workspace_write`、`full_access`）。`--setup-cmd` 会在本机通过 `sh -c` 执行，请只传入可信命令。
 
+Codex 新建 `workspace_write` 会话时使用 `--approve-for-me`，恢复该会话时使用 `-c sandbox_mode="workspace-write" -c approval_policy="never"`。新建 `readonly` 会话时使用 `-s read-only -c approval_policy="never"`。
+
 ## 配置和命令参考
 
-`forkeep` 默认把本地状态保存在 `~/.forkeep`。可以用 `FORKEEP_HOME` 更改存储目录，用 `FORKEEP_SOCK` 指定 socket 路径。升级 `forkeep` 或修改 `config.json` 后，运行 `forkeep daemon restart && forkeep doctor`。
+`forkeep` 默认把本地状态保存在 `~/.forkeep`。可以用 `FORKEEP_HOME` 更改存储目录，用 `FORKEEP_SOCK` 指定 socket 路径。
+
+`forkeep doctor` 和 `forkeep daemon status` 会比较 CLI 与守护进程的版本。若 `version_mismatch` 为 `true`，或你修改了 `config.json`，请等正在执行的任务结束，再运行 `forkeep daemon restart && forkeep doctor`。
+
+`forkeep doctor --json` 的 `storage` 汇总休眠任务数、日志可回收的派发次数和可回收字节数。休眠任务达到 20 个或可回收日志达到 50 MiB 时，`next_steps` 会给出相应的清理预览命令。
+
+配置文件会拒绝未知字段、越界数值和数值字段的 `null`。省略字段即可使用默认值。`worktree_ttl_hours` 的范围为 1–87600，`idle_timeout_sec` 可设为 0 或 10–9223372036。其他限制见[配置字段](docs/reference.md#configuration-fields)。
 
 | 主题（英文） | 内容 |
 | --- | --- |

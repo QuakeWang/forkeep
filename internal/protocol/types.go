@@ -229,6 +229,10 @@ type Dispatch struct {
 	LastActivityAt      int64         `json:"last_activity_at"`
 	StartedAt           int64         `json:"started_at"`
 	EndedAt             int64         `json:"ended_at,omitempty"`
+
+	// Older dispatches have unknown timeouts. An explicit idle timeout of zero disables it.
+	EffectiveWallTimeoutSec *int `json:"effective_wall_timeout_sec,omitempty"`
+	EffectiveIdleTimeoutSec *int `json:"effective_idle_timeout_sec,omitempty"`
 }
 
 type NormalizedEvent struct {
@@ -363,6 +367,9 @@ type WaitDispatchItem struct {
 	Retryable           *bool         `json:"retryable,omitempty"`
 	RecentActions       []string      `json:"recent_actions,omitempty"`
 	Report              *WorkerReport `json:"report,omitempty"`
+
+	EffectiveWallTimeoutSec *int `json:"effective_wall_timeout_sec,omitempty"`
+	EffectiveIdleTimeoutSec *int `json:"effective_idle_timeout_sec,omitempty"`
 }
 
 const (
@@ -504,15 +511,25 @@ type WritableDirReport struct {
 	Note   string `json:"note,omitempty"`
 }
 
+type DoctorStorageSummary struct {
+	DormantTasks                  int   `json:"dormant_tasks"`
+	ReclaimableArtifactDispatches int   `json:"reclaimable_artifact_dispatches"`
+	ReclaimableArtifactBytes      int64 `json:"reclaimable_artifact_bytes"`
+}
+
 type DoctorResponse struct {
-	DaemonRunning bool                `json:"daemon_running"`
-	DaemonPID     int                 `json:"daemon_pid,omitempty"`
-	DaemonVersion string              `json:"daemon_version,omitempty"`
-	DataDir       string              `json:"data_dir"`
-	DBPath        string              `json:"db_path"`
-	SocketPath    string              `json:"socket_path"`
-	Agents        []HealthReport      `json:"agents"`
-	WritableDirs  []WritableDirReport `json:"writable_dirs,omitempty"`
+	DaemonRunning   bool                  `json:"daemon_running"`
+	DaemonPID       int                   `json:"daemon_pid,omitempty"`
+	DaemonVersion   string                `json:"daemon_version,omitempty"`
+	CLIVersion      string                `json:"cli_version,omitempty"`
+	VersionMismatch bool                  `json:"version_mismatch"`
+	DataDir         string                `json:"data_dir"`
+	DBPath          string                `json:"db_path"`
+	SocketPath      string                `json:"socket_path"`
+	Storage         *DoctorStorageSummary `json:"storage,omitempty"`
+	Agents          []HealthReport        `json:"agents"`
+	WritableDirs    []WritableDirReport   `json:"writable_dirs,omitempty"`
+	NextSteps       []string              `json:"next_steps,omitempty"`
 }
 
 type GCRequest struct {

@@ -192,8 +192,17 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	if disableMCP {
 		disabledMCPCount = len(p.LaunchSpec.MCPPolicy.DisabledServers)
 	}
-	fmt.Fprintf(logW, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d\n",
-		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount)
+	wall, idle := p.WallTimeout, p.IdleTimeout
+	if wall <= 0 {
+		wall = 40 * time.Minute
+	}
+	if p.DisableIdleTimeout {
+		idle = 0
+	} else if idle <= 0 {
+		idle = 5 * time.Minute
+	}
+	fmt.Fprintf(logW, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d wall_timeout_sec=%d idle_timeout_sec=%d\n",
+		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount, wall/time.Second, idle/time.Second)
 	if err := cmd.Start(); err != nil {
 		closeWritePipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
@@ -350,18 +359,10 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	watchdogDone := make(chan struct{})
 	go func() {
 		defer close(watchdogDone)
-		wall := p.WallTimeout
-		if wall <= 0 {
-			wall = 40 * time.Minute
-		}
-		idle := p.IdleTimeout
-		if idle <= 0 {
-			idle = 5 * time.Minute
-		}
 		wallTimer := time.NewTimer(wall)
 		defer wallTimer.Stop()
 		var idleTickC <-chan time.Time
-		if !p.DisableIdleTimeout {
+		if idle > 0 {
 			checkEvery := min(2*time.Second, max(50*time.Millisecond, idle/4))
 			idleTick := time.NewTicker(checkEvery)
 			defer idleTick.Stop()

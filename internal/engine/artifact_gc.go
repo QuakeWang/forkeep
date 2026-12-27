@@ -47,15 +47,24 @@ func (e *Engine) GCArtifacts(ctx context.Context, req protocol.GCArtifactsReques
 
 	e.artifactGCMu.Lock()
 	defer e.artifactGCMu.Unlock()
+	var err error
+	resp.ReclaimedBytes, err = e.visitGCArtifacts(ctx, sec, req.DryRun, func(item protocol.GCArtifactItem) {
+		resp.Items = append(resp.Items, item)
+	})
+	return resp, err
+}
+
+// Doctor uses the same dry-run checks without retaining per-dispatch results.
+func (e *Engine) visitGCArtifacts(ctx context.Context, sec int64, dryRun bool, visit func(protocol.GCArtifactItem)) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return resp, err
+		return 0, err
 	}
 	rootDir, rootInfo, err := resolveDispatchesRoot(e.paths.DispatchesDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return resp, nil
+		return 0, nil
 	}
 	if err != nil {
-		return resp, err
+		return 0, err
 	}
 
 	var cutoff *int64
@@ -65,19 +74,20 @@ func (e *Engine) GCArtifacts(ctx context.Context, req protocol.GCArtifactsReques
 	}
 	candidates, err := e.store.ListGCArtifactCandidates(ctx, cutoff)
 	if err != nil {
-		return resp, err
+		return 0, err
 	}
+	var total int64
 	for _, c := range candidates {
-		item, include, reclaimed, err := e.gcArtifactCandidate(ctx, rootDir, rootInfo, c, req.DryRun)
+		item, include, reclaimed, err := e.gcArtifactCandidate(ctx, rootDir, rootInfo, c, dryRun)
 		if err != nil {
-			return resp, err
+			return total, err
 		}
 		if include {
-			resp.Items = append(resp.Items, item)
-			resp.ReclaimedBytes += reclaimed
+			visit(item)
+			total += reclaimed
 		}
 	}
-	return resp, nil
+	return total, nil
 }
 
 func (e *Engine) isDispatchLiveLocked(dispatchID string) bool {

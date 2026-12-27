@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,6 +61,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
 	resolved_model TEXT NOT NULL DEFAULT '',
 	resolved_effort TEXT NOT NULL DEFAULT '',
 	resolved_service_tier TEXT NOT NULL DEFAULT '',
+	effective_wall_timeout_sec INTEGER,
+	effective_idle_timeout_sec INTEGER,
 	sandbox_policy TEXT NOT NULL,
 	provider_session_id TEXT NOT NULL DEFAULT '',
 	pid INTEGER NOT NULL DEFAULT 0,
@@ -82,6 +87,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_repo_name ON tasks(repo_root, name) 
 
 func Open(dbPath string) (*Store, error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", dbPath)
+	// SQLite locates the WAL beside the physical database, even for symlinked files.
+	path, _, _ := strings.Cut(dbPath, "?")
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	// Closing a read-write connection can checkpoint an existing WAL, while a
+	// read-only connection can leave an empty WAL behind. Probe only pending WALs.
+	if _, err := os.Stat(path + "-wal"); err == nil {
+		probe, err := sql.Open("sqlite", dsn+"&mode=ro")
+		if err != nil {
+			return nil, err
+		}
+		_, err = schemaVersion(probe)
+		_ = probe.Close()
+		if err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -94,46 +119,62 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-func ensureSchema(db *sql.DB) error {
+func schemaVersion(db *sql.DB) (int, error) {
 	var userVersion int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
-		return err
+		return 0, err
 	}
 	if userVersion > currentSchemaVersion {
-		return fmt.Errorf("incompatible state database schema version %d (supported: %d); upgrade forkeep", userVersion, currentSchemaVersion)
+		return 0, fmt.Errorf("incompatible state database schema version %d (supported: %d); upgrade forkeep", userVersion, currentSchemaVersion)
+	}
+	return userVersion, nil
+}
+
+func ensureSchema(db *sql.DB) error {
+	userVersion, err := schemaVersion(db)
+	if err != nil {
+		return err
 	}
 	// WAL persists in the database header, so enable it only for supported schemas.
 	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
 		return err
 	}
-	if _, err := db.Exec(schemaSQL); err != nil {
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	if _, err := db.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(schemaSQL); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("SELECT repo_root, name FROM tasks LIMIT 0"); err != nil {
 		return fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
 	}
-	if err := migrateDispatchServiceTier(db); err != nil {
-		return fmt.Errorf("migrate dispatch service tier: %w", err)
+	// Legacy builds may already have a service tier. Unknown timeouts stay NULL.
+	for _, col := range []struct{ name, definition string }{
+		{"resolved_service_tier", "TEXT NOT NULL DEFAULT ''"},
+		{"effective_wall_timeout_sec", "INTEGER"},
+		{"effective_idle_timeout_sec", "INTEGER"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatches') WHERE name = ?)`, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE dispatches ADD COLUMN " + col.name + " " + col.definition); err != nil {
+				return fmt.Errorf("add dispatches.%s: %w", col.name, err)
+			}
+		}
+	}
+	if _, err := tx.Exec("SELECT resolved_service_tier, effective_wall_timeout_sec, effective_idle_timeout_sec FROM dispatches LIMIT 0"); err != nil {
+		return fmt.Errorf("verify dispatch columns: %w", err)
 	}
 	if userVersion < currentSchemaVersion {
-		_, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion))
-		return err
-	}
-	return nil
-}
-
-func migrateDispatchServiceTier(db *sql.DB) error {
-	var exists bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatches') WHERE name = 'resolved_service_tier')`).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		if _, err := db.Exec(`ALTER TABLE dispatches ADD COLUMN resolved_service_tier TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion)); err != nil {
 			return err
 		}
 	}
-	_, err := db.Exec("SELECT resolved_service_tier FROM dispatches LIMIT 0")
-	return err
+	return tx.Commit()
 }
 
 func (s *Store) Close() error {
@@ -156,7 +197,7 @@ const taskColumns = `id, name, repo_root, title, mode, placement, worktree_path,
 	status, active_dispatch_id, session_agent_id, provider_session_id, last_head_sha, last_dirty_hash, created_at, updated_at`
 const dispatchColumns = `id, task_id, seq_no, kind, depth, agent_id, resolved_model, resolved_effort, resolved_service_tier, sandbox_policy,
 	provider_session_id, pid, pgid, exec_status, work_outcome, delta_injected, artifact_dir, report_json, exit_code,
-	error_message, last_activity_at, started_at, ended_at`
+	error_message, last_activity_at, started_at, ended_at, effective_wall_timeout_sec, effective_idle_timeout_sec`
 
 type scanner interface{ Scan(...any) error }
 
@@ -176,7 +217,7 @@ func scanDispatch(row scanner) (protocol.Dispatch, error) {
 	var report string
 	err := row.Scan(&d.ID, &d.TaskID, &d.SeqNo, &d.Kind, &d.Depth, &d.AgentID, &d.ResolvedModel, &d.ResolvedEffort, &d.ResolvedServiceTier, &d.SandboxPolicy,
 		&d.ProviderSessionID, &d.PID, &d.PGID, &d.ExecStatus, &d.WorkOutcome, &d.DeltaInjected, &d.ArtifactDir, &report, &d.ExitCode,
-		&d.ErrorMessage, &d.LastActivityAt, &d.StartedAt, &d.EndedAt)
+		&d.ErrorMessage, &d.LastActivityAt, &d.StartedAt, &d.EndedAt, &d.EffectiveWallTimeoutSec, &d.EffectiveIdleTimeoutSec)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -351,10 +392,10 @@ func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string,
 }
 
 func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+	_, err := tx.ExecContext(ctx, "INSERT INTO dispatches("+dispatchColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
 		d.ID, d.TaskID, d.SeqNo, d.Kind, d.Depth, d.AgentID, d.ResolvedModel, d.ResolvedEffort, d.ResolvedServiceTier, d.SandboxPolicy,
 		d.ProviderSessionID, d.PID, d.PGID, d.ExecStatus, d.WorkOutcome, d.DeltaInjected, d.ArtifactDir, "", d.ExitCode,
-		d.ErrorMessage, d.LastActivityAt, d.StartedAt, d.EndedAt)
+		d.ErrorMessage, d.LastActivityAt, d.StartedAt, d.EndedAt, d.EffectiveWallTimeoutSec, d.EffectiveIdleTimeoutSec)
 	return err
 }
 
@@ -448,6 +489,12 @@ func (s *Store) ReleaseTaskDispatch(ctx context.Context, taskID, dispatchID stri
 
 func (s *Store) ListRunningTasks(ctx context.Context) ([]protocol.Task, error) {
 	return s.listTasks(ctx, "WHERE status = 'running'")
+}
+
+func (s *Store) CountDormantTasks(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status = 'dormant'").Scan(&count)
+	return count, err
 }
 
 type DormantFilter struct {
@@ -681,7 +728,53 @@ func (s *Store) ListTasksWithLatestDispatch(ctx context.Context, repoRoot string
 }
 
 func (s *Store) ListGCTargetTasks(ctx context.Context, olderThanUnix int64) ([]protocol.Task, error) {
-	return s.listTasks(ctx, "WHERE placement = 'new_worktree' AND status IN ('dormant', 'closed') AND updated_at <= ? ORDER BY updated_at ASC", olderThanUnix)
+	tasks, err := s.listTasks(ctx, "WHERE placement = 'new_worktree' AND status IN ('dormant', 'closed') AND updated_at <= ? ORDER BY updated_at ASC", olderThanUnix)
+	if err != nil || len(tasks) == 0 {
+		return tasks, err
+	}
+
+	// The maximum across aliases exceeds the cutoff if any spelling was used recently.
+	rows, err := s.db.QueryContext(ctx, "SELECT worktree_path FROM tasks WHERE worktree_path != '' GROUP BY worktree_path HAVING MAX(updated_at) > ?", olderThanUnix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return tasks, nil
+	}
+
+	// Resolve symlinks after releasing the store's single database connection.
+	recent := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if norm := gcWorktreePath(path); norm != "" {
+			recent[norm] = true
+		}
+	}
+	return slices.DeleteFunc(tasks, func(t protocol.Task) bool {
+		norm := gcWorktreePath(t.WorktreePath)
+		return norm != "" && recent[norm]
+	}), nil
+}
+
+func gcWorktreePath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	if canonical, err := workspace.CanonicalPath(path); err == nil {
+		return canonical
+	}
+	return filepath.Clean(path)
 }
 
 type GCArtifactCandidate struct {

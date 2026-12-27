@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
 	"github.com/QuakeWang/forkeep/internal/supervisor"
+	"github.com/QuakeWang/forkeep/internal/version"
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
@@ -196,6 +198,68 @@ func TestResolveIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestEffectiveDispatchTimeouts(t *testing.T) {
+	ctx := context.Background()
+	zero, override := 0, 300
+	for _, tc := range []struct {
+		name, effort string
+		configIdle   int
+		idle         *int
+		wall         int
+		wantWall     string
+		wantIdle     string
+	}{
+		{"default", "high", 300, nil, 0, "2400", "300"},
+		{"persistent", "persistent", 300, nil, 0, "2400", "900"},
+		{"override", "persistent", 300, &override, 600, "600", "300"},
+		{"disabled", "persistent", 300, &zero, 0, "2400", "0"},
+		{"disabled by config", "persistent", 0, nil, 0, "2400", "0"},
+		{"legacy", "", 300, nil, 0, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: "cat >/dev/null"})
+			eng.cfg.IdleTimeoutSec = tc.configIdle
+			id := "disp_task_legacy"
+			if tc.name == "legacy" {
+				seedDormantTask(t, eng, protocol.Task{ID: "task_legacy"})
+			} else {
+				sp, err := eng.Spawn(ctx, protocol.SpawnRequest{
+					Agent: "fake", Cwd: repo, SpecFile: brief, Effort: tc.effort,
+					WallTimeoutSec: tc.wall, IdleTimeoutSec: tc.idle,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id = sp.DispatchID
+			}
+			check := func(item any) {
+				t.Helper()
+				raw, err := json.Marshal(item)
+				var fields map[string]json.RawMessage
+				if err != nil || json.Unmarshal(raw, &fields) != nil ||
+					string(fields["effective_wall_timeout_sec"]) != tc.wantWall || string(fields["effective_idle_timeout_sec"]) != tc.wantIdle {
+					t.Fatalf("unexpected timeouts in %T: %s, %v", item, raw, err)
+				}
+			}
+			d, err := eng.store.GetDispatch(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(d)
+			w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{id}, BudgetSec: 5})
+			if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted {
+				t.Fatalf("wait: %+v, %v", w, err)
+			}
+			check(w.Dispatches[0])
+			ps, err := eng.PS(ctx, "", false, false, 0)
+			if err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].LatestDispatch == nil {
+				t.Fatalf("ps: %+v, %v", ps, err)
+			}
+			check(ps.Tasks[0].LatestDispatch)
+		})
+	}
+}
+
 func TestDispatchIdleTimeout(t *testing.T) {
 	const script = `echo '{"type":"session","id":"live"}'
 		if ! grep -q fast-seed; then sleep 2; fi
@@ -359,7 +423,7 @@ echo '{"type":"msg","text":"late event","ts":120}'`
 		}
 		logs, unsub := eng.SubscribeLogs(d.ID)
 		t.Cleanup(unsub)
-		eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10, nil)
+		eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10*time.Second, 5*time.Minute, false, 0)
 		// Wait for both events to reach OnEvent before taking the stop snapshot.
 		for range 2 {
 			select {
@@ -1359,7 +1423,7 @@ func TestCumulativeUsageMissingBaselineOnCrash(t *testing.T) {
 	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
 		t.Fatal(err)
 	}
-	eng.launchBackground(drv, task, d, driver.LaunchSpec{}, 5, nil)
+	eng.launchBackground(drv, task, d, driver.LaunchSpec{}, 5*time.Second, 5*time.Minute, false, 0)
 	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 5})
 	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCrashed {
 		t.Fatalf("wait: %+v, %v", w, err)
@@ -1823,6 +1887,73 @@ func TestRepoRootCancellationAndDeletedWorkspace(t *testing.T) {
 	}
 }
 
+func TestDoctorStorageSummary(t *testing.T) {
+	ctx := context.Background()
+	eng, _, _ := setupEngineTest(t)
+	eng.cfg.WorktreeTTLHours = 1
+	const threshold = 50 << 20
+	check := func(dormant, dispatches int, size int64) {
+		t.Helper()
+		resp := eng.Doctor(ctx)
+		want := protocol.DoctorStorageSummary{
+			DormantTasks: dormant, ReclaimableArtifactDispatches: dispatches, ReclaimableArtifactBytes: size,
+		}
+		if resp.DaemonVersion != version.Current() || resp.Storage == nil || *resp.Storage != want {
+			t.Fatalf("doctor version=%q storage=%+v, want %+v", resp.DaemonVersion, resp.Storage, want)
+		}
+		steps := strings.Join(resp.NextSteps, "\n")
+		if strings.Contains(steps, "forkeep close --older-than 24h --readonly-only --dry-run") != (dormant >= 20) ||
+			strings.Contains(steps, "forkeep gc --artifacts --dry-run") != (size >= threshold) {
+			t.Fatalf("unexpected next steps for %+v: %v", want, resp.NextSteps)
+		}
+	}
+	check(0, 0, 0)
+	for i := range 19 {
+		seedDormantTask(t, eng, protocol.Task{ID: fmt.Sprintf("task_%d", i)})
+	}
+	seed := func(id string, age time.Duration) string {
+		dir := filepath.Join(eng.paths.DispatchesDir, id)
+		seedArtifactDispatch(t, eng, id, dir, time.Now().Add(-age).Unix())
+		writeArtifact(t, dir, "raw.stdout.log", "abc")
+		return dir
+	}
+	seed("recent", 23*time.Hour)
+	seed("live", 25*time.Hour)
+	_, unsubscribe := eng.SubscribeLogs("live")
+	defer unsubscribe()
+	unsafe := seed("unsafe", 25*time.Hour)
+	if err := os.Symlink("raw.stdout.log", filepath.Join(unsafe, "raw.stderr.log")); err != nil {
+		t.Fatal(err)
+	}
+	dir := seed("old", 25*time.Hour)
+	writeArtifact(t, dir, "events.ndjson", "{}\n")
+	writeArtifact(t, dir, "final_message.md", "keep")
+	writeArtifact(t, dir, "prompt.txt", "keep")
+	writeArtifact(t, dir, "raw.stderr.log", "")
+	log := filepath.Join(dir, "raw.stderr.log")
+	if err := os.Truncate(log, threshold-7); err != nil {
+		t.Fatal(err)
+	}
+	check(19, 1, threshold-1)
+	if err := os.Truncate(log, threshold-6); err != nil {
+		t.Fatal(err)
+	}
+	check(19, 1, threshold)
+	seedDormantTask(t, eng, protocol.Task{ID: "task_last", Placement: protocol.PlacementNewWorktree, Mode: protocol.ModeEdit})
+	check(20, 1, threshold)
+	_, stop := eng.SubscribeLogs("old")
+	check(20, 0, 0)
+	stop()
+	seed("second", 25*time.Hour)
+	check(20, 2, threshold+3)
+	if dry := runArtifactGC(t, eng, protocol.GCArtifactsRequest{DryRun: true}); dry.ReclaimedBytes != threshold+3 {
+		t.Fatalf("artifact dry run disagrees with doctor: %+v", dry)
+	}
+	checkArtifact(t, dir, "raw.stdout.log", "abc")
+	checkArtifact(t, dir, "events.ndjson", "{}\n")
+	checkArtifact(t, dir, "final_message.md", "keep")
+}
+
 func TestWorktreeGCTTL(t *testing.T) {
 	ctx := context.Background()
 	eng, _, _ := setupEngineTest(t)
@@ -1849,6 +1980,21 @@ func setupWorktreeGC(t *testing.T, status protocol.TaskStatus) (*Engine, protoco
 		t.Fatal(err)
 	}
 	return eng, task
+}
+
+func TestWorktreeGCRespectsRecentCurrentTask(t *testing.T) {
+	ctx := context.Background()
+	eng, task := setupWorktreeGC(t, protocol.TaskDormant)
+	req := protocol.GCRequest{DryRun: true, MaxAgeHr: 1}
+	before, err := eng.GC(ctx, req)
+	if err != nil || len(before.Items) != 1 || before.Items[0].Action != "would_remove" {
+		t.Fatalf("initial targets: %+v, %v", before, err)
+	}
+	seedDormantTask(t, eng, protocol.Task{ID: "task_reuse", Placement: protocol.PlacementCurrent,
+		WorktreePath: task.WorktreePath + "/", UpdatedAt: time.Now().Unix()})
+	if after, err := eng.GC(ctx, req); err != nil || len(after.Items) != 0 {
+		t.Fatalf("recently reused worktree selected: %+v, %v", after, err)
+	}
 }
 
 func TestCloseTaskWorktreeBlocked(t *testing.T) {

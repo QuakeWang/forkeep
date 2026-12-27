@@ -1007,6 +1007,14 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	disp.TaskID = task.ID
 	disp.StartedAt = time.Now().Unix()
 	disp.LastActivityAt = disp.StartedAt
+	if wallSec <= 0 {
+		wallSec = e.cfg.WallTimeoutSec
+	}
+	wallTimeout := time.Duration(wallSec) * time.Second
+	idleTimeout, disableIdleTimeout, idleWarnAfter := resolveIdleTimeout(e.cfg.IdleTimeoutSec, disp.ResolvedEffort, idleSec)
+	effectiveIdleSec := int(idleTimeout / time.Second)
+	disp.EffectiveWallTimeoutSec = &wallSec
+	disp.EffectiveIdleTimeoutSec = &effectiveIdleSec
 	acquireLease := task.Mode == protocol.ModeEdit && !allowSharedEdit
 	if disp.Kind == protocol.DispatchInitial {
 		err = e.store.CreateTaskAndDispatch(ctx, task, disp, acquireLease)
@@ -1025,7 +1033,7 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
 	}
 	launchSpec.Prompt = supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
-	e.launchBackground(drv, task, disp, launchSpec, wallSec, idleSec)
+	e.launchBackground(drv, task, disp, launchSpec, wallTimeout, idleTimeout, disableIdleTimeout, idleWarnAfter)
 	return protocol.SpawnResponse{
 		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID,
 		ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort, ResolvedServiceTier: disp.ResolvedServiceTier,
@@ -1086,7 +1094,8 @@ func storeMaxInt64(dst *atomic.Int64, value int64) {
 	}
 }
 
-func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, wallSec int, idleSec *int) {
+func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec,
+	wallTimeout, idleTimeout time.Duration, disableIdleTimeout bool, idleWarnAfter time.Duration) {
 	launchSpec.WorkDir = task.WorktreePath
 	launchSpec.Model = disp.ResolvedModel
 	launchSpec.Effort = disp.ResolvedEffort
@@ -1100,11 +1109,6 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	e.mu.Lock()
 	e.active[disp.ID] = ap
 	e.mu.Unlock()
-
-	if wallSec <= 0 {
-		wallSec = e.cfg.WallTimeoutSec
-	}
-	idleTimeout, disableIdleTimeout, idleWarnAfter := resolveIdleTimeout(e.cfg.IdleTimeoutSec, disp.ResolvedEffort, idleSec)
 
 	go func() {
 		defer func() {
@@ -1125,7 +1129,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			WorkDir:            task.WorktreePath,
 			Driver:             drv,
 			LaunchSpec:         launchSpec,
-			WallTimeout:        time.Duration(wallSec) * time.Second,
+			WallTimeout:        wallTimeout,
 			IdleTimeout:        idleTimeout,
 			IdleWarnAfter:      idleWarnAfter,
 			DisableIdleTimeout: disableIdleTimeout,

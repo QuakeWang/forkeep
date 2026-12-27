@@ -227,6 +227,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			Retryable:           d.Retryable,
 			RecentActions:       recent,
 			Report:              d.Report,
+
+			EffectiveWallTimeoutSec: d.EffectiveWallTimeoutSec,
+			EffectiveIdleTimeoutSec: d.EffectiveIdleTimeoutSec,
 		})
 	}
 
@@ -479,7 +482,7 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 		status, note := config.InspectWritableDir(dir, e.paths)
 		dirs = append(dirs, protocol.WritableDirReport{Path: dir, Status: status, Note: note})
 	}
-	return protocol.DoctorResponse{
+	resp := protocol.DoctorResponse{
 		DaemonRunning: true,
 		DaemonPID:     os.Getpid(),
 		DaemonVersion: version.Current(),
@@ -489,6 +492,29 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 		Agents:        agents,
 		WritableDirs:  dirs,
 	}
+	dormant, err := e.store.CountDormantTasks(ctx)
+	if err != nil {
+		resp.NextSteps = []string{fmt.Sprintf("Cannot count dormant tasks (%v). Check the state database.", err)}
+		return resp
+	}
+	if dormant >= 20 {
+		resp.NextSteps = append(resp.NextSteps, "Preview dormant task cleanup with `forkeep close --older-than 24h --readonly-only --dry-run`.")
+	}
+	storage := &protocol.DoctorStorageSummary{DormantTasks: dormant}
+	storage.ReclaimableArtifactBytes, err = e.visitGCArtifacts(ctx, defaultArtifactOlderThanSec, true, func(item protocol.GCArtifactItem) {
+		if item.Action == "would_remove" {
+			storage.ReclaimableArtifactDispatches++
+		}
+	})
+	if err != nil {
+		resp.NextSteps = append(resp.NextSteps, fmt.Sprintf("Cannot inspect dispatch logs (%v). Check the dispatches directory.", err))
+		return resp
+	}
+	resp.Storage = storage
+	if storage.ReclaimableArtifactBytes >= 50<<20 {
+		resp.NextSteps = append(resp.NextSteps, "Preview log cleanup with `forkeep gc --artifacts --dry-run`.")
+	}
+	return resp
 }
 
 func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCResponse, error) {

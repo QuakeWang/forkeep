@@ -101,7 +101,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "install-skill":
 		return c.installSkill()
 	case "doctor":
-		return runRPC(c, nil, c.printDoctor)
+		return c.doctor()
 	case "ps":
 		return c.ps()
 	case "models":
@@ -205,9 +205,7 @@ func runRPCWithCapability[Resp any](c *command, req any, capability string, prin
 	var resp Resp
 	path := "/v1/" + c.Name()
 	var err error
-	if req == nil {
-		err = c.client.Get(context.Background(), path, &resp)
-	} else if capability != "" {
+	if capability != "" {
 		err = c.client.CallWithCapability(context.Background(), capability, path, req, &resp)
 	} else {
 		err = c.client.Call(context.Background(), path, req, &resp)
@@ -835,19 +833,51 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 	}
 }
 
-func (c *command) warnVersionMismatch(daemonVersion string) {
-	if cliVersion := version.Current(); daemonVersion != "" && daemonVersion != cliVersion {
-		fmt.Fprintf(c.stdout, "Warning: CLI version (%s) differs from daemon (%s). Run 'forkeep daemon restart'.\n", cliVersion, daemonVersion)
+func checkVersion(daemonVersion string) (cliVersion string, mismatch bool, nextSteps []string) {
+	cliVersion = version.Current()
+	if daemonVersion != "" && daemonVersion != cliVersion {
+		return cliVersion, true, []string{"Wait for active dispatches to finish, then run `forkeep daemon restart`."}
 	}
+	return cliVersion, false, nil
+}
+
+func (c *command) printVersions(daemonVersion, cliVersion string, mismatch bool) {
+	if daemonVersion == "" {
+		daemonVersion = "unknown"
+	}
+	if mismatch {
+		fmt.Fprint(c.stdout, "Warning: ")
+	}
+	fmt.Fprintf(c.stdout, "daemon_version=%s cli_version=%s version_mismatch=%t\n", daemonVersion, cliVersion, mismatch)
+}
+
+func (c *command) doctor() int {
+	if err := c.parseNoPositional(); err != nil {
+		return c.parseError(err)
+	}
+	var resp protocol.DoctorResponse
+	if err := c.client.Get(context.Background(), "/v1/doctor", &resp); err != nil {
+		return c.fail(err)
+	}
+	var steps []string
+	resp.CLIVersion, resp.VersionMismatch, steps = checkVersion(resp.DaemonVersion)
+	resp.NextSteps = append(resp.NextSteps, steps...)
+	if c.asJSON {
+		return c.success(resp)
+	}
+	c.printDoctor(resp)
+	return 0
 }
 
 func (c *command) printDoctor(resp protocol.DoctorResponse) {
 	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\n", resp.DaemonPID)
-	if resp.DaemonVersion != "" {
-		fmt.Fprintf(c.stdout, "Daemon version: %s\n", resp.DaemonVersion)
+	c.printVersions(resp.DaemonVersion, resp.CLIVersion, resp.VersionMismatch)
+	fmt.Fprintf(c.stdout, "DataDir: %s\nSocket: %s\n", resp.DataDir, resp.SocketPath)
+	if s := resp.Storage; s != nil {
+		fmt.Fprintf(c.stdout, "Storage: dormant tasks=%d, reclaimable logs=%s (dispatches=%d)\n",
+			s.DormantTasks, formatBytes(s.ReclaimableArtifactBytes), s.ReclaimableArtifactDispatches)
 	}
-	c.warnVersionMismatch(resp.DaemonVersion)
-	fmt.Fprintf(c.stdout, "DataDir: %s\nSocket: %s\n\nAgents:\n", resp.DataDir, resp.SocketPath)
+	fmt.Fprintln(c.stdout, "\nAgents:")
 	for _, a := range resp.Agents {
 		if a.Installed {
 			fmt.Fprintf(c.stdout, "  %-8s OK       %s (%s)", a.AgentID, a.Version, a.Binary)
@@ -871,6 +901,7 @@ func (c *command) printDoctor(resp protocol.DoctorResponse) {
 		}
 		fmt.Fprintln(c.stdout)
 	}
+	c.printNextSteps(resp.NextSteps)
 }
 
 func (c *command) printModels(resp protocol.ModelsResponse) {
@@ -931,7 +962,11 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 			fmt.Fprintf(c.stdout, "  resume: %s\n", d.ResumeCommand)
 		}
 	}
-	for _, step := range resp.NextSteps {
+	c.printNextSteps(resp.NextSteps)
+}
+
+func (c *command) printNextSteps(steps []string) {
+	for _, step := range steps {
 		fmt.Fprintf(c.stdout, "Next: %s\n", step)
 	}
 }
@@ -1026,14 +1061,24 @@ func (c *command) daemon(paths config.Paths) int {
 	case "status":
 		h, err := c.client.Health(ctx)
 		if err != nil {
-			return c.output(map[string]any{"running": false, "socket": paths.SocketPath}, "forkeepd: stopped (socket %s)\n", paths.SocketPath)
+			cliVersion := version.Current()
+			return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
+				"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
 		}
+		cliVersion, mismatch, steps := checkVersion(h.Version)
 		if c.asJSON {
-			return c.success(map[string]any{"running": true, "health": h, "socket": paths.SocketPath})
+			result := map[string]any{
+				"running": true, "health": h, "socket": paths.SocketPath,
+				"daemon_version": h.Version, "cli_version": cliVersion, "version_mismatch": mismatch,
+			}
+			if mismatch {
+				result["next_steps"] = steps
+			}
+			return c.success(result)
 		}
-		fmt.Fprintf(c.stdout, "forkeepd: running (pid=%d, version=%s, uptime=%ds, active=%d)\n",
-			h.PID, h.Version, h.UptimeSec, h.Active)
-		c.warnVersionMismatch(h.Version)
+		fmt.Fprintf(c.stdout, "forkeepd: running (pid=%d, uptime=%ds, active=%d)\n", h.PID, h.UptimeSec, h.Active)
+		c.printVersions(h.Version, cliVersion, mismatch)
+		c.printNextSteps(steps)
 		return 0
 	case "stop":
 		wasRunning, err := c.stopDaemon(ctx, paths, *force)

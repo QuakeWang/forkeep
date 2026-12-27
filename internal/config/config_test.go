@@ -71,6 +71,11 @@ func TestIdleTimeoutConfig(t *testing.T) {
 	if cfg, err := Load(p); err != nil || cfg.IdleTimeoutSec != 300 {
 		t.Fatalf("default idle timeout = %d, %v", cfg.IdleTimeoutSec, err)
 	}
+	for _, raw := range []string{`{"idle_timeout_sec": null}`, `{"IDLE_TIMEOUT_SEC": null}`} {
+		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != "idle_timeout_sec cannot be null" {
+			t.Errorf("%s: expected null idle timeout error, got %v", raw, err)
+		}
+	}
 	for raw, want := range map[string]int{`{}`: 300, `{"idle_timeout_sec":0}`: 0, `{"idle_timeout_sec":10}`: 10} {
 		if cfg, err := loadJSON(t, p, raw); err != nil || cfg.IdleTimeoutSec != want {
 			t.Errorf("%s: idle timeout = %d, %v, want %d", raw, cfg.IdleTimeoutSec, err, want)
