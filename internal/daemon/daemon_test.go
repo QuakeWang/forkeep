@@ -64,64 +64,6 @@ func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Cli
 	return nil, nil, nil
 }
 
-func TestSendRejectsServiceTierBeforeInterrupt(t *testing.T) {
-	ctx := context.Background()
-	dir, paths := testPaths(t, "sm-send-*")
-	binary := filepath.Join(dir, "codex")
-	brief := filepath.Join(dir, "brief.md")
-	script := `#!/bin/sh
-cat >/dev/null
-echo '{"type":"thread.started","thread_id":"s1"}'
-exec sleep 30
-`
-	cfg := fmt.Sprintf(`{"agents":{"codex":{"binary":%q,"disable_mcp":false}}}`, binary)
-	for path, contents := range map[string]string{binary: script, brief: "test", paths.ConfigPath: cfg} {
-		if err := os.WriteFile(path, []byte(contents), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cancel, client, done := startTestDaemon(t, paths)
-	defer func() {
-		if err := client.Shutdown(ctx, true); err != nil {
-			t.Errorf("shutdown: %v", err)
-			cancel()
-		}
-		if err := <-done; err != nil {
-			t.Errorf("daemon: %v", err)
-		}
-	}()
-	var sp protocol.SpawnResponse
-	if err := client.Call(ctx, "/v1/spawn", protocol.SpawnRequest{Agent: "codex", Cwd: dir, SpecFile: brief}, &sp); err != nil {
-		t.Fatal(err)
-	}
-	current := func() protocol.PSTaskSummary {
-		t.Helper()
-		var ps protocol.PSResponse
-		if err := client.Get(ctx, "/v1/ps", &ps); err != nil || len(ps.Tasks) != 1 {
-			t.Fatalf("ps: %+v, %v", ps, err)
-		}
-		return ps.Tasks[0]
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for current().Task.ProviderSessionID != "s1" {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the running session")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	req := map[string]any{"task_id": sp.TaskID, "body_file": brief, "interrupt": true, "service_tier": "fast"}
-	var body *protocol.ErrorBody
-	if err := client.Call(ctx, "/v1/send", req, nil); !errors.As(err, &body) || body.Code != "unsupported_service_tier" {
-		t.Errorf("expected unsupported_service_tier, got %v", err)
-	}
-	got := current()
-	if got.Task.Status != protocol.TaskRunning || got.Task.ActiveDispatchID != sp.DispatchID || got.LatestDispatch == nil ||
-		got.LatestDispatch.ID != sp.DispatchID || got.LatestDispatch.ExecStatus != protocol.ExecRunning || got.LatestDispatch.SeqNo != 1 {
-		t.Fatalf("send changed the running dispatch: %+v, %+v", got.Task, got.LatestDispatch)
-	}
-}
-
 func TestCloseBulkRPC(t *testing.T) {
 	ctx := context.Background()
 	_, paths := testPaths(t, "sm-close-*")

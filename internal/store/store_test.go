@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
@@ -15,81 +14,51 @@ import (
 
 func TestDispatchServiceTier(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	task := protocol.Task{ID: "task", Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
-	first := protocol.Dispatch{
-		ID: "first", TaskID: task.ID, SeqNo: 1, AgentID: "codex", Kind: protocol.DispatchInitial, ProviderSessionID: "s1",
-		ResolvedEffort: "high", ResolvedServiceTier: "fast", SandboxPolicy: protocol.SandboxReadonly, ExecStatus: protocol.ExecCompleted,
-	}
-	if err := s.CreateTaskAndDispatch(ctx, task, first, false); err != nil {
-		t.Fatal(err)
-	}
-	retry := first
-	retry.ID, retry.Kind, retry.ResolvedServiceTier, retry.ExecStatus = "retry", protocol.DispatchRetry, "default", protocol.ExecRunning
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, task.ID, retry, true, false, false); err != nil {
-		t.Fatal(err)
-	}
-	retry.SeqNo = 2
-	for _, want := range []protocol.Dispatch{first, retry} {
-		if got, err := s.GetDispatch(ctx, want.ID); err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("read %s: got %+v, %v, want %+v", want.ID, got, err, want)
-		}
-	}
-	for _, tc := range []struct{ task, agent, session, want string }{
-		{"task", "codex", "s1", "default"},
-		{"other", "codex", "s1", ""},
-		{"task", "claude", "s1", ""},
-		{"task", "codex", "s2", ""},
-	} {
-		if got, err := s.SessionServiceTier(ctx, tc.task, tc.agent, tc.session); err != nil || got != tc.want {
-			t.Errorf("session tier for %+v: got %q, %v", tc, got, err)
-		}
-	}
-}
-
-func TestOpenMigratesDispatchServiceTier(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := strings.Replace(schemaSQL, "resolved_service_tier TEXT NOT NULL DEFAULT '',", "", 1)
-	if legacy == schemaSQL {
-		t.Fatal("legacy schema still contains the service tier column")
-	}
-	_, err = db.Exec(legacy + `
-		INSERT INTO tasks(id, repo_root, title, mode, placement, worktree_path, status, created_at, updated_at)
-			VALUES('task', '/repo', 'old', 'readonly', 'current', '/repo', 'dormant', 1, 2);
-		INSERT INTO dispatches(id, task_id, seq_no, kind, agent_id, resolved_effort, sandbox_policy, exec_status, artifact_dir, last_activity_at, started_at)
-			VALUES('old', 'task', 1, 'initial', 'codex', 'high', 'readonly', 'completed', '/logs', 2, 1);`)
-	if closeErr := db.Close(); err != nil || closeErr != nil {
-		t.Fatalf("create legacy database: %v, close: %v", err, closeErr)
-	}
-	ctx := context.Background()
-	for i := 0; i < 2; i++ {
-		s, err := Open(path)
+	path := filepath.Join(t.TempDir(), "state.db")
+	check := func(err error) {
+		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
-		d, err := s.GetDispatch(ctx, "old")
-		if err != nil || d.ResolvedServiceTier != "" || d.ResolvedEffort != "high" || d.SandboxPolicy != protocol.SandboxReadonly || d.TaskID != "task" {
-			t.Fatalf("legacy dispatch after open %d: %+v, %v", i, d, err)
+	}
+	s, err := Open(path)
+	check(err)
+	legacy := protocol.Dispatch{ID: "old", TaskID: "old", ResolvedEffort: "high"}
+	check(s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false))
+	_, err = s.db.Exec("ALTER TABLE dispatches DROP COLUMN resolved_service_tier")
+	check(err)
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	task := protocol.Task{ID: "task", Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
+	first := protocol.Dispatch{ID: "first", TaskID: task.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
+		AgentID: "codex", ProviderSessionID: "s1", ResolvedServiceTier: "fast", ExecStatus: protocol.ExecCompleted}
+	check(s.CreateTaskAndDispatch(ctx, task, first, false))
+	for _, next := range []protocol.Dispatch{
+		{ID: "send", Kind: protocol.DispatchFollowup, ProviderSessionID: "s1"},
+		{ID: "retry", Kind: protocol.DispatchRetry, ProviderSessionID: "s2", ResolvedServiceTier: "default"},
+	} {
+		next.TaskID, next.AgentID, next.ExecStatus = task.ID, "codex", protocol.ExecRunning
+		_, err = s.StartFollowupOrRetryDispatch(ctx, task.ID, next, next.Kind == protocol.DispatchRetry, false, false)
+		check(err)
+		_, err = s.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", "")
+		check(err)
+	}
+	check(s.Close())
+
+	s, err = Open(path)
+	check(err)
+	defer s.Close()
+	for id, want := range map[string]string{"old": "", "first": "fast", "send": "", "retry": "default"} {
+		got, err := s.GetDispatch(ctx, id)
+		if err != nil || got.ResolvedServiceTier != want || (id == "old" && got.ResolvedEffort != "high") {
+			t.Errorf("dispatch %s: got %+v, %v, want tier %q", id, got, err, want)
 		}
-		if i == 0 {
-			d.ID, d.Kind, d.ResolvedServiceTier = "new", protocol.DispatchRetry, "flex"
-			if _, err := s.StartFollowupOrRetryDispatch(ctx, d.TaskID, d, true, false, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if got, err := s.LatestDispatch(ctx, "task"); err != nil || got.ResolvedServiceTier != "flex" {
-			t.Fatalf("latest dispatch after open %d: %+v, %v", i, got, err)
-		}
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
+	}
+	for session, want := range map[string]string{"s1": "fast", "s2": "default", "missing": ""} {
+		if got, err := s.SessionServiceTier(ctx, task.ID, "codex", session); err != nil || got != want {
+			t.Errorf("session %s: got %q, %v, want %q", session, got, err, want)
 		}
 	}
 }

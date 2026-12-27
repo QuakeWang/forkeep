@@ -689,7 +689,7 @@ func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req prot
 
 func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.SpawnResponse, error) {
 	return e.continueTask(ctx, protocol.DispatchFollowup, protocol.RetryRequest{
-		TaskID: req.TaskID, SpecFile: req.BodyFile, Cwd: req.Cwd, Model: req.Model, Effort: req.Effort, ServiceTier: req.ServiceTier,
+		TaskID: req.TaskID, SpecFile: req.BodyFile, Cwd: req.Cwd, Model: req.Model, Effort: req.Effort,
 		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
 	}, req.Interrupt, req.PromoteEdit, req.AllowSharedEdit, nil)
 }
@@ -716,19 +716,6 @@ func (e *Engine) continuationPolicy(mode protocol.TaskMode, sandbox protocol.San
 	}
 	resolved, err := e.resolveSandbox(mode, sandbox)
 	return mode, resolved, err
-}
-
-func (e *Engine) inheritedServiceTier(ctx context.Context, agent string, prev protocol.Dispatch) (string, error) {
-	if !strings.EqualFold(strings.TrimSpace(agent), prev.AgentID) {
-		return "", nil
-	}
-	if prev.ResolvedServiceTier != "" {
-		return prev.ResolvedServiceTier, nil
-	}
-	if prev.Kind == protocol.DispatchFollowup && prev.ProviderSessionID != "" {
-		return e.store.SessionServiceTier(ctx, prev.TaskID, prev.AgentID, prev.ProviderSessionID)
-	}
-	return "", nil
 }
 
 func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
@@ -766,11 +753,6 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if agent == "" {
 		agent = task.SessionAgentID
 	}
-	if kind == protocol.DispatchFollowup {
-		if err := validateFollowupServiceTier(agent, req.ServiceTier); err != nil {
-			return protocol.SpawnResponse{}, err
-		}
-	}
 	model, effort := req.Model, req.Effort
 	prev, err := e.store.LatestDispatch(ctx, task.ID)
 	if err != nil {
@@ -785,14 +767,15 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		}
 	}
 	serviceTier := req.ServiceTier
-	if kind == protocol.DispatchRetry && strings.TrimSpace(serviceTier) == "" {
-		serviceTier, err = e.inheritedServiceTier(ctx, agent, prev)
-		if err != nil {
-			return protocol.SpawnResponse{}, err
+	if sameAgent && kind == protocol.DispatchRetry && strings.TrimSpace(serviceTier) == "" {
+		serviceTier = prev.ResolvedServiceTier
+		if serviceTier == "" && prev.Kind == protocol.DispatchFollowup && prev.ProviderSessionID != "" {
+			serviceTier, err = e.store.SessionServiceTier(ctx, prev.TaskID, prev.AgentID, prev.ProviderSessionID)
+			if err != nil {
+				return protocol.SpawnResponse{}, err
+			}
 		}
 	}
-	preparedKind := kind
-	expectedPrevID := prev.ID
 	expectedActiveID := task.ActiveDispatchID
 	expectedSessionID := task.ProviderSessionID
 	// Resolve binary & model outside lifecycle.Lock so network catalog probes never block other operations.
@@ -841,14 +824,6 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		kind, err = resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
 		if err != nil {
 			return protocol.SpawnResponse{}, err
-		}
-	}
-	if kind == protocol.DispatchRetry && (preparedKind != protocol.DispatchRetry ||
-		(strings.TrimSpace(req.ServiceTier) == "" && previous.ID != expectedPrevID)) {
-		return protocol.SpawnResponse{}, &protocol.ErrorBody{
-			Code:      "dispatch_changed",
-			Message:   fmt.Sprintf("Task %s changed during launch preparation. Refusing a stale retry.", task.ID),
-			NextSteps: []string{fmt.Sprintf("Inspect task %s with `forkeep ps --json` before retrying the request.", task.ID)},
 		}
 	}
 	if kind == protocol.DispatchRetry && !req.Force {

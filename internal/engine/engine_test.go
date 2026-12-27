@@ -427,257 +427,93 @@ func TestWaitTeardownTimeoutHint(t *testing.T) {
 	}
 }
 
-func checkServiceTierDispatch(t *testing.T, eng *Engine, sp protocol.SpawnResponse, err error, kind protocol.DispatchKind, tier string) {
-	t.Helper()
-	if err != nil || sp.ResolvedServiceTier != tier {
-		t.Fatalf("expected %s tier %q: %+v, %v", kind, tier, sp, err)
-	}
-	ctx := context.Background()
-	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
-	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].ResolvedServiceTier != tier {
-		t.Fatalf("wait for %s tier %q: %+v, %v", kind, tier, w, err)
-	}
-	d, err := eng.store.GetDispatch(ctx, sp.DispatchID)
-	if err != nil || d.Kind != kind || d.ResolvedServiceTier != tier {
-		t.Fatalf("stored %s tier %q: %+v, %v", kind, tier, d, err)
-	}
-}
-
 func TestServiceTierLifecycle(t *testing.T) {
 	ctx := context.Background()
-	script := `cat >/dev/null; echo '{"type":"session","id":"s1"}'; echo '{"type":"msg","text":"ok"}'`
-	var prepared driver.LaunchSpec
-	built := make(chan driver.LaunchSpec, 1)
-	codex := preparingDriver{fakeDriver: fakeDriver{id: "codex", script: script}, built: built}
-	codex.prepare = func(spec driver.LaunchSpec) error {
-		prepared = spec
-		return nil
+	codex := preparingDriver{
+		fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo "$FAKE_CODEX_SESSION_EVENT"`},
+		prepare:    func(driver.LaunchSpec) error { return nil },
+		built:      make(chan driver.LaunchSpec, 1),
 	}
-	claude := preparingDriver{fakeDriver: fakeDriver{id: "claude", script: script}, prepare: codex.prepare, built: built}
-	eng, repo, brief := setupEngineTest(t, codex, claude)
-	check := func(sp protocol.SpawnResponse, err error, kind protocol.DispatchKind, tier, resume string) {
+	eng, repo, brief := setupEngineTest(t, codex, fakeDriver{id: "claude", script: "cat >/dev/null"})
+	check := func(sp protocol.SpawnResponse, err error, kind protocol.DispatchKind, tier string) {
 		t.Helper()
-		checkServiceTierDispatch(t, eng, sp, err, kind, tier)
-		cmd := <-built
-		if prepared.ServiceTier != tier || cmd.ServiceTier != tier || prepared.ResumeSessionID != resume || cmd.ResumeSessionID != resume {
-			t.Fatalf("expected tier %q resume %q, prepared %+v, built %+v", tier, resume, prepared, cmd)
+		if err != nil || sp.ResolvedServiceTier != tier {
+			t.Fatalf("expected %s tier %q: %+v, %v", kind, tier, sp, err)
 		}
-		if resume != "" {
-			command, err := (driver.CodexDriver{}).BuildCommand(cmd)
-			if err != nil || slices.Contains(command.Args, "--service-tier") {
-				t.Fatalf("Codex resume arguments: %q, %v", command.Args, err)
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 ||
+			w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].ResolvedServiceTier != tier {
+			t.Fatalf("wait for %s tier %q: %+v, %v", kind, tier, w, err)
+		}
+		d, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+		if err != nil || d.Kind != kind || d.ResolvedServiceTier != tier {
+			t.Fatalf("stored %s tier %q: %+v, %v", kind, tier, d, err)
+		}
+		if sp.AgentID == "codex" {
+			spec := <-codex.built
+			cmd, err := (driver.CodexDriver{}).BuildCommand(spec)
+			if err != nil || spec.ServiceTier != tier || slices.Contains(cmd.Args, "--service-tier") != (tier != "") ||
+				slices.Contains(cmd.Args, "resume") != (kind == protocol.DispatchFollowup) {
+				t.Fatalf("unexpected %s launch: %q, %v", kind, cmd.Args, err)
 			}
 		}
 	}
-	req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, ServiceTier: " FAST "}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", `{"type":"session","id":"s1"}`)
+	for _, tier := range []string{"fast", "default"} {
+		req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: tier, ServiceTier: tier}
+		sp, err := eng.Spawn(ctx, req)
+		check(sp, err, protocol.DispatchInitial, tier)
+		req.Reuse = true
+		if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+			t.Fatalf("reuse of bound session with tier %q: %v", tier, err)
+		}
+		sent, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
+		check(sent, err, protocol.DispatchFollowup, "")
+		rt, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
+		check(rt, err, protocol.DispatchRetry, tier)
+	}
+
+	t.Setenv("FAKE_CODEX_SESSION_EVENT", "")
+	req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: "coder",
+		ServiceTier: "fast", Model: "test-model", Effort: "low"}
 	sp, err := eng.Spawn(ctx, req)
-	check(sp, err, protocol.DispatchInitial, "fast", "")
-	sent, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
-	check(sent, err, protocol.DispatchFollowup, "", "s1")
-	retry := protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: "Codex", Model: "test-model", Effort: "low"}
+	check(sp, err, protocol.DispatchInitial, "fast")
+	retry := protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: " Codex "}
 	rt, err := eng.Retry(ctx, retry)
-	check(rt, err, protocol.DispatchRetry, "fast", "")
-	retry.ServiceTier = "default"
-	rt, err = eng.Retry(ctx, retry)
-	check(rt, err, protocol.DispatchRetry, "default", "")
-	rt, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: " Codex "})
-	check(rt, err, protocol.DispatchRetry, "default", "")
+	check(rt, err, protocol.DispatchRetry, "fast")
 	if rt.ResolvedModel != "test-model" || rt.ResolvedEffort != "low" {
 		t.Fatalf("same-agent retry lost model or effort: %+v", rt)
 	}
+	retry.ServiceTier = "default"
+	rt, err = eng.Retry(ctx, retry)
+	check(rt, err, protocol.DispatchRetry, "default")
+	req.Reuse, req.ServiceTier = true, "flex"
+	rt, err = eng.Spawn(ctx, req)
+	check(rt, err, protocol.DispatchRetry, "flex")
+	if !rt.Reused || rt.TaskID != sp.TaskID {
+		t.Fatalf("expected reuse of %s, got %+v", sp.TaskID, rt)
+	}
 	rt, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, Agent: "claude"})
-	check(rt, err, protocol.DispatchRetry, "", "")
+	check(rt, err, protocol.DispatchRetry, "")
 	if rt.AgentID != "claude" {
 		t.Fatalf("retry did not switch agent: %+v", rt)
-	}
-
-	req.Name, req.ServiceTier = "coder", "default"
-	sp, err = eng.Spawn(ctx, req)
-	check(sp, err, protocol.DispatchInitial, "default", "")
-	req.Reuse = true
-	prepared = driver.LaunchSpec{}
-	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") || prepared.WorkDir != "" {
-		t.Fatalf("reuse must reject even an unchanged explicit tier before preparation: %+v, %v", prepared, err)
-	}
-	sent, err = eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
-	check(sent, err, protocol.DispatchFollowup, "", "s1")
-	rt, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
-	check(rt, err, protocol.DispatchRetry, "default", "")
-	req.ServiceTier = ""
-	reused, err := eng.Spawn(ctx, req)
-	check(reused, err, protocol.DispatchFollowup, "", "s1")
-}
-
-func TestServiceTierConcurrentRetry(t *testing.T) {
-	for _, tc := range []struct{ name, tier, resume string }{
-		{"retry", "fast", ""},
-		{"reuse", "", "s1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			ready := make(chan driver.LaunchSpec, 1)
-			release := make(chan struct{})
-			drv := preparingDriver{
-				fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo '{"type":"msg","text":"ok"}'`},
-				prepare: func(spec driver.LaunchSpec) error {
-					if spec.ServiceTier == "default" {
-						return nil
-					}
-					ready <- spec
-					select {
-					case <-release:
-						return nil
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				},
-			}
-			eng, repo, brief := setupEngineTest(t, drv)
-			task := protocol.Task{ID: "task_1", Name: "coder", RepoRoot: repo, WorktreePath: repo, Mode: protocol.ModeReadonly,
-				Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
-			prev := protocol.Dispatch{ID: "disp_1", TaskID: task.ID, SeqNo: 1, Kind: protocol.DispatchInitial, AgentID: "codex",
-				ProviderSessionID: "s1", ResolvedServiceTier: "fast", SandboxPolicy: protocol.SandboxReadonly, ExecStatus: protocol.ExecCompleted}
-			if err := eng.store.CreateTaskAndDispatch(ctx, task, prev, false); err != nil {
-				t.Fatal(err)
-			}
-
-			attempt := func() (protocol.SpawnResponse, error) {
-				if tc.name == "reuse" {
-					return eng.Spawn(ctx, protocol.SpawnRequest{Name: task.Name, Reuse: true, Cwd: repo, SpecFile: brief})
-				}
-				return eng.Retry(ctx, protocol.RetryRequest{TaskID: task.ID, SpecFile: brief})
-			}
-			done := make(chan error, 1)
-			go func() {
-				_, err := attempt()
-				done <- err
-			}()
-			select {
-			case spec := <-ready:
-				if spec.ServiceTier != tc.tier || spec.ResumeSessionID != tc.resume {
-					t.Fatalf("unexpected preparation: %+v", spec)
-				}
-			case err := <-done:
-				t.Fatalf("returned before launch preparation: %v", err)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-
-			// The competing retry finishes without binding a new provider session.
-			rt, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: task.ID, SpecFile: brief, ServiceTier: "default"})
-			checkServiceTierDispatch(t, eng, rt, err, protocol.DispatchRetry, "default")
-			close(release)
-			err = <-done
-			body, ok := err.(*protocol.ErrorBody)
-			if !ok || body.Code != "dispatch_changed" || body.Message == "" || len(body.NextSteps) == 0 {
-				t.Errorf("expected dispatch_changed, got %v", err)
-			}
-			latest, err := eng.store.LatestDispatch(ctx, task.ID)
-			if err != nil || latest.ID != rt.DispatchID || latest.SeqNo != 2 || latest.ResolvedServiceTier != "default" {
-				t.Fatalf("stale request changed the latest dispatch: %+v, %v", latest, err)
-			}
-			fresh, err := attempt()
-			checkServiceTierDispatch(t, eng, fresh, err, protocol.DispatchRetry, "default")
-		})
 	}
 }
 
 func TestServiceTierRejectedBeforeWorktreeCreation(t *testing.T) {
+	ctx := context.Background()
 	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "claude"}, fakeDriver{id: "codex"})
-	for _, tc := range []struct{ agent, tier, code string }{
-		{"claude", "fast", "unsupported_service_tier"},
-		{"codex", "unknown", "invalid_service_tier"},
-	} {
-		_, err := eng.Spawn(context.Background(), protocol.SpawnRequest{
-			Agent: tc.agent, ServiceTier: tc.tier, Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "exit 1",
-		})
-		if !isErrorCode(err, tc.code) {
-			t.Errorf("%s: expected %s before setup, got %v", tc.agent, tc.code, err)
-		}
+	req := protocol.SpawnRequest{Agent: "claude", ServiceTier: "fast", Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "exit 1"}
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
+		t.Fatalf("non-Codex tier: %v", err)
+	}
+	req.Agent, req.ServiceTier = "codex", "unknown"
+	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "invalid_service_tier") {
+		t.Fatalf("unknown tier: %v", err)
 	}
 	if entries, err := os.ReadDir(eng.paths.WorktreesDir); err != nil || len(entries) != 0 {
 		t.Fatalf("unexpected worktrees: %v, %v", entries, err)
-	}
-}
-
-func TestServiceTierReuseRechecksSession(t *testing.T) {
-	ctx := context.Background()
-	var duringPrepare func(driver.LaunchSpec)
-	drv := preparingDriver{
-		fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo '{"type":"msg","text":"ok"}'`},
-		prepare: func(spec driver.LaunchSpec) error {
-			if duringPrepare != nil {
-				duringPrepare(spec)
-			}
-			return nil
-		},
-		built: make(chan driver.LaunchSpec, 1),
-	}
-	eng, repo, brief := setupEngineTest(t, drv)
-	for _, tc := range []struct {
-		tier, prepared string
-		running        bool
-	}{
-		{"default", "default", false},
-		{"priority", "priority", true},
-		{"", "flex", false},
-	} {
-		tier := tc.tier
-		req := protocol.SpawnRequest{Agent: "codex", Cwd: repo, SpecFile: brief, Name: "coder" + tier, ServiceTier: "fast"}
-		sp, err := eng.Spawn(ctx, req)
-		checkServiceTierDispatch(t, eng, sp, err, protocol.DispatchInitial, "fast")
-		<-drv.built
-		req.Reuse, req.ServiceTier = true, "flex"
-		rt, err := eng.Spawn(ctx, req)
-		checkServiceTierDispatch(t, eng, rt, err, protocol.DispatchRetry, "flex")
-		if spec := <-drv.built; !rt.Reused || rt.TaskID != sp.TaskID || spec.ServiceTier != "flex" || spec.ResumeSessionID != "" {
-			t.Fatalf("reuse without a session: %+v, %+v", rt, spec)
-		}
-
-		// Another retry binds a session between preparation and lifecycle admission.
-		next := protocol.Dispatch{ID: "disp_bound" + tier, TaskID: sp.TaskID, Kind: protocol.DispatchRetry,
-			AgentID: "codex", SandboxPolicy: protocol.SandboxReadonly, ExecStatus: protocol.ExecRunning}
-		duringPrepare = func(spec driver.LaunchSpec) {
-			if spec.ServiceTier != tc.prepared {
-				t.Fatalf("unexpected prepared tier %q", spec.ServiceTier)
-			}
-			if _, err := eng.store.StartFollowupOrRetryDispatch(ctx, sp.TaskID, next, true, false, false); err != nil {
-				t.Fatal(err)
-			}
-			if err := eng.store.BindDispatchSession(ctx, next.ID, sp.TaskID, "s2"); err != nil {
-				t.Fatal(err)
-			}
-			if tc.running {
-				return
-			}
-			if ok, err := eng.store.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", ""); err != nil || !ok {
-				t.Fatalf("settle concurrent retry: %v, %v", ok, err)
-			}
-		}
-		req.ServiceTier = tier
-		reused, err := eng.Spawn(ctx, req)
-		duringPrepare = nil
-		if tier != "" {
-			if tc.running {
-				if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
-					t.Fatalf("reuse of an active bound session: %v", err)
-				}
-				followup := protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief, ServiceTier: tier}
-				if _, err := eng.continueTask(ctx, protocol.DispatchFollowup, followup, true, false, false, nil); !isErrorCode(err, "unsupported_service_tier") {
-					t.Fatalf("interrupt with an explicit tier: %v", err)
-				}
-			}
-			latest, getErr := eng.store.LatestDispatch(ctx, sp.TaskID)
-			if !isErrorCode(err, "unsupported_service_tier") || getErr != nil || latest.ID != next.ID || (latest.ExecStatus == protocol.ExecRunning) != tc.running {
-				t.Fatalf("expected refusal without a new dispatch: %v, latest %+v, %v", err, latest, getErr)
-			}
-			continue
-		}
-		checkServiceTierDispatch(t, eng, reused, err, protocol.DispatchFollowup, "")
-		if spec := <-drv.built; spec.ServiceTier != "" || spec.ResumeSessionID != "s2" {
-			t.Fatalf("inherited tier leaked into resume: %+v", spec)
-		}
 	}
 }
 

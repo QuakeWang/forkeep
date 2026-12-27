@@ -256,7 +256,6 @@ type SendRequest struct {
 	AllowSharedEdit bool   `json:"allow_shared_edit,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
-	ServiceTier     string `json:"service_tier,omitempty"`
 	WallTimeoutSec  int    `json:"wall_timeout_sec,omitempty"`
 	IdleTimeoutSec  *int   `json:"idle_timeout_sec,omitempty"`
 }

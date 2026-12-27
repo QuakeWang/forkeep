@@ -102,18 +102,13 @@ func (r *Registry) IDs() []string {
 }
 
 type probeOutput struct {
-	buf       strings.Builder
-	truncated bool
+	buf strings.Builder
 }
 
 func (out *probeOutput) Write(p []byte) (int, error) {
 	const limit = 64 << 10
 	// Keep draining the pipe after the cap so the child can finish.
-	n := min(len(p), limit-out.buf.Len())
-	if n < len(p) {
-		out.truncated = true
-	}
-	out.buf.Write(p[:n])
+	out.buf.Write(p[:min(len(p), limit-out.buf.Len())])
 	return len(p), nil
 }
 
@@ -123,20 +118,13 @@ func (out *probeOutput) firstLine() string {
 }
 
 func (out *probeOutput) hasFlag(name string) bool {
-	help := out.buf.String()
-	if out.truncated {
-		// A partial last line could end in the middle of a longer flag.
-		help = help[:strings.LastIndexByte(help, '\n')+1]
-	}
-	for _, line := range strings.Split(help, "\n") {
-		options := strings.HasPrefix(strings.TrimSpace(line), "-")
+	for _, line := range strings.Split(out.buf.String(), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "-") {
+			continue
+		}
 		for _, field := range strings.Fields(line) {
-			flag, bracketed := strings.CutPrefix(field, "[")
-			if !options && !bracketed {
-				continue
-			}
-			flag, _, _ = strings.Cut(flag, "=")
-			if strings.TrimRight(flag, "],") == name {
+			flag, _, _ := strings.Cut(field, "=")
+			if strings.TrimSuffix(flag, ",") == name {
 				return true
 			}
 		}

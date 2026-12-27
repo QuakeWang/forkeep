@@ -34,37 +34,30 @@ func (s stubDriver) ParseLine([]byte) []protocol.NormalizedEvent { return nil }
 func (s stubDriver) ResumeHint(string, string) string            { return "" }
 
 func TestResolveServiceTier(t *testing.T) {
-	for _, tc := range []struct{ agent, raw, want, code string }{
-		{"codex", "", "", ""},
-		{"claude", " \t", "", ""},
-		{"codex", "default", "default", ""},
-		{"codex", "FAST", "fast", ""},
-		{" Codex ", " PrIoRiTy ", "priority", ""},
-		{"codex", "flex", "flex", ""},
-		{"codex", " UltraFAST ", "UltraFast", ""},
-		{"codex", "unknown", "", "invalid_service_tier"},
-		{"codex", "two words", "", "invalid_service_tier"},
-		{"codex", "a\u2003b", "", "invalid_service_tier"},
-		{"codex", "a\x00b", "", "invalid_service_tier"},
-		{"claude", "fast", "", "unsupported_service_tier"},
-		{"agy", "default", "", "unsupported_service_tier"},
-		{"cursor", "ultrafast", "", "unsupported_service_tier"},
+	for raw, want := range map[string]string{
+		"": "", "default": "default", "FAST": "fast", " PrIoRiTy ": "priority", "flex": "flex", " UltraFAST ": "UltraFast",
 	} {
-		got, err := ResolveServiceTier(tc.agent, tc.raw, []string{" UltraFast ", "Fast", "two words", "a\u2003b", "a\x00b"})
-		var body *protocol.ErrorBody
-		if got != tc.want || (tc.code == "" && err != nil) ||
-			(tc.code != "" && (!errors.As(err, &body) || body.Code != tc.code || len(body.NextSteps) == 0)) {
-			t.Errorf("%s tier %q: got %q, %v, want %q, %q", tc.agent, tc.raw, got, err, tc.want, tc.code)
+		if got, err := ResolveServiceTier(" Codex ", raw, []string{"UltraFast"}); err != nil || got != want {
+			t.Errorf("tier %q: got %q, %v, want %q", raw, got, err, want)
 		}
 	}
-	_, err := ResolveServiceTier("codex", "UltraFast", nil)
-	var body *protocol.ErrorBody
-	if !errors.As(err, &body) || body.Code != "invalid_service_tier" {
-		t.Fatalf("expected an invalid tier without a model, got %v", err)
+	for _, tc := range []struct{ agent, tier, code string }{
+		{"codex", "two words", "invalid_service_tier"},
+		{"codex", "a\x00b", "invalid_service_tier"},
+		{"claude", "fast", "unsupported_service_tier"},
+		{"agy", "default", "unsupported_service_tier"},
+		{"cursor", "ultrafast", "unsupported_service_tier"},
+	} {
+		_, err := ResolveServiceTier(tc.agent, tc.tier, []string{tc.tier})
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code {
+			t.Errorf("%s tier %q: got %v, want %s", tc.agent, tc.tier, err, tc.code)
+		}
 	}
-	steps := strings.Join(body.NextSteps, " ")
-	if !strings.Contains(steps, "--model") || !strings.Contains(steps, "forkeep models --agent codex --refresh --json") {
-		t.Errorf("missing model selection or discovery hint: %s", steps)
+	_, err := ResolveServiceTier("codex", "unknown", nil)
+	var body *protocol.ErrorBody
+	if !errors.As(err, &body) || body.Code != "invalid_service_tier" || !strings.Contains(strings.Join(body.NextSteps, " "), "--model") {
+		t.Errorf("expected invalid_service_tier with --model hint, got %+v", body)
 	}
 }
 

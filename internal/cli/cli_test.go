@@ -67,104 +67,64 @@ func TestDispatchIdleTimeout(t *testing.T) {
 	}
 }
 
-func TestServiceTierValidationAndOutdatedDaemon(t *testing.T) {
+func TestServiceTierValidationAndDaemon(t *testing.T) {
 	ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var posts atomic.Int32
+	var upgraded atomic.Bool
+	var health, posts atomic.Int32
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/health" {
-			fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
+			health.Add(1)
+			if upgraded.Load() {
+				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier"]}}`)
+			} else {
+				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
+			}
 			return
 		}
 		posts.Add(1)
-		fmt.Fprint(w, `{"ok":true,"result":{"task_id":"task_1","dispatch_id":"disp_1","agent_id":"codex","worktree_path":"/repo"}}`)
+		fmt.Fprint(w, `{"ok":true,"result":{"dispatch_id":"disp_1"}}`)
 	})}
 	go srv.Serve(ln)
 	defer srv.Close()
 
-	for _, cmd := range []string{"spawn", "retry", "send"} {
-		for _, tier := range []string{"", " \t", "fast"} {
-			args := []string{cmd, "--service-tier", tier, "--json"}
-			var out, stderr bytes.Buffer
-			code := Run(args, &out, &stderr)
-			var env protocol.Envelope
-			if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil || env.Error == nil {
-				t.Fatalf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
-			}
-			body := env.Error
-			switch {
-			case cmd == "send":
-				if body.Code != "invalid_argument" || !strings.Contains(body.Message, "flag provided but not defined") {
-					t.Errorf("send accepted flag: %s", &out)
-				}
-			case strings.TrimSpace(tier) == "":
-				if body.Code != "invalid_argument" || body.Message != "--service-tier cannot be empty" {
-					t.Errorf("empty tier: %s", &out)
-				}
-			case body.Code != "daemon_outdated" || !strings.Contains(strings.Join(body.NextSteps, " "), "forkeep daemon restart"):
-				t.Errorf("old daemon: %s", &out)
-			}
-		}
-	}
-	if posts.Load() != 0 {
-		t.Fatalf("sent %d dispatch requests before validation", posts.Load())
-	}
-	for _, tc := range []struct{ cmd, want string }{
-		{"spawn", "Spawned task=task_1 dispatch=disp_1 agent=codex model= effort= worktree=/repo\n"},
-		{"retry", "Retried task=task_1 with fresh session dispatch=disp_1 agent=codex\n"},
-	} {
+	checkError := func(want, hint string, args ...string) {
+		t.Helper()
 		var out, stderr bytes.Buffer
-		if code := Run([]string{tc.cmd}, &out, &stderr); code != 0 || out.String() != tc.want {
-			t.Fatalf("%s without tier: exit=%d stdout=%s stderr=%s", tc.cmd, code, &out, &stderr)
-		}
-	}
-	if posts.Load() != 2 {
-		t.Fatalf("expected both requests without tiers to reach the old daemon, got %d", posts.Load())
-	}
-}
-
-func TestServiceTierDaemonUnavailable(t *testing.T) {
-	t.Setenv("FORKEEP_HOME", "/dev/null")
-	t.Setenv("FORKEEP_SOCK", "")
-	for _, args := range [][]string{{"retry", "--json"}, {"retry", "--service-tier", "fast", "--json"}} {
-		var out, stderr bytes.Buffer
-		code := Run(args, &out, &stderr)
+		code := Run(append(args, "--json"), &out, &stderr)
 		var env protocol.Envelope
 		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.Error == nil || env.Error.Code != "daemon_unavailable" || len(env.Error.NextSteps) == 0 {
-			t.Errorf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+			env.Error == nil || env.Error.Code != want || !strings.Contains(out.String(), hint) {
+			t.Fatalf("%q: want %s, exit=%d stdout=%s stderr=%s", args, want, code, &out, &stderr)
 		}
 	}
-}
-
-func TestServiceTierSingleHealthCheck(t *testing.T) {
-	ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
-	if err != nil {
-		t.Fatal(err)
+	checkError("invalid_argument", "flag provided but not defined", "send", "--service-tier", "fast")
+	for _, cmd := range []string{"spawn", "retry"} {
+		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", "")
+		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", " \t")
+		checkError("daemon_outdated", "forkeep daemon restart", cmd, "--service-tier", "fast")
 	}
-	var health atomic.Int32
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
-		health.Add(1)
-		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier"]}}`)
-	})
-	mux.HandleFunc("POST /v1/spawn", func(w http.ResponseWriter, r *http.Request) {
-		if n := health.Load(); n != 1 {
-			t.Errorf("got %d health checks before spawn, want 1", n)
+	if posts.Load() != 0 {
+		t.Fatalf("sent %d dispatches before validation", posts.Load())
+	}
+	checkSuccess := func(args ...string) {
+		t.Helper()
+		health.Store(0)
+		var out, stderr bytes.Buffer
+		if code := Run(args, &out, &stderr); code != 0 || !strings.Contains(out.String(), "dispatch=disp_1") || health.Load() != 1 {
+			t.Fatalf("%q: exit=%d health=%d stdout=%s stderr=%s", args, code, health.Load(), &out, &stderr)
 		}
-		fmt.Fprint(w, `{"ok":true,"result":{"dispatch_id":"disp_1","resolved_service_tier":"fast"}}`)
-	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
-
-	var out, stderr bytes.Buffer
-	if code := Run([]string{"spawn", "--service-tier", "fast"}, &out, &stderr); code != 0 ||
-		!strings.Contains(out.String(), "dispatch=disp_1") || health.Load() != 1 {
-		t.Fatalf("exit=%d health=%d stdout=%s stderr=%s", code, health.Load(), &out, &stderr)
 	}
+	checkSuccess("spawn")
+	checkSuccess("retry")
+	upgraded.Store(true)
+	checkSuccess("spawn", "--service-tier", "fast")
+
+	t.Setenv("FORKEEP_HOME", "/dev/null")
+	checkError("daemon_unavailable", "forkeep daemon status", "retry")
+	checkError("daemon_unavailable", "forkeep daemon status", "retry", "--service-tier", "fast")
 }
 
 func TestServiceTierCLI(t *testing.T) {
