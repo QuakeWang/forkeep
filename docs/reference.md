@@ -116,8 +116,8 @@ forkeep daemon status
 | Field | Default | Description |
 | --- | --- | --- |
 | `max_depth` | `2` | Maximum allowed worker nesting depth (`FORKEEP_DEPTH`). |
-| `wall_timeout_sec` | `2400` | Maximum total wall-clock seconds per dispatch. |
-| `idle_timeout_sec` | `300` | Inactivity timeout in seconds (`0` disables idle checks; minimum non-zero value is `10`). |
+| `wall_timeout_sec` | `2400` | Awake time limit in seconds from worker launch to turn completion, followed by a separate 30-second teardown grace period. |
+| `idle_timeout_sec` | `300` | Maximum awake time without activity in seconds (`0` disables idle checks, minimum non-zero value is `10`). |
 | `default_wait_budget_sec` | `180` | Default soft wait budget for `forkeep wait`. |
 | `daemon_idle_shutdown_sec` | `1800` | Idle seconds before the background daemon shuts down automatically. |
 | `worktree_ttl_hours` | `24` | Expiration threshold in hours used by worktree `forkeep gc` (`1` to `87600`; `null` and values below `1` are rejected). |
@@ -137,6 +137,8 @@ Set `writable_dirs` to narrow build or cache directories (such as `~/.m2/reposit
 
 ### `idle_timeout_sec` and tool-aware watchdog
 
+- Both timeouts use the monotonic clock on macOS and Linux. OS sleep does not count toward either timeout or reset the idle window.
+- `ps` and `wait` use Unix wall-clock timestamps for elapsed and idle time (`elapsed_sec`, `last_activity_age_sec` in `wait --json`), so the display may include OS sleep and miss watchdog idle resets from raw pipe reads that produce no normalized events.
 - Set `idle_timeout_sec` to `0` to disable idle timeouts, or to at least `10` seconds (default `300`). Override per dispatch with `--idle-timeout` on `spawn`, `send`, or `retry`.
 - `forkeep` pauses idle checks while tracked Codex or agy tool calls run and starts a fresh idle window when the last tool call finishes. Wall timeout and manual `stop` remain active.
 - **Upgrade note**: `idle_timeout_sec: 0` and `--idle-timeout 0` disable idle checks instead of falling back to `300` / inheriting config, and values between `1` and `9` (or negative values) are rejected.

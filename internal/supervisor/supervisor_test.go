@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -297,6 +299,79 @@ func TestRunIdleWatchdog(t *testing.T) {
 				t.Fatal("expected an oversized stdout line")
 			}
 		})
+	}
+}
+
+func TestRunIdleWatchdogUsesAwakeClock(t *testing.T) {
+	t.Parallel()
+	const idle = 120 * time.Millisecond
+	t.Run("paused", func(t *testing.T) {
+		res := runWithAwakeClock(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+			Driver:      stubTurnDriver{script: "sleep 0.3; echo MSG"},
+			IdleTimeout: idle, WallTimeout: 4 * time.Second,
+		}, func() time.Duration { return 0 })
+		if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || res.LastMessage == "" {
+			t.Fatalf("expected completion after paused clock: %+v", res)
+		}
+	})
+	t.Run("resumed", func(t *testing.T) {
+		var awakeNs atomic.Int64
+		var logs bytes.Buffer
+		res := runWithAwakeClock(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), LogWriter: &logs,
+			Driver:      stubTurnDriver{script: "echo MSG; exec sleep 10"},
+			IdleTimeout: idle, WallTimeout: 4 * time.Second,
+			OnEvent: func(protocol.NormalizedEvent) {
+				// Pause halfway through the idle window, then resume without new output.
+				awakeNs.Store(int64(idle / 2))
+				time.Sleep(2 * idle)
+				awakeNs.Store(int64(time.Second))
+			},
+		}, func() time.Duration { return time.Duration(awakeNs.Load()) })
+		if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" ||
+			!strings.Contains(logs.String(), " last_activity_age=1s\n") {
+			t.Fatalf("expected idle timeout after 1s awake: result=%+v logs=%s", res, &logs)
+		}
+	})
+	for _, tc := range []struct{ stream, redirect string }{{"stdout", ""}, {"stderr", " >&2"}} {
+		t.Run(tc.stream, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dir := t.TempDir()
+			raw := filepath.Join(dir, "raw."+tc.stream+".log")
+			var started, checked atomic.Bool
+			awakeSince := func() time.Duration {
+				if !started.Swap(true) {
+					return 0
+				}
+				// The raw byte is written only after the pipe read records activity.
+				if info, err := os.Stat(raw); err != nil || info.Size() == 0 {
+					return 3 * idle / 4
+				}
+				if checked.Swap(true) {
+					cancel() // The worker survived the first check past the original deadline.
+				}
+				return 5 * idle / 4
+			}
+			res := runWithAwakeClock(ctx, RunParams{
+				ArtifactDir: dir, WorkDir: t.TempDir(),
+				Driver:      stubTurnDriver{script: "printf x" + tc.redirect + "; exec sleep 10 >&- 2>&-"},
+				IdleTimeout: idle, WallTimeout: 4 * time.Second,
+			}, awakeSince)
+			if res.ExecStatus != protocol.ExecStopped {
+				t.Fatalf("expected pipe activity to keep worker alive until cancellation: %+v", res)
+			}
+		})
+	}
+}
+
+func TestStoreMaxInt64(t *testing.T) {
+	var last atomic.Int64
+	storeMaxInt64(&last, 10)
+	storeMaxInt64(&last, 5)
+	if got := last.Load(); got != 10 {
+		t.Fatalf("out-of-order activity: got %d, want 10", got)
 	}
 }
 

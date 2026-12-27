@@ -88,8 +88,16 @@ func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNoti
 	return b.String()
 }
 
-func Run(ctx context.Context, p RunParams) (result RunResult) {
+func Run(ctx context.Context, p RunParams) RunResult {
+	return runWithAwakeClock(ctx, p, nil)
+}
+
+func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.Duration) (result RunResult) {
 	startedAt := time.Now()
+	if awakeSince == nil {
+		// Keep the monotonic reading so system sleep does not count as idle time.
+		awakeSince = func() time.Duration { return max(0, time.Since(startedAt)) }
+	}
 	logW := p.LogWriter
 	if logW == nil {
 		logW = os.Stderr
@@ -218,13 +226,14 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		boundSession           string
 		totalUsage             protocol.TokenUsage
 		hasUsage               bool
-		lastActivityNs         atomic.Int64
+		lastActivityAwakeNs    atomic.Int64
 		activeToolCount        atomic.Int32
 		turnCompleted          atomic.Bool
 		teardownKilled         atomic.Bool
 		timedOutKind           string
 	)
-	lastActivityNs.Store(time.Now().UnixNano())
+	recordActivity := func() { storeMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
+	recordActivity()
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
 
@@ -233,7 +242,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	activeTools := make(map[string]struct{})
 	publishToolCount := func() {
 		if len(activeTools) == 0 {
-			lastActivityNs.Store(time.Now().UnixNano())
+			recordActivity()
 		}
 		activeToolCount.Store(int32(len(activeTools)))
 	}
@@ -337,6 +346,9 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 			defer idleTick.Stop()
 			idleTickC = idleTick.C
 		}
+		idleAge := func() time.Duration {
+			return max(0, awakeSince()-time.Duration(lastActivityAwakeNs.Load()))
+		}
 
 		for {
 			select {
@@ -372,7 +384,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 					continue
 				}
 				timedOutKind = "wall"
-				ageSec := int64(time.Since(time.Unix(0, lastActivityNs.Load())).Seconds())
+				ageSec := int64(idleAge() / time.Second)
 				fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
@@ -381,10 +393,9 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 				if turnCompleted.Load() || activeToolCount.Load() > 0 {
 					continue
 				}
-				last := time.Unix(0, lastActivityNs.Load())
-				if time.Since(last) >= idle {
+				if awakeIdle := idleAge(); awakeIdle >= idle {
 					timedOutKind = "idle"
-					ageSec := int64(time.Since(last).Seconds())
+					ageSec := int64(awakeIdle / time.Second)
 					fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 					KillProcessGroup(pgid)
@@ -399,7 +410,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 
 	go func() {
 		defer wg.Done()
-		streamLines(&activityReader{r: stdoutR, lastActivityNs: &lastActivityNs}, 16*1024*1024, func(chunk []byte) {
+		streamLines(&activityReader{r: stdoutR, recordActivity: recordActivity}, 16*1024*1024, func(chunk []byte) {
 			_, _ = rawStdoutFile.Write(chunk)
 		}, func(line []byte, oversized bool) {
 			if oversized {
@@ -419,7 +430,7 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	var stderrTail []string
 	go func() {
 		defer wg.Done()
-		streamLines(&activityReader{r: stderrR, lastActivityNs: &lastActivityNs}, 1024*1024, func(chunk []byte) {
+		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
 			_, _ = rawStderrFile.Write(chunk)
 		}, func(line []byte, oversized bool) {
 			text := string(line)
@@ -546,15 +557,24 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	return result
 }
 
+// Concurrent pipe reads and tool completions can publish timestamps out of order.
+func storeMaxInt64(dst *atomic.Int64, value int64) {
+	for old := dst.Load(); old < value; old = dst.Load() {
+		if dst.CompareAndSwap(old, value) {
+			return
+		}
+	}
+}
+
 type activityReader struct {
 	r              io.Reader
-	lastActivityNs *atomic.Int64
+	recordActivity func()
 }
 
 func (a *activityReader) Read(p []byte) (int, error) {
 	n, err := a.r.Read(p)
-	if n > 0 && a.lastActivityNs != nil {
-		a.lastActivityNs.Store(time.Now().UnixNano())
+	if n > 0 && a.recordActivity != nil {
+		a.recordActivity()
 	}
 	return n, err
 }
