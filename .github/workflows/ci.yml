@@ -30,3 +30,85 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: go build ./cmd/forkeep
+      - name: Verify install.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            shellcheck install.sh
+          fi
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          os=$(uname -s | tr '[:upper:]' '[:lower:]')
+          case "$(uname -m)" in
+            arm64|aarch64) arch=arm64 ;;
+            x86_64|amd64)  arch=amd64 ;;
+            *) echo "unexpected arch $(uname -m)" >&2; exit 1 ;;
+          esac
+
+          installer="$PWD/install.sh"
+          mkdir -p "$tmp/dist" "$tmp/home/.local/bin" "$tmp/dir-target/forkeep"
+          for ver in 0.1.0-test 0.1.0-bad; do
+            dir="forkeep_${ver}_${os}_${arch}"
+            go build -ldflags "-X github.com/QuakeWang/forkeep/internal/version.Version=$ver" \
+              -o "$tmp/$dir/forkeep" ./cmd/forkeep
+            tar -C "$tmp" -czf "$tmp/dist/$dir.tar.gz" "$dir"
+          done
+
+          cd "$tmp"
+          export HOME="$tmp/home" FORKEEP_HOME="$tmp/home/.forkeep" FORKEEP_DOWNLOAD_BASE_URL="file://$tmp/dist"
+          (cd dist && shasum -a 256 *.tar.gz > checksums.txt)
+          output=$(sh "$installer" --version v0.1.0-test --dir ./bin --)
+          expected_bin=$(cd -P ./bin && pwd -P)
+          grep -Fq "export PATH='$expected_bin':" <<< "$output"
+          bin/forkeep version --json | jq -e '.ok and .result.version == "0.1.0-test"'
+
+          mkdir -p real/sub parent
+          ln -s "$tmp/real/sub" parent/link
+          sh "$installer" -v 0.1.0-test --dir "$tmp/parent/link/.."
+          test -x real/forkeep
+          test ! -e parent/forkeep
+          FORKEEP_VERSION=0.1.0-test sh "$installer" --uninstall --dir "$tmp/parent/link/.."
+          test ! -e real/forkeep
+          test ! -e parent/forkeep
+
+          echo keep > "$HOME/.local/bin/forkeep"
+          before=$(shasum -a 256 bin/forkeep "$HOME/.local/bin/forkeep")
+
+          expect_failure() {
+            local reason=$1
+            shift
+            if sh "$installer" "$@" > install.log 2>&1 || ! grep -Fq -- "$reason" install.log; then
+              echo "expected failure: $reason" >&2
+              cat install.log >&2
+              exit 1
+            fi
+            test "$(shasum -a 256 bin/forkeep "$HOME/.local/bin/forkeep")" = "$before"
+            if compgen -G 'bin/.forkeep-stage.*'; then exit 1; fi
+          }
+
+          expect_failure "target is a directory" -v 0.1.0-test -d ./dir-target
+          test -d dir-target/forkeep
+          test -z "$(ls -A dir-target/forkeep)"
+          expect_failure "missing value" --uninstall --dir ""
+          expect_failure "missing value" --dir --uninstall
+          expect_failure "missing value" --uninstall --version --dir
+          expect_failure "--version cannot be used with --uninstall" --uninstall --version v0.1.0-test
+          expect_failure "single line" --version $'v0.1.0-test\nbad' --dir ./bin
+          expect_failure "unexpected argument" --uninstall --dir ./bin -- extra
+
+          printf '%064d  forkeep_0.1.0-bad_%s_%s.tar.gz\n' 0 "$os" "$arch" > dist/checksums.txt
+          expect_failure "SHA-256 mismatch" -v 0.1.0-bad -d ./bin
+
+          # A valid checksum must not let a mislabeled binary replace the current one.
+          good="forkeep_0.1.0-test_${os}_${arch}"
+          cp "forkeep_0.1.0-bad_${os}_${arch}/forkeep" "$good/forkeep"
+          tar -czf "dist/$good.tar.gz" "$good"
+          (cd dist && shasum -a 256 "$good.tar.gz" > checksums.txt)
+          expect_failure "expected forkeep 0.1.0-test, got: forkeep 0.1.0-bad" -v 0.1.0-test -d ./bin
+
+          sh "$installer" --uninstall --dir ./bin
+          test ! -e bin/forkeep
+          sh "$installer" --uninstall --dir ./bin

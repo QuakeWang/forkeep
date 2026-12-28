@@ -49,24 +49,52 @@ flowchart LR
 把下面这段提示词粘贴到 Claude Code、Codex 或 Antigravity 中。
 
 ```text
-Install github.com/QuakeWang/forkeep/cmd/forkeep@latest with `go install`,
-ensure Go's bin directory is on PATH, then run `forkeep doctor` and
-`forkeep install-skill` so you can delegate tasks with forkeep.
+Install forkeep using `curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh`
+(or `go install github.com/QuakeWang/forkeep/cmd/forkeep@latest`).
+Ensure `~/.local/bin` is on PATH. For `go install`, use `$(go env GOBIN)` if set,
+otherwise `$(go env GOPATH)/bin`.
+Then run `forkeep doctor` and `forkeep install-skill` so you can delegate tasks with forkeep.
 ```
 
-### 手动安装 CLI
+### 安装 CLI
 
-需要 Go `1.22.2+`。请将 Go 的可执行文件目录（通常是 `$(go env GOPATH)/bin`）加入 `PATH`。
+**一键安装（macOS & Linux，推荐）**
+
+自动检测平台（`darwin`/`linux`、`arm64`/`amd64`），下载 GitHub Releases 预编译包并校验 `checksums.txt` 的 SHA-256，原子安装到 `~/.local/bin`（无需 Go 环境，不修改 `~/.zshrc` / `~/.bashrc`）。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh
+```
+
+常用参数：
+
+```bash
+# Pin a release version or choose a different bin directory
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh -s -- --version v0.1.0 --dir /usr/local/bin
+
+# Uninstall the binary (keeps ~/.forkeep data). For a custom directory, pass the same --dir.
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh -s -- --uninstall
+```
+
+**通过 Go 或 GitHub Releases 安装**
+
+使用 Go `1.22.2+` 时，若已设置 `GOBIN`，将 `$(go env GOBIN)` 加入 `PATH`，否则将 `$(go env GOPATH)/bin` 加入 `PATH`。
 
 ```bash
 go install github.com/QuakeWang/forkeep/cmd/forkeep@latest
+```
 
+也可以从 [GitHub Releases](https://github.com/QuakeWang/forkeep/releases) 手动下载预编译压缩包，或克隆仓库后运行 `go build -o ./bin/forkeep ./cmd/forkeep`。构建完成后，将仓库的 `./bin` 目录加入 `PATH`，或直接运行 `./bin/forkeep`。
+
+**验证安装**
+
+```bash
 forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
 forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
 ```
 
-本地守护进程会按需自动启动。也可以克隆仓库后运行 `go build -o ./bin/forkeep ./cmd/forkeep`，再把仓库里的 `bin` 目录加入 `PATH`。
+本地守护进程会按需自动启动。升级已有安装时，请等待运行中的任务完成后执行 `forkeep daemon restart && forkeep doctor`。
 
 ### 接入 Coding Agent
 

@@ -2,7 +2,7 @@ name: Release
 
 on:
   push: {tags: ["v*.*.*"]}
-  pull_request: {paths: [.github/workflows/release.yml, CHANGELOG.md]}
+  pull_request: {paths: [.github/workflows/release.yml, CHANGELOG.md, install.sh]}
   workflow_dispatch:
 
 permissions: {contents: read}
@@ -97,6 +97,11 @@ jobs:
           cd "$RUNNER_TEMP/dist"
           sha256sum forkeep_*.tar.gz > checksums.txt
           sha256sum -c checksums.txt
+          install_check="$RUNNER_TEMP/install-check"
+          FORKEEP_DOWNLOAD_BASE_URL="file://$RUNNER_TEMP/dist" FORKEEP_HOME="$RUNNER_TEMP/install-home" \
+            sh "$GITHUB_WORKSPACE/install.sh" --version "$VERSION" --dir "$install_check"
+          got=$("$install_check/forkeep" version --json)
+          jq -e --arg v "$VERSION" '.ok == true and .result.version == $v' <<< "$got" >/dev/null
           {
             printf 'Ref: `%s` (`%s`)\nVersion: `%s`\n\n```text\n' "$GITHUB_REF" "$SOURCE_COMMIT" "$VERSION"
             cat checksums.txt

@@ -49,24 +49,52 @@ flowchart LR
 Paste this prompt into Claude Code, Codex, or Antigravity.
 
 ```text
-Install github.com/QuakeWang/forkeep/cmd/forkeep@latest with `go install`,
-ensure Go's bin directory is on PATH, then run `forkeep doctor` and
-`forkeep install-skill` so you can delegate tasks with forkeep.
+Install forkeep using `curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh`
+(or `go install github.com/QuakeWang/forkeep/cmd/forkeep@latest`).
+Ensure `~/.local/bin` is on PATH. For `go install`, use `$(go env GOBIN)` if set,
+otherwise `$(go env GOPATH)/bin`.
+Then run `forkeep doctor` and `forkeep install-skill` so you can delegate tasks with forkeep.
 ```
 
-### Install the CLI manually
+### Install the CLI
 
-Use Go `1.22.2+` and put Go's binary directory (normally `$(go env GOPATH)/bin`) on your `PATH`.
+**Quick install (macOS & Linux, recommended)**
+
+Downloads the prebuilt release archive for your platform (`darwin`/`linux`, `arm64`/`amd64`), verifies its SHA-256 checksum against `checksums.txt`, and installs `forkeep` into `~/.local/bin` (no Go toolchain required, no shell rc edits).
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh
+```
+
+Optional flags:
+
+```bash
+# Pin a release version or choose a different bin directory
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh -s -- --version v0.1.0 --dir /usr/local/bin
+
+# Uninstall the binary (keeps ~/.forkeep data). For a custom directory, pass the same --dir.
+curl -fsSL https://raw.githubusercontent.com/QuakeWang/forkeep/main/install.sh | sh -s -- --uninstall
+```
+
+**With Go or GitHub Releases**
+
+With Go `1.22.2+`, add `$(go env GOBIN)` to your `PATH` if set, or `$(go env GOPATH)/bin` otherwise.
 
 ```bash
 go install github.com/QuakeWang/forkeep/cmd/forkeep@latest
+```
 
+You can also download archives from [GitHub Releases](https://github.com/QuakeWang/forkeep/releases) or build from a clone with `go build -o ./bin/forkeep ./cmd/forkeep`. After building, add the repository's `./bin` directory to your `PATH` or run `./bin/forkeep` directly.
+
+**Verify the installation**
+
+```bash
 forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
 forkeep models --agent codex --json # inspect available models (add --refresh to probe live)
 ```
 
-The local daemon starts on demand. To build from a clone, run `go build -o ./bin/forkeep ./cmd/forkeep` and add the repository's `bin` directory to your `PATH`.
+The local daemon starts on demand. When upgrading an existing install, let active dispatches finish and run `forkeep daemon restart && forkeep doctor`.
 
 ### Connect your coding agent
 
