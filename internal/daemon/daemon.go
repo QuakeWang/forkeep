@@ -33,8 +33,6 @@ import (
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
-var Version = version.Current()
-
 // Serve runs the local single-writer Unix socket daemon until signaled or idle timeout elapses.
 func Serve(ctx context.Context, paths config.Paths) error {
 	if err := config.EnsureDirs(paths); err != nil {
@@ -159,10 +157,10 @@ func Serve(ctx context.Context, paths config.Paths) error {
 		writeOK(w, protocol.HealthCheckResponse{
 			Status:       "ok",
 			PID:          os.Getpid(),
-			Version:      Version,
+			Version:      version.Current(),
 			UptimeSec:    eng.UptimeSec(),
 			Active:       eng.ActiveCount(),
-			Capabilities: []string{"service_tier"},
+			Capabilities: []string{"service_tier", "effective_timeouts"},
 		})
 	}))
 	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {
@@ -348,7 +346,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	}()
 
 	fmt.Fprintf(os.Stderr, "%s [daemon] started pid=%d version=%s socket=%s wall_timeout=%ds idle_timeout=%ds daemon_idle=%ds\n",
-		time.Now().UTC().Format(time.RFC3339), os.Getpid(), Version, paths.SocketPath, cfg.WallTimeoutSec, cfg.IdleTimeoutSec, cfg.DaemonIdleShutdownSec)
+		time.Now().UTC().Format(time.RFC3339), os.Getpid(), version.Current(), paths.SocketPath, cfg.WallTimeoutSec, cfg.IdleTimeoutSec, cfg.DaemonIdleShutdownSec)
 	err = srv.Serve(ln)
 	triggerShutdown("serve_exit")
 	<-shutdownDone

@@ -118,6 +118,13 @@ func EnsureDirs(p Paths) error {
 
 const maxSec = math.MaxInt64 / int64(time.Second)
 
+func ValidateWallTimeoutOverride(sec int) error {
+	if sec < 0 || int64(sec) > maxSec {
+		return fmt.Errorf("wall_timeout_sec must be 0 (inherit) or between 1 and %d seconds", maxSec)
+	}
+	return nil
+}
+
 func ValidateIdleTimeoutSec(sec int) error {
 	if sec != 0 && (sec < 10 || int64(sec) > maxSec) {
 		return fmt.Errorf("idle_timeout_sec must be 0 (disabled) or between 10 and %d seconds", maxSec)

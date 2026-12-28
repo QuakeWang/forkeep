@@ -49,7 +49,7 @@ flowchart LR
 把下面这段提示词粘贴到 Claude Code、Codex 或 Antigravity 中。
 
 ```text
-Install github.com/QuakeWang/forkeep/cmd/forkeep@main with `go install`,
+Install github.com/QuakeWang/forkeep/cmd/forkeep@latest with `go install`,
 ensure Go's bin directory is on PATH, then run `forkeep doctor` and
 `forkeep install-skill` so you can delegate tasks with forkeep.
 ```
@@ -59,7 +59,7 @@ ensure Go's bin directory is on PATH, then run `forkeep doctor` and
 需要 Go `1.22.2+`。请将 Go 的可执行文件目录（通常是 `$(go env GOPATH)/bin`）加入 `PATH`。
 
 ```bash
-go install github.com/QuakeWang/forkeep/cmd/forkeep@main
+go install github.com/QuakeWang/forkeep/cmd/forkeep@latest
 
 forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
@@ -166,7 +166,7 @@ Codex 新建 `workspace_write` 会话时使用 `--approve-for-me`，恢复该会
 
 `forkeep` 默认把本地状态保存在 `~/.forkeep`。可以用 `FORKEEP_HOME` 更改存储目录，用 `FORKEEP_SOCK` 指定 socket 路径。
 
-`forkeep doctor` 和 `forkeep daemon status` 会比较 CLI 与守护进程的版本。若 `version_mismatch` 为 `true`，或你修改了 `config.json`，请等正在执行的任务结束，再运行 `forkeep daemon restart && forkeep doctor`。
+`forkeep doctor` 和 `forkeep daemon status` 会比较 CLI 与守护进程的版本。升级 `forkeep`、修改 `config.json` 或看到 `version_mismatch: true` 后，请等正在执行的任务结束，再运行 `forkeep daemon restart && forkeep doctor`。
 
 `forkeep doctor --json` 的 `storage` 汇总休眠任务数、日志可回收的派发次数和可回收字节数。休眠任务达到 20 个或可回收日志达到 50 MiB 时，`next_steps` 会给出相应的清理预览命令。
 

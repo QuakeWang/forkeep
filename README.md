@@ -49,7 +49,7 @@ flowchart LR
 Paste this prompt into Claude Code, Codex, or Antigravity.
 
 ```text
-Install github.com/QuakeWang/forkeep/cmd/forkeep@main with `go install`,
+Install github.com/QuakeWang/forkeep/cmd/forkeep@latest with `go install`,
 ensure Go's bin directory is on PATH, then run `forkeep doctor` and
 `forkeep install-skill` so you can delegate tasks with forkeep.
 ```
@@ -59,7 +59,7 @@ ensure Go's bin directory is on PATH, then run `forkeep doctor` and
 Use Go `1.22.2+` and put Go's binary directory (normally `$(go env GOPATH)/bin`) on your `PATH`.
 
 ```bash
-go install github.com/QuakeWang/forkeep/cmd/forkeep@main
+go install github.com/QuakeWang/forkeep/cmd/forkeep@latest
 
 forkeep version                     # also --version or -v, no daemon required
 forkeep doctor                      # verify daemon, storage, and installed CLIs
@@ -166,7 +166,7 @@ For Codex, fresh `workspace_write` sessions use `--approve-for-me`. Resuming one
 
 `forkeep` stores local state in `~/.forkeep`. Set `FORKEEP_HOME` to change that directory or `FORKEEP_SOCK` to override the socket path.
 
-`forkeep doctor` and `forkeep daemon status` compare CLI and daemon versions. If `version_mismatch` is `true` or you edited `config.json`, let active dispatches finish, then run `forkeep daemon restart && forkeep doctor`.
+`forkeep doctor` and `forkeep daemon status` compare CLI and daemon versions. After upgrading `forkeep`, editing `config.json`, or seeing `version_mismatch: true`, let active dispatches finish, then run `forkeep daemon restart && forkeep doctor`.
 
 In `forkeep doctor --json`, `storage` counts dormant tasks, dispatches with reclaimable logs, and reclaimable bytes. At 20 dormant tasks or 50 MiB of reclaimable logs, `next_steps` suggests the corresponding cleanup preview.
 

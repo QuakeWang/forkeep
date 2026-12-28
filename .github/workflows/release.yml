@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push: {tags: ["v*.*.*"]}
+  pull_request: {paths: [.github/workflows/release.yml, CHANGELOG.md]}
+  workflow_dispatch:
+
+permissions: {contents: read}
+defaults: {run: {shell: bash}}
+env: {LC_ALL: C}
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.event.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build release archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: "stable"}
+      - id: meta
+        name: Validate tag and extract release notes
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          commit=$(git rev-parse HEAD)
+          mkdir "$RUNNER_TEMP/dist"
+          notes="$RUNNER_TEMP/dist/release-notes.md"
+
+          prerelease=true
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(-rc\.([1-9][0-9]*))?$ ]] ||
+              fail "Tag must match vX.Y.Z or vX.Y.Z-rc.N, got: $GITHUB_REF_NAME"
+            base_version=${BASH_REMATCH[1]}
+            version=${GITHUB_REF_NAME#v}
+            [[ -n ${BASH_REMATCH[5]} ]] || prerelease=false
+            [[ $(git rev-parse "${GITHUB_REF}^{commit}") == "$commit" ]] || fail "Tag does not match HEAD."
+            git merge-base --is-ancestor "$commit" origin/main || fail "Tag $GITHUB_REF_NAME must point to a commit on origin/main."
+          else
+            base_version=$(awk '/^## v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([[:space:]]|$)/ { print substr($2, 2); exit }' CHANGELOG.md)
+            [[ -n $base_version ]] || fail "No '## vX.Y.Z' heading found in CHANGELOG.md."
+            version="$base_version-dryrun"
+          fi
+
+          awk -v ver="$base_version" '
+            /^## / { if (found) exit; found = ($2 == "v" ver); next }
+            found { print }
+          ' CHANGELOG.md | sed '/./,$!d' > "$notes"
+          [[ -s $notes ]] || fail "Missing release notes section '## v$base_version' in CHANGELOG.md."
+          cat >> "$GITHUB_OUTPUT" <<EOF
+          commit=$commit
+          version=$version
+          prerelease=$prerelease
+          EOF
+      - name: Run vet and race tests
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Cross-compile archives and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SOURCE_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          go version
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$SOURCE_COMMIT")
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            goos=${target%/*} goarch=${target#*/}
+            name="forkeep_${VERSION}_${goos}_${goarch}"
+            stage="$RUNNER_TEMP/$name"
+            mkdir "$stage"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -buildvcs=false \
+                -ldflags "-s -w -X github.com/QuakeWang/forkeep/internal/version.Version=$VERSION" \
+                -o "$stage/forkeep" ./cmd/forkeep
+            if [[ $target == linux/amd64 ]]; then
+              got=$("$stage/forkeep" version --json)
+              jq -e --arg v "$VERSION" '.ok == true and .result.version == $v' <<< "$got" >/dev/null
+              echo "Verified native binary: $got"
+            fi
+            cp LICENSE README.md "$stage/"
+            tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+              -C "$RUNNER_TEMP" -cf - "$name" | gzip -n -9 > "$RUNNER_TEMP/dist/$name.tar.gz"
+          done
+
+          cd "$RUNNER_TEMP/dist"
+          sha256sum forkeep_*.tar.gz > checksums.txt
+          sha256sum -c checksums.txt
+          {
+            printf 'Ref: `%s` (`%s`)\nVersion: `%s`\n\n```text\n' "$GITHUB_REF" "$SOURCE_COMMIT" "$VERSION"
+            cat checksums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - id: bundle
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'QuakeWang/forkeep' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'QuakeWang/forkeep' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c checksums.txt
+          api="repos/$GH_REPO/git"
+          object=$(gh api "$api/ref/tags/$GITHUB_REF_NAME" --jq '.object')
+          if jq -e '.type == "tag"' <<< "$object" >/dev/null; then
+            sha=$(jq -er '.sha' <<< "$object")
+            object=$(gh api "$api/tags/$sha" --jq '.object')
+          fi
+          commit=$(jq -er 'select(.type == "commit") | .sha' <<< "$object")
+          if [[ $commit != "$BUILD_COMMIT" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME points to $commit, expected $BUILD_COMMIT."
+            exit 1
+          fi
+          args=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md)
+          if [[ $PRERELEASE == true ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" forkeep_*.tar.gz checksums.txt

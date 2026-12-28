@@ -431,18 +431,21 @@ func (e *Engine) prepareLaunchSpec(ctx context.Context, drv driver.Driver, workD
 	return spec, err
 }
 
-func validateIdleOverride(sec *int) error {
-	if sec == nil {
+func validateTimeoutOverrides(wall int, idle *int) error {
+	if err := config.ValidateWallTimeoutOverride(wall); err != nil {
+		return &protocol.ErrorBody{Code: "invalid_argument", Message: err.Error()}
+	}
+	if idle == nil {
 		return nil
 	}
-	if err := config.ValidateIdleTimeoutSec(*sec); err != nil {
+	if err := config.ValidateIdleTimeoutSec(*idle); err != nil {
 		return &protocol.ErrorBody{Code: "invalid_argument", Message: err.Error()}
 	}
 	return nil
 }
 
 func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol.SpawnResponse, error) {
-	if err := validateIdleOverride(req.IdleTimeoutSec); err != nil {
+	if err := validateTimeoutOverrides(req.WallTimeoutSec, req.IdleTimeoutSec); err != nil {
 		return protocol.SpawnResponse{}, err
 	}
 	depth := 0
@@ -715,6 +718,9 @@ func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req prot
 }
 
 func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.SpawnResponse, error) {
+	if err := validateTimeoutOverrides(req.WallTimeoutSec, req.IdleTimeoutSec); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	return e.continueTask(ctx, protocol.DispatchFollowup, protocol.RetryRequest{
 		TaskID: req.TaskID, SpecFile: req.BodyFile, Cwd: req.Cwd, Model: req.Model, Effort: req.Effort,
 		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
@@ -722,6 +728,9 @@ func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.S
 }
 
 func (e *Engine) Retry(ctx context.Context, req protocol.RetryRequest) (protocol.SpawnResponse, error) {
+	if err := validateTimeoutOverrides(req.WallTimeoutSec, req.IdleTimeoutSec); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	return e.continueTask(ctx, protocol.DispatchRetry, req, false, false, false, nil)
 }
 
@@ -746,9 +755,6 @@ func (e *Engine) continuationPolicy(mode protocol.TaskMode, sandbox protocol.San
 }
 
 func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
-	if err := validateIdleOverride(req.IdleTimeoutSec); err != nil {
-		return protocol.SpawnResponse{}, err
-	}
 	flagName := "--spec-file"
 	if kind == protocol.DispatchFollowup && reuseReq == nil {
 		flagName = "--body-file"
@@ -1007,7 +1013,7 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	disp.TaskID = task.ID
 	disp.StartedAt = time.Now().Unix()
 	disp.LastActivityAt = disp.StartedAt
-	if wallSec <= 0 {
+	if wallSec == 0 {
 		wallSec = e.cfg.WallTimeoutSec
 	}
 	wallTimeout := time.Duration(wallSec) * time.Second

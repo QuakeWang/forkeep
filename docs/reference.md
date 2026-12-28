@@ -17,7 +17,7 @@
 
 ## Versions and diagnostics
 
-`forkeep version`, `forkeep --version`, and `forkeep -v` print the CLI version without contacting the daemon. Use `forkeep version --json` for `result.version`. A link-time `-X github.com/QuakeWang/forkeep/internal/version.Version=...` override takes precedence over the Go module version. Local development builds use `0.1.0-dev+<revision>` (up to 12 characters) with a `-dirty` suffix for local changes. Without a revision they fall back to `0.1.0`.
+`forkeep version`, `forkeep --version`, and `forkeep -v` print the CLI version without contacting the daemon. Use `forkeep version --json` for `result.version`. A link-time `-X github.com/QuakeWang/forkeep/internal/version.Version=...` override takes precedence over the Go module version. The module version, including Go 1.24+ pseudo-versions and any `+dirty` suffix, takes precedence over the VCS revision. Only when the module version is empty or `(devel)` does Forkeep use `0.1.0-dev+<revision>` (up to 12 revision characters) with a `-dirty` suffix for local changes. Without a revision it falls back to `0.1.0`.
 
 `forkeep daemon status` checks the socket without starting the daemon. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
 
@@ -40,7 +40,7 @@ forkeep diff --task coder
 forkeep send --task coder --body-file /tmp/fix.md --json
 ```
 
-If the model name contains conflicting effort levels, or its effort conflicts with `--effort`, the command returns `effort_conflict`. Inspect `error.data.conflicting_efforts`, then use an exact model ID and one supported effort from `forkeep models --agent <id> --json`.
+If a natural-language model query contains conflicting effort tokens or a token conflicts with `--effort`, the command returns `effort_conflict` with `error.data.conflicting_efforts`. For an exact or parameterized model ID, an unsupported `--effort` returns `invalid_effort`. Check `error.data.supported_efforts` when available or run `forkeep models --agent <id> --json` to choose a supported effort.
 
 ### Worktrees, naming, and edit guards
 
