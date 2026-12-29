@@ -472,10 +472,7 @@ func (e *Engine) Models(ctx context.Context, req protocol.ModelsRequest) (protoc
 		if drv, ok := e.registry.Get(agent); ok {
 			agent = drv.ID()
 		}
-		if len(models) == 0 && len(warnings) > 0 && agent != "claude" && agent != "cursor" {
-			return protocol.ModelsResponse{}, catalog.CatalogUnavailableError(agent, req.Query, warnings)
-		}
-		res, err := catalog.ResolveModels(models, agent, req.Query, req.Effort)
+		res, err := catalog.ResolveDiscovered(models, warnings, agent, req.Query, req.Effort)
 		if err != nil {
 			return protocol.ModelsResponse{}, err
 		}

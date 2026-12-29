@@ -428,12 +428,7 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 		h.Write([]byte(entry.path))
 		h.Write([]byte{0})
 
-		if ctx.Err() != nil {
-			budgetCapped = true
-			h.Write([]byte{'\n'})
-			continue
-		}
-		if hashedFiles >= maxFiles || hashedBytes >= maxTotalBytes {
+		if ctx.Err() != nil || hashedFiles >= maxFiles || hashedBytes >= maxTotalBytes {
 			budgetCapped = true
 			h.Write([]byte{'\n'})
 			continue
@@ -443,15 +438,11 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 			if st.Mode().IsRegular() {
 				h.Write([]byte(strconv.FormatInt(st.Size(), 10)))
 				rem := min(int64(maxHashFileBytes), maxTotalBytes-hashedBytes)
-				if rem > 0 {
-					if f, err := os.Open(full); err == nil {
-						n, _ := io.CopyN(h, f, rem)
-						_ = f.Close()
-						hashedBytes += n
-						hashedFiles++
-					}
-				} else {
-					budgetCapped = true
+				if f, err := os.Open(full); err == nil {
+					n, _ := io.CopyN(h, f, rem)
+					_ = f.Close()
+					hashedBytes += n
+					hashedFiles++
 				}
 			} else if st.Mode()&os.ModeSymlink != 0 {
 				if tgt, lerr := os.Readlink(full); lerr == nil {
@@ -473,13 +464,20 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 	}
 }
 
+func gitStatusEntries(ctx context.Context, dir string) ([]statusEntry, error) {
+	status, err := runGitReadOnly(ctx, dir, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
+	if err != nil {
+		return nil, err
+	}
+	return parsePorcelainStatus(status), nil
+}
+
 func Snapshot(ctx context.Context, dir string) SnapshotInfo {
 	head, _ := resolveCommit(ctx, dir, "HEAD")
-	status, err := runGitReadOnly(ctx, dir, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
+	entries, err := gitStatusEntries(ctx, dir)
 	if err != nil {
 		return SnapshotInfo{HeadSHA: head}
 	}
-	entries := parsePorcelainStatus(status)
 	return buildSnapshotFromEntries(ctx, dir, head, entries, maxHashFiles, maxHashTotalBytes)
 }
 
@@ -623,7 +621,7 @@ func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bo
 		return SettleResult{IsGit: false}
 	}
 	head, _ := resolveCommit(ctx, root, "HEAD")
-	status, statusErr := runGitReadOnly(ctx, root, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
+	entries, statusErr := gitStatusEntries(ctx, root)
 	if statusErr != nil {
 		res := SettleResult{Snapshot: SnapshotInfo{HeadSHA: head}, IsGit: true}
 		if includeDiff {
@@ -631,7 +629,6 @@ func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bo
 		}
 		return res
 	}
-	entries := parsePorcelainStatus(status)
 	snap := buildSnapshotFromEntries(ctx, root, head, entries, maxHashFiles, maxHashTotalBytes)
 	res := SettleResult{Snapshot: snap, IsGit: true}
 	if !includeDiff {
@@ -642,10 +639,7 @@ func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bo
 		res.DiffErr = err
 		return res
 	}
-	diffRes, partial, diffErr := diffFromUntracked(ctx, root, ref, snap.UntrackedFiles, true)
-	res.Diff = diffRes
-	res.DiffPartial = partial
-	res.DiffErr = diffErr
+	res.Diff, res.DiffPartial, res.DiffErr = diffFromUntracked(ctx, root, ref, snap.UntrackedFiles, true)
 	return res
 }
 
@@ -662,12 +656,12 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 	if err != nil {
 		return DiffResult{}, err
 	}
-	status, err := runGitReadOnly(ctx, root, "status", "--porcelain", "-z", "-uall", "--ignore-submodules=none")
+	entries, err := gitStatusEntries(ctx, root)
 	if err != nil {
 		return DiffResult{}, err
 	}
 	var untracked []string
-	for _, entry := range parsePorcelainStatus(status) {
+	for _, entry := range entries {
 		if entry.code == "??" {
 			untracked = append(untracked, entry.path)
 		}

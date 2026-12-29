@@ -123,45 +123,31 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	case "result":
 		isErr, _ := raw["is_error"].(bool)
 		resText, _ := raw["result"].(string)
-		if isChild {
-			if isErr {
-				events = append(events, protocol.NormalizedEvent{
-					Timestamp:    now,
-					Kind:         protocol.EventError,
-					MessageScope: protocol.MessageScopeChild,
-					Text:         resText,
-					Raw:          append([]byte(nil), line...),
-				})
-			} else if strings.TrimSpace(resText) != "" {
-				events = append(events, protocol.NormalizedEvent{
-					Timestamp:    now,
-					Kind:         protocol.EventMessage,
-					MessagePhase: protocol.MessagePhaseCommentary,
-					MessageScope: protocol.MessageScopeChild,
-					Text:         resText,
-				})
-			}
-			return events
-		}
-		if isErr {
+		switch {
+		case isErr:
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:    now,
 				Kind:         protocol.EventError,
-				MessageScope: protocol.MessageScopeRoot,
+				MessageScope: scope,
 				Text:         resText,
 				Raw:          append([]byte(nil), line...),
 			})
-		} else if strings.TrimSpace(resText) != "" {
-			events = append(events, protocol.NormalizedEvent{
+		case strings.TrimSpace(resText) != "":
+			ev := protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventMessage,
 				MessagePhase:  protocol.MessagePhaseFinalAnswer,
-				MessageScope:  protocol.MessageScopeRoot,
+				MessageScope:  scope,
 				Text:          resText,
-				TurnCompleted: true,
-				Raw:           append([]byte(nil), line...),
-			})
-		} else {
+				TurnCompleted: !isChild,
+			}
+			if isChild {
+				ev.MessagePhase = protocol.MessagePhaseCommentary
+			} else {
+				ev.Raw = append([]byte(nil), line...)
+			}
+			events = append(events, ev)
+		case !isChild:
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventTurnCompleted,

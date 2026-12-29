@@ -804,15 +804,21 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if task.Status == protocol.TaskClosed {
 		return protocol.SpawnResponse{}, validateTaskRunnable(task)
 	}
+	checkIfDispatch := func(t protocol.Task, latest protocol.Dispatch) error {
+		if ifDispatchID == "" {
+			return nil
+		}
+		if currentID := cmp.Or(t.ActiveDispatchID, latest.ID); currentID != ifDispatchID {
+			return activeDispatchChangedErr(t, ifDispatchID, currentID)
+		}
+		return nil
+	}
 	prev, err := e.store.LatestDispatch(ctx, task.ID)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
-	if ifDispatchID != "" {
-		currentID := cmp.Or(task.ActiveDispatchID, prev.ID)
-		if currentID != ifDispatchID {
-			return protocol.SpawnResponse{}, activeDispatchChangedErr(task, ifDispatchID, currentID)
-		}
+	if err := checkIfDispatch(task, prev); err != nil {
+		return protocol.SpawnResponse{}, err
 	}
 	if task.Status == protocol.TaskRunning && !interrupt {
 		return protocol.SpawnResponse{}, validateTaskRunnable(task)
@@ -893,11 +899,8 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
-	if ifDispatchID != "" {
-		currentID := cmp.Or(task.ActiveDispatchID, previous.ID)
-		if currentID != ifDispatchID {
-			return protocol.SpawnResponse{}, activeDispatchChangedErr(task, ifDispatchID, currentID)
-		}
+	if err := checkIfDispatch(task, previous); err != nil {
+		return protocol.SpawnResponse{}, err
 	}
 	if reuseReq != nil {
 		kind, err = resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
@@ -1254,16 +1257,11 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		toolEditedFiles, toolEditedTotal := capStringSlice(res.ToolEditedFiles, maxReportChangedFiles)
 		var editEvidence string
 		if task.Mode != protocol.ModeReadonly {
+			incompleteStream := res.OutputIncomplete || res.SkippedOversizedStdout
 			switch {
-			case len(res.ToolEditedFiles) > 0:
-				if res.OutputIncomplete || res.SkippedOversizedStdout {
-					editEvidence = protocol.EditEvidencePartial
-				} else {
-					editEvidence = protocol.EditEvidenceProviderEvents
-				}
-			case driver.ReportsFileChanges(drv) && (res.OutputIncomplete || res.SkippedOversizedStdout):
+			case (len(res.ToolEditedFiles) > 0 || driver.ReportsFileChanges(drv)) && incompleteStream:
 				editEvidence = protocol.EditEvidencePartial
-			case driver.ReportsFileChanges(drv) && diffState == protocol.DiffStateOK && len(wsRes.Diff.ChangedFiles) == 0:
+			case len(res.ToolEditedFiles) > 0 || (driver.ReportsFileChanges(drv) && diffState == protocol.DiffStateOK && len(wsRes.Diff.ChangedFiles) == 0):
 				editEvidence = protocol.EditEvidenceProviderEvents
 			default:
 				editEvidence = protocol.EditEvidenceUnavailable
@@ -1290,32 +1288,34 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			awakePtr = &awakeSec
 		}
 		archiveMsg := cmp.Or(res.LastMessage, res.PartialMessage)
-		hasDiagnostics := res.HasStarted || res.StderrLines > 0 || res.StallWarningCount > 0 || res.ExitSignal != "" || res.OutputIncomplete ||
-			diffState == protocol.DiffStatePartial || diffState == protocol.DiffStateUnavailable
+		hasDiagnostics := res.HasStarted || diffState == protocol.DiffStatePartial || diffState == protocol.DiffStateUnavailable
 
 		var report *protocol.WorkerReport
-		if res.ExecStatus == protocol.ExecCompleted {
-			var outcome protocol.WorkOutcome
+		summaryReplaced := false
+		if res.ExecStatus == protocol.ExecCompleted || len(changedFiles) > 0 || len(toolEditedFiles) > 0 || archiveMsg != "" || usage != nil || usageTotal != nil || hasDiagnostics {
+			outcome, summary := protocol.OutcomeUnreported, archiveMsg
 			var outcomeSource protocol.OutcomeSource
-			var question, summary string
-			switch {
-			case res.StdinTruncated && !res.TurnCompleted:
-				outcome = protocol.OutcomeUnreported
-				summary = "(completed without confirmed turn completion after incomplete stdin delivery; inspect final_message_path or `forkeep logs`)"
-			case res.LastMessage == "":
-				outcome = protocol.OutcomeUnreported
+			var question string
+			if res.ExecStatus == protocol.ExecCompleted {
 				switch {
-				case res.SkippedOversizedStdout:
-					summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
-				case res.PartialMessage != "":
-					summary = "(completed without a confirmed final answer; only progress/commentary text was observed — inspect final_message_path or `forkeep logs`)"
+				case res.StdinTruncated && !res.TurnCompleted:
+					summary = "(completed without confirmed turn completion after incomplete stdin delivery; inspect final_message_path or `forkeep logs`)"
+					summaryReplaced = true
+				case res.LastMessage == "":
+					summaryReplaced = true
+					switch {
+					case res.SkippedOversizedStdout:
+						summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
+					case res.PartialMessage != "":
+						summary = "(completed without a confirmed final answer; only progress/commentary text was observed — inspect final_message_path or `forkeep logs`)"
+					default:
+						summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+					}
 				default:
-					summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
-				}
-			default:
-				outcome, outcomeSource, question, summary = supervisor.ParseWorkerFooterWithSource(res.LastMessage)
-				if summary == "" {
-					summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+					outcome, outcomeSource, question, summary = supervisor.ParseWorkerFooterWithSource(res.LastMessage)
+					if summary == "" {
+						summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+					}
 				}
 			}
 			report = &protocol.WorkerReport{
@@ -1339,31 +1339,11 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				ExitSignal:           res.ExitSignal,
 				OutputIncomplete:     res.OutputIncomplete,
 			}
-		} else if len(changedFiles) > 0 || len(toolEditedFiles) > 0 || archiveMsg != "" || usage != nil || usageTotal != nil || hasDiagnostics {
-			report = &protocol.WorkerReport{
-				Outcome:              protocol.OutcomeUnreported,
-				Summary:              archiveMsg,
-				ChangedFiles:         changedFiles,
-				ChangedFilesTotal:    changedTotal,
-				DiffStat:             diffStat,
-				DiffScope:            diffScope,
-				DiffState:            diffState,
-				ToolEditedFiles:      toolEditedFiles,
-				ToolEditedFilesTotal: toolEditedTotal,
-				EditEvidence:         editEvidence,
-				Usage:                usage,
-				UsageTotal:           usageTotal,
-				AwakeDurationSec:     awakePtr,
-				StderrLines:          res.StderrLines,
-				StallWarningCount:    res.StallWarningCount,
-				ExitSignal:           res.ExitSignal,
-				OutputIncomplete:     res.OutputIncomplete,
-			}
 		}
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
 		}
-		if report != nil && archiveMsg != "" && (len(archiveMsg) > supervisor.MaxSummaryBytes || (res.ExecStatus == protocol.ExecCompleted && (res.LastMessage == "" || (res.StdinTruncated && !res.TurnCompleted)))) {
+		if report != nil && archiveMsg != "" && (len(archiveMsg) > supervisor.MaxSummaryBytes || summaryReplaced) {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(archiveMsg)) {
 				report.FinalMessagePath = path

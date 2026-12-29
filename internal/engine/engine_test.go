@@ -2433,29 +2433,11 @@ func (codexScriptDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 
 func TestTurnCompletionPhasesAndLegacyDemotion(t *testing.T) {
 	ctx := context.Background()
-
-	// 1. Codex commentary-only exit-0 (no turn.completed) settles as unreported, preserving partial text in final_message.md.
-	eng1, repo1, brief1 := setupEngineTest(t, codexScriptDriver{
-		fakeDriver: fakeDriver{id: "codex"},
-		script:     `cat >/dev/null; printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Still investigating..."}}'`,
-	})
-	sp1, err := eng1.Spawn(ctx, protocol.SpawnRequest{Agent: "codex", Mode: protocol.ModeReadonly, SpecFile: brief1, Cwd: repo1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w1, err := eng1.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp1.DispatchID}, BudgetSec: 10})
-	if err != nil || !w1.AllSettled || w1.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
-		w1.Dispatches[0].WorkOutcome != protocol.OutcomeUnreported || w1.Dispatches[0].Report == nil ||
-		w1.Dispatches[0].Report.OutcomeSource != "" || !strings.Contains(w1.Dispatches[0].Report.Summary, "commentary") ||
-		w1.Dispatches[0].Report.FinalMessagePath == "" {
-		t.Fatalf("commentary-only exit-0: %+v err=%v", w1.Dispatches, err)
-	}
-	if raw, rerr := os.ReadFile(w1.Dispatches[0].Report.FinalMessagePath); rerr != nil || string(raw) != "Still investigating..." {
-		t.Fatalf("commentary final_message.md: %q err=%v", raw, rerr)
-	}
-
-	// 2. Multiple final_answer messages -> last wins; records explicit vs inferred outcome_source.
-	eng2, repo2, brief2 := setupEngineTest(t,
+	eng, repo, brief := setupEngineTest(t,
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "commentary"},
+			script:     `cat >/dev/null; printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Still investigating..."}}'`,
+		},
 		codexScriptDriver{
 			fakeDriver: fakeDriver{id: "explicit"},
 			script: `cat >/dev/null
@@ -2480,37 +2462,36 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execut
 printf '%s\n' '{"type":"turn.completed"}'`,
 		},
 	)
-	spExp, err := eng2.Spawn(ctx, protocol.SpawnRequest{Agent: "explicit", Mode: protocol.ModeReadonly, SpecFile: brief2, Cwd: repo2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wExp, _ := eng2.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spExp.DispatchID}, BudgetSec: 10})
-	if r := wExp.Dispatches[0].Report; r == nil || wExp.Dispatches[0].WorkOutcome != protocol.OutcomeFindingsReported ||
-		r.OutcomeSource != protocol.OutcomeSourceExplicit || r.Summary != "Second answer" {
-		t.Fatalf("explicit last final_answer: %+v", wExp.Dispatches[0])
-	}
 
-	spInf, err := eng2.Spawn(ctx, protocol.SpawnRequest{Agent: "inferred", Mode: protocol.ModeReadonly, SpecFile: brief2, Cwd: repo2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wInf, _ := eng2.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spInf.DispatchID}, BudgetSec: 10})
-	if r := wInf.Dispatches[0].Report; r == nil || wInf.Dispatches[0].WorkOutcome != protocol.OutcomeDone ||
-		r.OutcomeSource != protocol.OutcomeSourceInferred || r.Summary != "All edits verified." {
-		t.Fatalf("inferred final_answer: %+v", wInf.Dispatches[0])
-	}
-
-	// 3. Legacy untagged message before tool call + empty turn.completed -> unreported (not done).
-	spLeg, err := eng2.Spawn(ctx, protocol.SpawnRequest{Agent: "legacy", Mode: protocol.ModeReadonly, SpecFile: brief2, Cwd: repo2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wLeg, _ := eng2.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spLeg.DispatchID}, BudgetSec: 10})
-	if r := wLeg.Dispatches[0].Report; r == nil || wLeg.Dispatches[0].WorkOutcome != protocol.OutcomeUnreported || r.FinalMessagePath == "" {
-		t.Fatalf("legacy pre-tool message misclassified: %+v", wLeg.Dispatches[0])
-	}
-	if raw, rerr := os.ReadFile(wLeg.Dispatches[0].Report.FinalMessagePath); rerr != nil || string(raw) != "Running checks now..." {
-		t.Fatalf("legacy partial final_message.md: %q err=%v", raw, rerr)
+	for _, tc := range []struct {
+		agent        string
+		wantOutcome  protocol.WorkOutcome
+		wantSource   protocol.OutcomeSource
+		wantSummary  string
+		wantArchived string
+	}{
+		{"commentary", protocol.OutcomeUnreported, "", "commentary", "Still investigating..."},
+		{"explicit", protocol.OutcomeFindingsReported, protocol.OutcomeSourceExplicit, "Second answer", ""},
+		{"inferred", protocol.OutcomeDone, protocol.OutcomeSourceInferred, "All edits verified.", ""},
+		{"legacy", protocol.OutcomeUnreported, "", "commentary", "Running checks now..."},
+	} {
+		sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: tc.agent, Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
+		if err != nil {
+			t.Fatalf("%s spawn: %v", tc.agent, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].Report == nil {
+			t.Fatalf("%s wait: %+v err=%v", tc.agent, w.Dispatches, err)
+		}
+		r := w.Dispatches[0].Report
+		if w.Dispatches[0].WorkOutcome != tc.wantOutcome || r.OutcomeSource != tc.wantSource || !strings.Contains(r.Summary, tc.wantSummary) {
+			t.Fatalf("%s: outcome=%s source=%s summary=%q", tc.agent, w.Dispatches[0].WorkOutcome, r.OutcomeSource, r.Summary)
+		}
+		if tc.wantArchived != "" {
+			if raw, rerr := os.ReadFile(r.FinalMessagePath); rerr != nil || string(raw) != tc.wantArchived {
+				t.Fatalf("%s final_message.md (%q): %q err=%v", tc.agent, r.FinalMessagePath, raw, rerr)
+			}
+		}
 	}
 }
 
@@ -2607,34 +2588,18 @@ echo '{"type":"msg","text":"done\nOUTCOME: done"}'`, readyFile),
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(readyFile); err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("worker did not emit stderr in time")
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	// Poll briefly for supervisor stderr reader to observe the 2 lines while worker is still running.
-	var liveItem protocol.WaitDispatchItem
-	for time.Now().Before(deadline) {
-		wLive, werr := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 1})
-		if werr != nil || len(wLive.Dispatches) != 1 {
-			t.Fatalf("live wait: %+v err=%v", wLive, werr)
-		}
-		liveItem = wLive.Dispatches[0]
-		if liveItem.ExecStatus == protocol.ExecRunning && liveItem.StderrLines == 2 && liveItem.AwakeDurationSec != nil {
-			break
-		}
-		if liveItem.ExecStatus != protocol.ExecRunning {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if liveItem.ExecStatus != protocol.ExecRunning || liveItem.StderrLines != 2 || liveItem.AwakeDurationSec == nil {
-		t.Fatalf("expected live diagnostics while running: %+v", liveItem)
+	wLive, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 1})
+	if err != nil || len(wLive.Dispatches) != 1 || wLive.Dispatches[0].ExecStatus != protocol.ExecRunning ||
+		wLive.Dispatches[0].StderrLines != 2 || wLive.Dispatches[0].AwakeDurationSec == nil {
+		t.Fatalf("expected live diagnostics while running: %+v err=%v", wLive.Dispatches, err)
 	}
 	wDone, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
 	if err != nil || !wDone.AllSettled || wDone.Dispatches[0].Report == nil ||

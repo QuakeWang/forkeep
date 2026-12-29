@@ -983,53 +983,49 @@ func TestParseWorkerFooterWithSource(t *testing.T) {
 }
 
 func TestRunMessagePhasesFinalSelectionAndLegacyDemotion(t *testing.T) {
-	// 1. Codex commentary-only exit-0 (no turn.completed) leaves LastMessage empty and archives partial text.
-	art1 := t.TempDir()
-	res1 := Run(context.Background(), RunParams{
-		ArtifactDir: art1, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking repo..."}}'`,
-		}},
-	})
-	if res1.ExecStatus != protocol.ExecCompleted || res1.LastMessage != "" || res1.HasFinalAnswer || res1.PartialMessage != "Checking repo..." {
-		t.Fatalf("commentary-only run: %+v", res1)
-	}
-	if raw, err := os.ReadFile(filepath.Join(art1, "final_message.md")); err != nil || string(raw) != "Checking repo..." {
-		t.Fatalf("commentary final_message.md: %q err=%v", raw, err)
-	}
-
-	// 2. Multiple explicit final_answer messages with tool calls in between: last final_answer wins, even if followed by commentary.
-	res2 := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+	for _, tc := range []struct {
+		name, script, wantLast, wantPartial, wantArchive string
+	}{
+		{
+			name:        "commentary_only_exit0",
+			script:      `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking repo..."}}'`,
+			wantPartial: "Checking repo...",
+			wantArchive: "Checking repo...",
+		},
+		{
+			name: "multiple_final_answer_last_wins",
 			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Draft answer"}}'
 printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"go test"}}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Final verified answer\nOUTCOME: done"}}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Trailing commentary"}}'
 printf '%s\n' '{"type":"turn.completed"}'`,
-		}},
-	})
-	if res2.ExecStatus != protocol.ExecCompleted || !res2.HasFinalAnswer || res2.LastMessage != "Final verified answer\nOUTCOME: done" {
-		t.Fatalf("multiple final_answer run: %+v", res2)
-	}
-
-	// 3. Legacy untagged message before tool call + empty turn.completed is demoted (not confirmed final answer).
-	art3 := t.TempDir()
-	res3 := Run(context.Background(), RunParams{
-		ArtifactDir: art3, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			wantLast:    "Final verified answer\nOUTCOME: done",
+			wantArchive: "Final verified answer\nOUTCOME: done",
+		},
+		{
+			name: "legacy_pre_tool_demoted",
 			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Let me inspect files first."}}'
 printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
 printf '%s\n' '{"type":"turn.completed"}'`,
-		}},
-	})
-	if res3.ExecStatus != protocol.ExecCompleted || res3.LastMessage != "" || res3.HasFinalAnswer || res3.PartialMessage != "Let me inspect files first." {
-		t.Fatalf("legacy demoted run: %+v", res3)
-	}
-	if raw, err := os.ReadFile(filepath.Join(art3, "final_message.md")); err != nil || string(raw) != "Let me inspect files first." {
-		t.Fatalf("demoted final_message.md: %q err=%v", raw, err)
+			wantPartial: "Let me inspect files first.",
+			wantArchive: "Let me inspect files first.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			art := t.TempDir()
+			res := Run(context.Background(), RunParams{
+				ArtifactDir: art, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+				Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: tc.script}},
+			})
+			if res.ExecStatus != protocol.ExecCompleted || res.LastMessage != tc.wantLast || res.PartialMessage != tc.wantPartial {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+			if raw, err := os.ReadFile(filepath.Join(art, "final_message.md")); err != nil || string(raw) != tc.wantArchive {
+				t.Fatalf("final_message.md: %q err=%v, want %q", raw, err, tc.wantArchive)
+			}
+		})
 	}
 }
 
@@ -1206,8 +1202,8 @@ func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 		ArtifactDir:      t.TempDir(),
 		WorkDir:          t.TempDir(),
 		WallTimeout:      5 * time.Second,
-		PipeGraceTimeout: 50 * time.Millisecond,
-		PipeDrainTimeout: 100 * time.Millisecond,
+		pipeGraceTimeout: 50 * time.Millisecond,
+		pipeDrainTimeout: 100 * time.Millisecond,
 		Driver:           detachedPipeDriver{exe: exe, pidFile: pidFile},
 	})
 	if resPipe.ExecStatus != protocol.ExecCompleted || !resPipe.OutputIncomplete {

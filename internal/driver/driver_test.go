@@ -1025,58 +1025,48 @@ func TestClaudeParentToolUseIDScope(t *testing.T) {
 
 func TestModelDiscoveryPaginationAndScannerSafety(t *testing.T) {
 	ctx := context.Background()
-
-	// Codex repeated pagination cursor must fail as incomplete.
-	dRepeat := CodexDriver{Binary: fakeBinary(t, `
-read -r init; echo '{"id":1,"result":{}}'
-read -r ready
-read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"loop"}}'
-read -r req2; echo '{"id":3,"result":{"data":[{"id":"m2"}],"nextCursor":"loop"}}'`)}
-	if models, err := dRepeat.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "repeated pagination cursor") || len(models) != 0 {
-		t.Fatalf("expected repeated cursor failure, got models=%+v err=%v", models, err)
+	const codexInit = "read -r init; echo '{\"id\":1,\"result\":{}}'\nread -r ready\n"
+	for _, tc := range []struct {
+		name, script, wantSubstr string
+	}{
+		{
+			name: "repeated_cursor",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"loop\"}}'\n" +
+				"read -r req2; echo '{\"id\":3,\"result\":{\"data\":[{\"id\":\"m2\"}],\"nextCursor\":\"loop\"}}'",
+			wantSubstr: "repeated pagination cursor",
+		},
+		{
+			name: "page_limit",
+			script: codexInit +
+				"i=1; while read -r req; do id=$((i+1)); printf '{\"id\":%d,\"result\":{\"data\":[{\"id\":\"m%d\"}],\"nextCursor\":\"c%d\"}}\\n' \"$id\" \"$i\" \"$i\"; i=$((i+1)); done",
+			wantSubstr: "page limit",
+		},
+		{
+			name: "premature_eof",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"page2\"}}'\nread -r req2",
+			wantSubstr: "before completing",
+		},
+		{
+			name: "scanner_error",
+			script: codexInit +
+				"read -r req1; echo '{\"id\":2,\"result\":{\"data\":[{\"id\":\"m1\"}],\"nextCursor\":\"p2\"}}'\nread -r req2; head -c 4500000 /dev/zero | tr '\\0' 'a'; echo",
+		},
+	} {
+		d := CodexDriver{Binary: fakeBinary(t, tc.script)}
+		if models, err := d.ListModels(ctx); err == nil || len(models) != 0 || (tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr)) {
+			t.Errorf("codex %s: got models=%+v err=%v (want substr %q)", tc.name, models, err, tc.wantSubstr)
+		}
 	}
 
-	// Codex exceeding page limit while nextCursor remains non-empty must fail.
-	dPageLimit := CodexDriver{Binary: fakeBinary(t, `
-read -r init; echo '{"id":1,"result":{}}'
-read -r ready
-i=1
-while read -r req; do
-  id=$((i + 1))
-  printf '{"id":%d,"result":{"data":[{"id":"m%d"}],"nextCursor":"c%d"}}\n' "$id" "$i" "$i"
-  i=$((i + 1))
-done`)}
-	if models, err := dPageLimit.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "page limit") || len(models) != 0 {
-		t.Fatalf("expected page limit failure, got models=%+v err=%v", models, err)
-	}
-
-	// Codex premature EOF mid-pagination must fail.
-	dEOF := CodexDriver{Binary: fakeBinary(t, `
-read -r init; echo '{"id":1,"result":{}}'
-read -r ready
-read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"page2"}}'
-read -r req2`)}
-	if models, err := dEOF.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "before completing") || len(models) != 0 {
-		t.Fatalf("expected premature EOF failure, got models=%+v err=%v", models, err)
-	}
-
-	// Codex scanner error (line exceeding 4 MiB buffer) must fail rather than return partial models.
-	dScanErr := CodexDriver{Binary: fakeBinary(t, `
-read -r init; echo '{"id":1,"result":{}}'
-read -r ready
-read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"p2"}}'
-read -r req2; head -c 4500000 /dev/zero | tr '\0' 'a'; echo`)}
-	if models, err := dScanErr.ListModels(ctx); err == nil || len(models) != 0 {
-		t.Fatalf("expected codex scanner error, got models=%+v err=%v", models, err)
-	}
-
-	// Agy scanner error (line exceeding 1 MiB buffer) and empty exit-0 must fail.
-	agyScanErr := AgyDriver{Binary: fakeBinary(t, `printf 'm1\tModel 1\n'; head -c 1200000 /dev/zero | tr '\0' 'a'; echo`)}
-	if models, err := agyScanErr.ListModels(ctx); err == nil || len(models) != 0 {
-		t.Fatalf("expected agy scanner error, got models=%+v err=%v", models, err)
-	}
-	agyEmpty := AgyDriver{Binary: fakeBinary(t, `exit 0`)}
-	if models, err := agyEmpty.ListModels(ctx); err == nil || len(models) != 0 {
-		t.Fatalf("expected agy empty catalog error, got models=%+v err=%v", models, err)
+	for _, tc := range []struct{ name, script string }{
+		{"scanner_error", `printf 'm1\tModel 1\n'; head -c 1200000 /dev/zero | tr '\0' 'a'; echo`},
+		{"empty_exit_0", `exit 0`},
+	} {
+		d := AgyDriver{Binary: fakeBinary(t, tc.script)}
+		if models, err := d.ListModels(ctx); err == nil || len(models) != 0 {
+			t.Errorf("agy %s: expected error, got models=%+v err=%v", tc.name, models, err)
+		}
 	}
 }

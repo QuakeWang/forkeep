@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -74,21 +75,15 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 			continue
 		}
 		models, err := d.ListModels(ctx)
+		if err == nil && len(models) == 0 {
+			err = errors.New("returned no models")
+		}
 		if err != nil {
 			if len(cached.models) > 0 {
 				all = append(all, cached.models...)
 				warnings = append(warnings, fmt.Sprintf("%s live model refresh failed (%v); using cached catalog", d.ID(), err))
 			} else {
 				warnings = append(warnings, fmt.Sprintf("%s model discovery unavailable: %v", d.ID(), err))
-			}
-			continue
-		}
-		if len(models) == 0 {
-			if len(cached.models) > 0 {
-				all = append(all, cached.models...)
-				warnings = append(warnings, fmt.Sprintf("%s live model refresh returned no models; using cached catalog", d.ID()))
-			} else {
-				warnings = append(warnings, fmt.Sprintf("%s model discovery unavailable: returned no models", d.ID()))
 			}
 			continue
 		}
@@ -100,24 +95,25 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 	return all, warnings, nil
 }
 
-func CatalogUnavailableError(agentID, rawModel string, warnings []string) *protocol.ErrorBody {
-	detail := "model discovery failed or returned incomplete results"
-	if len(warnings) > 0 {
-		detail = strings.Join(warnings, "; ")
+func ResolveDiscovered(models []protocol.ModelInfo, warnings []string, agentID, rawModel, rawEffort string) (protocol.ResolvedModelInfo, error) {
+	agentID = normalizeAgentID(agentID)
+	if len(models) == 0 && len(warnings) > 0 && agentID != "claude" && agentID != "cursor" {
+		detail := strings.Join(warnings, "; ")
+		return protocol.ResolvedModelInfo{}, &protocol.ErrorBody{
+			Code:    "model_catalog_unavailable",
+			Message: fmt.Sprintf("Model catalog for %s is unavailable (%s); cannot validate model %q.", agentID, detail, rawModel),
+			Data: map[string]any{
+				"agent":    agentID,
+				"query":    rawModel,
+				"warnings": warnings,
+			},
+			NextSteps: []string{
+				fmt.Sprintf("Run `forkeep models --agent %s --refresh --json` or `forkeep doctor --json` to diagnose model discovery.", agentID),
+				"Omit --model to use the provider default once the agent CLI is healthy.",
+			},
+		}
 	}
-	return &protocol.ErrorBody{
-		Code:    "model_catalog_unavailable",
-		Message: fmt.Sprintf("Model catalog for %s is unavailable (%s); cannot validate model %q.", agentID, detail, rawModel),
-		Data: map[string]any{
-			"agent":    agentID,
-			"query":    rawModel,
-			"warnings": warnings,
-		},
-		NextSteps: []string{
-			fmt.Sprintf("Run `forkeep models --agent %s --refresh --json` or `forkeep doctor --json` to diagnose model discovery.", agentID),
-			"Omit --model to use the provider default once the agent CLI is healthy.",
-		},
-	}
+	return ResolveModels(models, agentID, rawModel, rawEffort)
 }
 
 func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
@@ -129,10 +125,7 @@ func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort str
 	if err != nil {
 		return protocol.ResolvedModelInfo{}, err
 	}
-	if len(models) == 0 && len(warnings) > 0 && agentID != "claude" && agentID != "cursor" {
-		return protocol.ResolvedModelInfo{}, CatalogUnavailableError(agentID, rawModel, warnings)
-	}
-	return ResolveModels(models, agentID, rawModel, rawEffort)
+	return ResolveDiscovered(models, warnings, agentID, rawModel, rawEffort)
 }
 
 // Cursor advertises composite model IDs, but accepts explicit overrides on unlisted base IDs.
