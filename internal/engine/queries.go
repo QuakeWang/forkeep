@@ -13,7 +13,6 @@ import (
 
 	"github.com/QuakeWang/forkeep/internal/catalog"
 	"github.com/QuakeWang/forkeep/internal/config"
-	"github.com/QuakeWang/forkeep/internal/driver"
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/store"
 	"github.com/QuakeWang/forkeep/internal/version"
@@ -139,11 +138,6 @@ func capStringSlice(items []string, limit int) ([]string, int) {
 	return items, 0
 }
 
-func capReportDiff(res workspace.DiffResult, ref string) ([]string, int, string) {
-	files, total := capStringSlice(res.ChangedFiles, maxReportChangedFiles)
-	return files, total, capDiffStat(res.DiffStat, ref, maxReportChangedFiles)
-}
-
 func capDiffStat(stat, ref string, maxLines int) string {
 	if stat == "" {
 		return ""
@@ -155,9 +149,6 @@ func capDiffStat(stat, ref string, maxLines int) string {
 	omitted := len(lines) - maxLines
 	out := append([]string(nil), lines[:maxLines]...)
 	hint := "forkeep diff --task " + ref + " --stat"
-	if ref == "" {
-		hint = "forkeep diff --task <id|name> --stat"
-	}
 	last := strings.TrimSpace(lines[len(lines)-1])
 	if strings.Contains(last, "file changed") || strings.Contains(last, "files changed") {
 		omitted--
@@ -173,6 +164,8 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 	allSettled := true
 	anySettled := false
 	items := make([]protocol.WaitDispatchItem, 0, len(ids))
+	tasks := make([]protocol.Task, 0, len(ids))
+	taskOK := make([]bool, 0, len(ids))
 	var runningIDs []string
 
 	for _, id := range ids {
@@ -184,6 +177,8 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			return protocol.WaitResponse{}, false, err
 		}
 		task, taskErr := e.store.GetTask(ctx, d.TaskID)
+		tasks = append(tasks, task)
+		taskOK = append(taskOK, taskErr == nil)
 		asOf := now
 		if d.ExecStatus.IsTerminal() && d.EndedAt > 0 {
 			asOf = d.EndedAt
@@ -249,13 +244,12 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 	}
 
 	var nextSteps []string
-	for _, it := range items {
+	for i, it := range items {
 		if !it.ExecStatus.IsTerminal() {
 			continue
 		}
-		tk, terr := e.store.GetTask(ctx, it.TaskID)
 		latestDisp, lerr := e.store.LatestDispatch(ctx, it.TaskID)
-		isCurrentDormant := terr == nil && tk.Status == protocol.TaskDormant && lerr == nil && latestDisp.ID == it.DispatchID
+		isCurrentDormant := taskOK[i] && tasks[i].Status == protocol.TaskDormant && lerr == nil && latestDisp.ID == it.DispatchID
 		// Always emit immutable task IDs in machine-generated commands so cross-repo runs never hit another repo's same-named task.
 		ref := it.TaskID
 		if it.WorkOutcome == protocol.OutcomeNeedsClarification {
@@ -272,8 +266,28 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				}
 			}
 			canResume := isCurrentDormant && it.ResumeCommand != ""
-			if isCurrentDormant && it.AgentID == "agy" && it.FailureKind == protocol.FailurePermissionDenied {
-				parts = append(parts, agyPermissionDeniedSteps(it, tk, latestDisp, canResume, e.paths.ConfigPath)...)
+			if isCurrentDormant && it.FailureKind == protocol.FailurePermissionDenied {
+				tk := tasks[i]
+				sandbox := cmp.Or(latestDisp.SandboxPolicy, defaultSandbox(tk.Mode))
+				parts = append(parts, fmt.Sprintf("Inspect the denied actions with `forkeep logs %s --json`.", it.DispatchID))
+				switch sandbox {
+				case protocol.SandboxReadonly:
+					switch {
+					case tk.Mode == protocol.ModeReadonly && canResume && tk.BaseCommit != "":
+						parts = append(parts, fmt.Sprintf("Run `forkeep send --task %s --promote-edit --body-file <file> --json` if edits or shell commands are needed.", ref))
+					case tk.BaseCommit == "":
+						parts = append(parts, "Spawn a new `--mode edit --worktree current --allow-in-place-no-git` task if edits or shell commands are needed.")
+					case workspace.IsEmptyTreeSHA(tk.BaseCommit):
+						parts = append(parts, "Spawn a new `--mode edit --worktree current` task (isolated worktrees require an initial commit) if edits or shell commands are needed.")
+					default:
+						parts = append(parts, "Spawn a new `--mode edit` task if edits or shell commands are needed.")
+					}
+				case protocol.SandboxWorkspaceWrite:
+					parts = append(parts, fmt.Sprintf("Check workspace scope and `writable_dirs` in `%s`.", cmp.Or(e.paths.ConfigPath, "~/.forkeep/config.json")))
+				}
+				if canResume {
+					parts = append(parts, fmt.Sprintf("To take over interactively, run `%s` from `resume_command`.", it.ResumeCommand))
+				}
 			} else if isCurrentDormant && it.FailureKind == protocol.FailureSafetyPolicy {
 				parts = append(parts, fmt.Sprintf("Inspect the safety policy rejection with `forkeep logs %s --json`. Rephrase the prompt or narrow the scope before retrying. For authorized security work, check your provider's policy and access requirements.", it.DispatchID))
 			} else if canResume && it.ExecStatus == protocol.ExecTimedOut {
@@ -308,43 +322,6 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		Dispatches: items,
 		NextSteps:  nextSteps,
 	}, anySettled, nil
-}
-
-func agyPermissionDeniedSteps(it protocol.WaitDispatchItem, tk protocol.Task, latestDisp protocol.Dispatch, canResume bool, configPath string) []string {
-	steps := []string{fmt.Sprintf("Inspect the denied actions with `forkeep logs %s --json`.", it.DispatchID)}
-	sandbox := latestDisp.SandboxPolicy
-	if sandbox == "" {
-		if tk.Mode == protocol.ModeReadonly {
-			sandbox = protocol.SandboxReadonly
-		} else {
-			sandbox = protocol.SandboxWorkspaceWrite
-		}
-	}
-	switch sandbox {
-	case protocol.SandboxReadonly:
-		if tk.Mode == protocol.ModeReadonly && canResume && tk.BaseCommit != "" {
-			steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or run `forkeep send --task %s --promote-edit --body-file <file> --json` if edits or shell commands are needed.", it.TaskID))
-		} else {
-			cwdFlag := ""
-			if cwd := cmp.Or(tk.RepoRoot, tk.WorktreePath); cwd != "" {
-				cwdFlag = " --cwd " + driver.ShellQuote(cwd)
-			}
-			switch {
-			case tk.BaseCommit == "":
-				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or opt in to in-place editing in this non-Git directory with `forkeep spawn --agent agy --mode edit --worktree current --allow-in-place-no-git%s --spec-file <file> --json`.", cwdFlag))
-			case workspace.IsEmptyTreeSHA(tk.BaseCommit):
-				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or spawn an in-place edit task (isolated worktrees require an initial commit) with `forkeep spawn --agent agy --mode edit --worktree current%s --spec-file <file> --json`.", cwdFlag))
-			default:
-				steps = append(steps, fmt.Sprintf("Limit follow-ups to file reads, or spawn an edit task with `forkeep spawn --agent agy --mode edit%s --spec-file <file> --json`.", cwdFlag))
-			}
-		}
-	case protocol.SandboxWorkspaceWrite:
-		steps = append(steps, fmt.Sprintf("Check workspace scope and `writable_dirs` in `%s`.", cmp.Or(configPath, "~/.forkeep/config.json")))
-	}
-	if canResume {
-		steps = append(steps, fmt.Sprintf("To take over interactively, run `%s` from `resume_command`.", it.ResumeCommand))
-	}
-	return steps
 }
 
 func (e *Engine) Logs(ctx context.Context, req protocol.LogsRequest) (protocol.LogsResponse, error) {
@@ -485,12 +462,7 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 	drivers := e.registry.All()
 	agents := make([]protocol.HealthReport, 0, len(drivers))
 	for _, d := range drivers {
-		report := d.ProbeHealth(ctx)
-		if d.ID() == "codex" {
-			disableMCP := e.cfg.CodexDisableMCP()
-			report.DisableMCP = &disableMCP
-		}
-		agents = append(agents, report)
+		agents = append(agents, d.ProbeHealth(ctx))
 	}
 	var dirs []protocol.WritableDirReport
 	for _, dir := range e.cfg.WritableDirs {

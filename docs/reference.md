@@ -112,7 +112,7 @@ forkeep daemon status
 
 `FORKEEP_HOME` defaults to `~/.forkeep` and contains `config.json` (optional), `state.db`, `worktrees/`, and `dispatches/<dispatch_id>/` (prompt, stdout, stderr, normalized events, and archived `final_message.md`). Use `FORKEEP_SOCK` to override the Unix socket path. Worker nesting starts at depth `0`, and nested spawns read `FORKEEP_DEPTH` from the environment.
 
-Forkeep upgrades SQLite databases with `user_version = 0` to version 1 on open. It preserves existing service tiers and leaves unknown historical timeout values as SQL `NULL`. A newer database version requires a newer Forkeep binary.
+`state.db` uses SQLite schema version 1 (`v0.1.0+`). Opening a database created by a newer schema version fails closed and requires upgrading the Forkeep binary; pre-`v0.1.0` schema databases are unsupported and require a fresh `FORKEEP_HOME`.
 
 ### Default `config.json`
 

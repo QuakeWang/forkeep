@@ -100,7 +100,7 @@ func TestGCArtifacts(t *testing.T) {
 
 func TestGCArtifactsLive(t *testing.T) {
 	e, _, _ := setupEngineTest(t)
-	for _, id := range []string{"active", "orphan", "running", "dormant"} {
+	for _, id := range []string{"active", "orphan", "stream", "running", "dormant"} {
 		dir := filepath.Join(e.paths.DispatchesDir, id)
 		seedArtifactDispatch(t, e, id, dir, 1)
 		writeArtifact(t, dir, "raw.stdout.log", id)
@@ -112,41 +112,26 @@ func TestGCArtifactsLive(t *testing.T) {
 	}
 	e.active["active"] = &activeProcess{}
 	e.orphans["orphan"] = "task_orphan"
+	_, unsub := e.SubscribeLogs("stream")
 	resp := runArtifactGC(t, e, protocol.GCArtifactsRequest{})
-	if len(resp.Items) != 2 || resp.ReclaimedBytes != 0 {
+	if len(resp.Items) != 3 || resp.ReclaimedBytes != 0 {
 		t.Fatalf("live dispatches: %+v", resp)
 	}
-	for i, id := range []string{"active", "orphan"} {
+	for i, id := range []string{"active", "orphan", "stream"} {
 		item := resp.Items[i]
 		if item.DispatchID != id || item.Action != "retained_active" || item.Reason == "" || len(item.Files) > 0 {
 			t.Fatalf("unexpected retained item: %+v", item)
 		}
 	}
-	for _, id := range []string{"active", "orphan", "running", "dormant"} {
+	for _, id := range []string{"active", "orphan", "stream", "running", "dormant"} {
 		checkArtifact(t, filepath.Join(e.paths.DispatchesDir, id), "raw.stdout.log", id)
 	}
-}
-
-func TestGCArtifactsStreamingLogs(t *testing.T) {
-	e, _, _ := setupEngineTest(t)
-	dir := filepath.Join(e.paths.DispatchesDir, "disp")
-	seedArtifactDispatch(t, e, "disp", dir, 1)
-	writeArtifact(t, dir, "events.ndjson", "{}\n")
-
-	_, unsub := e.SubscribeLogs("disp")
-	resp := runArtifactGC(t, e, protocol.GCArtifactsRequest{})
-	if len(resp.Items) != 1 || resp.Items[0].Action != "retained_active" ||
-		!strings.Contains(resp.Items[0].Reason, "streaming logs") || resp.ReclaimedBytes != 0 {
-		t.Fatalf("cleanup during replay: %+v", resp)
-	}
-	checkArtifact(t, dir, "events.ndjson", "{}\n")
 	unsub()
-	resp = runArtifactGC(t, e, protocol.GCArtifactsRequest{})
-	if len(resp.Items) != 1 || resp.Items[0].Action != "removed" || resp.ReclaimedBytes != 3 {
-		t.Fatalf("cleanup after replay: %+v", resp)
+	if resp = runArtifactGC(t, e, protocol.GCArtifactsRequest{}); len(resp.Items) != 3 || resp.Items[2].Action != "removed" || resp.ReclaimedBytes != 6 {
+		t.Fatalf("cleanup after unsub: %+v", resp)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "events.ndjson")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("event log still present: %v", err)
+	if _, err := os.Stat(filepath.Join(e.paths.DispatchesDir, "stream", "raw.stdout.log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stream log still present: %v", err)
 	}
 }
 
@@ -442,7 +427,7 @@ func TestLogsMissingArtifacts(t *testing.T) {
 					t.Fatalf("Logs(%+v) = %+v, %v", req, resp, err)
 				}
 				if id == "missing" {
-					if !strings.Contains(resp.Note, "forkeep gc --artifacts") || !strings.Contains(resp.Note, "never written") {
+					if resp.Note == "" || !strings.Contains(resp.Note, "forkeep gc --artifacts") {
 						t.Errorf("missing diagnostic: %+v", resp)
 					}
 				} else if resp.Note != "" {

@@ -34,54 +34,28 @@ func openV1(t *testing.T, path string) *Store {
 }
 
 func TestOpenSchemaVersion(t *testing.T) {
-	ctx := context.Background()
-	// Verify v0 -> v1 migration both with and without resolved_service_tier, keeping legacy timeouts NULL.
-	for _, tier := range []string{"", "fast"} {
-		path := filepath.Join(t.TempDir(), "state.db")
-		s := openV1(t, path)
-		legacy := protocol.Dispatch{ID: "old", TaskID: "task", ResolvedServiceTier: tier}
-		if err := s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false); err != nil {
-			t.Fatal(err)
-		}
-		ddl := `PRAGMA journal_mode = DELETE;
-			ALTER TABLE dispatches DROP COLUMN effective_wall_timeout_sec;
-			ALTER TABLE dispatches DROP COLUMN effective_idle_timeout_sec;
-			PRAGMA user_version = 0;`
-		if tier == "" {
-			ddl += "ALTER TABLE dispatches DROP COLUMN resolved_service_tier;"
-		}
-		if _, err := s.db.Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		upgraded := openV1(t, path)
-		got, err := upgraded.GetDispatch(ctx, legacy.ID)
-		if err != nil || got.ResolvedServiceTier != tier || got.EffectiveWallTimeoutSec != nil || got.EffectiveIdleTimeoutSec != nil {
-			t.Fatalf("tier=%q legacy dispatch = %+v, %v", tier, got, err)
-		}
-		// Reject user_version = 2 without mutating DB header or creating WAL sidecars.
-		if _, err := upgraded.db.Exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2"); err != nil {
-			t.Fatal(err)
-		}
-		if err := upgraded.Close(); err != nil {
-			t.Fatal(err)
-		}
-		before, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		const want = "incompatible state database schema version 2 (supported: 1); upgrade forkeep"
-		if s, err := Open(path); s != nil || err == nil || err.Error() != want {
-			t.Fatalf("opening future schema = %v, %v", s, err)
-		}
-		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
-			t.Fatalf("future database changed: %v", err)
-		}
-		if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("unexpected -wal file: %v", err)
-		}
+	path := filepath.Join(t.TempDir(), "state.db")
+	s := openV1(t, path)
+	// Reject user_version = 2 without mutating DB header or creating WAL sidecars.
+	if _, err := s.db.Exec("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "incompatible state database schema version 2 (supported: 1); upgrade forkeep"
+	if s, err := Open(path); s != nil || err == nil || err.Error() != want {
+		t.Fatalf("opening future schema = %v, %v", s, err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("future database changed: %v", err)
+	}
+	if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected -wal file: %v", err)
 	}
 
 	// Reject future schema with pending WAL (including URI-sensitive '#' path) without checkpointing.
@@ -98,47 +72,37 @@ func TestOpenSchemaVersion(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "state.db")
-	before := make(map[string][]byte, 2)
+	walPath := filepath.Join(dir, "state.db")
+	beforeWAL := make(map[string][]byte, 2)
 	for _, suffix := range []string{"", "-wal"} {
 		data, err := os.ReadFile(source + suffix)
 		if err != nil || len(data) == 0 {
 			t.Fatalf("reading %s: %d bytes, %v", source+suffix, len(data), err)
 		}
-		before[suffix] = data
-		if err := os.WriteFile(path+suffix, data, 0o600); err != nil {
+		beforeWAL[suffix] = data
+		if err := os.WriteFile(walPath+suffix, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if s, err := Open(path); s != nil || err == nil || !strings.Contains(err.Error(), "schema version 2") {
+	if s, err := Open(walPath); s != nil || err == nil || !strings.Contains(err.Error(), "schema version 2") {
 		t.Fatalf("opening future WAL schema = %v, %v", s, err)
 	}
 	for _, suffix := range []string{"", "-wal"} {
-		if after, err := os.ReadFile(path + suffix); err != nil || !bytes.Equal(before[suffix], after) {
+		if after, err := os.ReadFile(walPath + suffix); err != nil || !bytes.Equal(beforeWAL[suffix], after) {
 			t.Fatalf("future %s changed: %v", suffix, err)
 		}
 	}
 }
 
 func TestDispatchServiceTier(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "state.db")
+	ctx, path := context.Background(), filepath.Join(t.TempDir(), "state.db")
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	s, err := Open(path)
-	check(err)
-	legacy := protocol.Dispatch{ID: "old", TaskID: "old", ResolvedEffort: "high"}
-	check(s.CreateTaskAndDispatch(ctx, protocol.Task{ID: legacy.TaskID}, legacy, false))
-	_, err = s.db.Exec("ALTER TABLE dispatches DROP COLUMN resolved_service_tier")
-	check(err)
-	check(s.Close())
-
-	s, err = Open(path)
-	check(err)
+	s := openV1(t, path)
 	task := protocol.Task{ID: "task", Status: protocol.TaskDormant, SessionAgentID: "codex", ProviderSessionID: "s1"}
 	first := protocol.Dispatch{ID: "first", TaskID: task.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
 		AgentID: "codex", ProviderSessionID: "s1", ResolvedServiceTier: "fast", ExecStatus: protocol.ExecCompleted}
@@ -148,19 +112,18 @@ func TestDispatchServiceTier(t *testing.T) {
 		{ID: "retry", Kind: protocol.DispatchRetry, ProviderSessionID: "s2", ResolvedServiceTier: "default"},
 	} {
 		next.TaskID, next.AgentID, next.ExecStatus = task.ID, "codex", protocol.ExecRunning
-		_, err = s.StartFollowupOrRetryDispatch(ctx, task.ID, next, next.Kind == protocol.DispatchRetry, false, false)
-		check(err)
-		_, err = s.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0)
+		check(s.StartFollowupOrRetryDispatch(ctx, task.ID, next, next.Kind == protocol.DispatchRetry, false, false))
+		_, err := s.SettleDispatch(ctx, next.ID, protocol.ExecCompleted, nil, nil, "", "", "", 0)
 		check(err)
 	}
 	check(s.Close())
 
-	s, err = Open(path)
+	s, err := Open(path)
 	check(err)
 	defer s.Close()
-	for id, want := range map[string]string{"old": "", "first": "fast", "send": "", "retry": "default"} {
+	for id, want := range map[string]string{"first": "fast", "send": "", "retry": "default"} {
 		got, err := s.GetDispatch(ctx, id)
-		if err != nil || got.ResolvedServiceTier != want || (id == "old" && got.ResolvedEffort != "high") {
+		if err != nil || got.ResolvedServiceTier != want {
 			t.Errorf("dispatch %s: got %+v, %v, want tier %q", id, got, err, want)
 		}
 	}
@@ -231,12 +194,7 @@ func TestListGCTargetTasksSharedPaths(t *testing.T) {
 }
 
 func TestListGCArtifactCandidates(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	ctx, s := context.Background(), newDispatchStore(t)
 	for _, id := range []string{"b", "a", "activity", "start", "task", "zero", "negative", "recent", "dormant", "running", "active", "live", "empty", "unknown"} {
 		task := protocol.Task{ID: "task_" + id, RepoRoot: "/repo", Placement: protocol.PlacementCurrent, Status: protocol.TaskClosed, UpdatedAt: 99}
 		d := protocol.Dispatch{ID: id, TaskID: task.ID, ExecStatus: protocol.ExecCompleted, ArtifactDir: "/logs/" + id, EndedAt: 10}
@@ -299,12 +257,7 @@ func TestListGCArtifactCandidates(t *testing.T) {
 }
 
 func TestDormantCurrentTasks(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	ctx, s := context.Background(), newDispatchStore(t)
 	if got, err := s.CloseDormantTasksIfIdle(ctx, nil, DormantFilter{}); err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty batch = %v, %v", got, err)
 	}
@@ -370,7 +323,7 @@ func TestDormantCurrentTasks(t *testing.T) {
 	}
 	// A dispatch started after listing must prevent the conditional update.
 	d := protocol.Dispatch{ID: "next", TaskID: "b", ExecStatus: protocol.ExecRunning, StartedAt: 10}
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, "b", d, false, false, false); err != nil {
+	if err := s.StartFollowupOrRetryDispatch(ctx, "b", d, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	closed, err := s.CloseDormantTasksIfIdle(ctx, targets, filter)
@@ -464,14 +417,8 @@ func TestDispatchFailureClassification(t *testing.T) {
 }
 
 func TestPreviousSessionUsage(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	ctx, s := context.Background(), newDispatchStore(t)
 
-	old := &protocol.TokenUsage{InputTokens: 10}
 	total := &protocol.TokenUsage{InputTokens: 15, OutputTokens: 4, ReasoningOutputTokens: 2}
 	latest := &protocol.TokenUsage{InputTokens: 3}
 	for _, tc := range []struct {
@@ -479,17 +426,15 @@ func TestPreviousSessionUsage(t *testing.T) {
 		kind               protocol.DispatchKind
 		report             *protocol.WorkerReport
 		want               *protocol.TokenUsage
-		legacy             bool
 	}{
-		{"first", "codex", "s1", protocol.DispatchInitial, &protocol.WorkerReport{Usage: old}, nil, false},
-		{"transition", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{Usage: &protocol.TokenUsage{InputTokens: 5}, UsageTotal: total}, old, true},
-		{"no-usage", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{Summary: "no usage"}, total, false},
-		{"no-report", "codex", "s1", protocol.DispatchFollowup, nil, total, false},
-		{"reset", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{UsageTotal: latest}, total, false},
-		{"after-reset", "codex", "s1", protocol.DispatchFollowup, nil, latest, false},
-		{"new-session", "codex", "s2", protocol.DispatchRetry, nil, nil, false},
-		{"new-agent", "other", "s1", protocol.DispatchRetry, nil, nil, false},
-		{"unbound-retry", "codex", "", protocol.DispatchRetry, nil, nil, false},
+		{"first", "codex", "s1", protocol.DispatchInitial, &protocol.WorkerReport{UsageTotal: total}, nil},
+		{"no-usage", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{Summary: "no usage"}, total},
+		{"no-report", "codex", "s1", protocol.DispatchFollowup, nil, total},
+		{"reset", "codex", "s1", protocol.DispatchFollowup, &protocol.WorkerReport{UsageTotal: latest}, total},
+		{"after-reset", "codex", "s1", protocol.DispatchFollowup, nil, latest},
+		{"new-session", "codex", "s2", protocol.DispatchRetry, nil, nil},
+		{"new-agent", "other", "s1", protocol.DispatchRetry, nil, nil},
+		{"unbound-retry", "codex", "", protocol.DispatchRetry, nil, nil},
 	} {
 		d := protocol.Dispatch{ID: tc.id, TaskID: "task", SeqNo: 1, Kind: tc.kind, AgentID: tc.agent, ProviderSessionID: tc.session, ExecStatus: protocol.ExecRunning}
 		if d.Kind == protocol.DispatchInitial {
@@ -497,42 +442,37 @@ func TestPreviousSessionUsage(t *testing.T) {
 			if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
 				t.Fatal(err)
 			}
-		} else if _, err := s.StartFollowupOrRetryDispatch(ctx, d.TaskID, d, d.Kind == protocol.DispatchRetry, false, false); err != nil {
+		} else if err := s.StartFollowupOrRetryDispatch(ctx, d.TaskID, d, d.Kind == protocol.DispatchRetry, false, false); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := s.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, tc.report, nil, "", "", "", 0); err != nil || !ok {
 			t.Fatalf("settle %s: %v, %v", d.ID, ok, err)
 		}
-		got, legacy, err := s.PreviousSessionUsage(ctx, d.ID)
-		if err != nil || !reflect.DeepEqual(got, tc.want) || legacy != tc.legacy {
-			t.Fatalf("%s: got (%+v, %t, %v), want (%+v, %t, nil)", d.ID, got, legacy, err, tc.want, tc.legacy)
+		got, err := s.PreviousSessionUsage(ctx, d.ID)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: got (%+v, %v), want (%+v, nil)", d.ID, got, err, tc.want)
 		}
 	}
 	missing := protocol.Dispatch{ID: "missing", TaskID: "task", Kind: protocol.DispatchFollowup, AgentID: "codex"}
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, missing.TaskID, missing, false, false, false); err != nil {
+	if err := s.StartFollowupOrRetryDispatch(ctx, missing.TaskID, missing, false, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.PreviousSessionUsage(ctx, missing.ID); err == nil {
+	if _, err := s.PreviousSessionUsage(ctx, missing.ID); err == nil {
 		t.Fatal("expected error for followup without a session ID")
 	}
-	if _, _, err := s.PreviousSessionUsage(ctx, "unknown"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.PreviousSessionUsage(ctx, "unknown"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	if _, err := s.db.ExecContext(ctx, "UPDATE dispatches SET report_json = '{' WHERE id = 'reset'"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.PreviousSessionUsage(ctx, "after-reset"); err == nil {
+	if _, err := s.PreviousSessionUsage(ctx, "after-reset"); err == nil {
 		t.Fatal("expected error for invalid baseline JSON")
 	}
 }
 
 func TestListTasksWithLatestDispatchLimit(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	ctx, s := context.Background(), newDispatchStore(t)
 	for i := 0; i < 52; i++ {
 		task := protocol.Task{ID: fmt.Sprintf("task_%d", i), RepoRoot: "/repoA", Status: protocol.TaskDormant, UpdatedAt: int64(i)}
 		switch i {
@@ -563,8 +503,9 @@ func TestListTasksWithLatestDispatchLimit(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM dispatches WHERE task_id = 'task_51'"); err != nil {
 		t.Fatal(err)
 	}
-	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 1)
-	if err != nil || total != 50 || len(rows) != 1 || rows[0].Task.ID != "task_51" || rows[0].LatestDispatch != nil {
+	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "/repoA", true, 2)
+	if err != nil || total != 50 || len(rows) != 2 || rows[0].Task.ID != "task_51" || rows[0].LatestDispatch != nil ||
+		rows[1].LatestDispatch == nil || rows[1].LatestDispatch.ID != "disp_task_50" {
 		t.Fatalf("filtered rows=%+v, total=%d, err=%v", rows, total, err)
 	}
 	rows, total, err = s.ListTasksWithLatestDispatch(ctx, "/missing", true, 0)
@@ -573,37 +514,8 @@ func TestListTasksWithLatestDispatchLimit(t *testing.T) {
 	}
 }
 
-func TestListTasksWithMissingDispatch(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	for i, id := range []string{"complete", "missing"} {
-		task := protocol.Task{ID: id, Status: protocol.TaskDormant, UpdatedAt: int64(i)}
-		d := protocol.Dispatch{ID: "disp_" + id, TaskID: id, ExecStatus: protocol.ExecCompleted}
-		if err := s.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM dispatches WHERE task_id = 'missing'"); err != nil {
-		t.Fatal(err)
-	}
-	rows, total, err := s.ListTasksWithLatestDispatch(ctx, "", false, 10)
-	if err != nil || total != 2 || len(rows) != 2 || rows[0].Task.ID != "missing" || rows[0].LatestDispatch != nil ||
-		rows[1].LatestDispatch == nil || rows[1].LatestDispatch.ID != "disp_complete" {
-		t.Fatalf("unexpected summaries: %+v, err=%v", rows, err)
-	}
-}
-
 func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
-	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	ctx, s := context.Background(), newDispatchStore(t)
 
 	// Create open named tasks across repos; duplicate in same repo must fail with ErrNameExists.
 	t1 := protocol.Task{ID: "task_a1", Name: "coder", RepoRoot: "/repoA", Status: protocol.TaskDormant, SessionAgentID: "codex", UpdatedAt: 10}
@@ -639,13 +551,13 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	}
 
 	// RecentDispatchStatuses returns newest-first statuses.
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_2", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
+	if err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_2", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SettleDispatch(ctx, "disp_a2_2", protocol.ExecTimedOut, nil, nil, "timeout", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_3", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
+	if err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_3", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SettleDispatch(ctx, "disp_a2_3", protocol.ExecCrashed, nil, nil, "crash", "", "", 0); err != nil {
@@ -653,16 +565,16 @@ func TestTaskNamePartialUniquenessFiltersAndStopFencing(t *testing.T) {
 	}
 	gotStatuses, err := s.RecentDispatchStatuses(ctx, "task_a2", 3)
 	wantStatuses := []RecentDispatchOutcome{
-		{ExecStatus: protocol.ExecCrashed, ErrorMessage: "crash"},
-		{ExecStatus: protocol.ExecTimedOut, ErrorMessage: "timeout"},
-		{ExecStatus: protocol.ExecCompleted},
+		{ID: "disp_a2_3", ExecStatus: protocol.ExecCrashed, ErrorMessage: "crash"},
+		{ID: "disp_a2_2", ExecStatus: protocol.ExecTimedOut, ErrorMessage: "timeout"},
+		{ID: "disp_a2", ExecStatus: protocol.ExecCompleted},
 	}
 	if err != nil || !reflect.DeepEqual(gotStatuses, wantStatuses) {
 		t.Fatalf("RecentDispatchStatuses = %v, want %v (err=%v)", gotStatuses, wantStatuses, err)
 	}
 
 	// StopDispatch fences the dispatch as stopped without releasing the task lease until ReleaseTaskDispatch runs.
-	if _, err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_4", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, false, false, false); err != nil {
+	if err := s.StartFollowupOrRetryDispatch(ctx, "task_a2", protocol.Dispatch{ID: "disp_a2_4", TaskID: "task_a2", ExecStatus: protocol.ExecRunning}, false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, stopped, err := s.StopDispatch(ctx, "disp_a2_4", "test_stop", 0); err != nil || !stopped {

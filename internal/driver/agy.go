@@ -20,9 +20,11 @@ type AgyDriver struct {
 
 const agyDisableAutoUpdateEnv = "AGY_CLI_DISABLE_AUTO_UPDATE=true"
 
-func (AgyDriver) ID() string                 { return "agy" }
-func (d AgyDriver) BinaryName() string       { return cmp.Or(d.Binary, d.ID()) }
-func (AgyDriver) SupportsWritableDirs() bool { return true }
+func (AgyDriver) ID() string           { return "agy" }
+func (d AgyDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
+func (AgyDriver) Capabilities() Capabilities {
+	return Capabilities{WritableDirs: true}
+}
 
 func (d AgyDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName(), agyDisableAutoUpdateEnv)
@@ -84,13 +86,11 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return nil
 	}
-	now := time.Now().Unix()
 	evName, _ := raw["event"].(string)
 	switch evName {
 	case "init":
 		if cid, _ := raw["conversation_id"].(string); cid != "" {
 			return []protocol.NormalizedEvent{{
-				Timestamp:         now,
 				Kind:              protocol.EventSessionBound,
 				ProviderSessionID: cid,
 				Raw:               append([]byte(nil), line...),
@@ -106,7 +106,6 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			// Emit session binding idempotently if init was missed.
 			if idx, ok := su["step_index"].(float64); ok && idx == 0 {
 				events = append(events, protocol.NormalizedEvent{
-					Timestamp:         now,
 					Kind:              protocol.EventSessionBound,
 					ProviderSessionID: cid,
 				})
@@ -119,7 +118,7 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		case "", "user_input", "agent_response", "system_message":
 			return events
 		case "tool":
-			ev := protocol.NormalizedEvent{Timestamp: now, Kind: protocol.EventToolCall}
+			ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall}
 			if idx, ok := su["step_index"].(float64); ok && idx >= 0 && float64(int64(idx)) == idx {
 				ev.ToolID = fmt.Sprintf("step:%d", int64(idx))
 			}
@@ -139,7 +138,7 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		default:
 			if state == "ACTIVE" {
 				events = append(events, protocol.NormalizedEvent{
-					Timestamp: now, Kind: protocol.EventToolCall, Text: cmp.Or(name, stepType),
+					Kind: protocol.EventToolCall, Text: cmp.Or(name, stepType),
 				})
 			}
 		}
@@ -152,48 +151,40 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		var events []protocol.NormalizedEvent
 		if cid, _ := res["conversation_id"].(string); cid != "" {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:         now,
 				Kind:              protocol.EventSessionBound,
 				ProviderSessionID: cid,
 			})
 		}
 		// Only the cumulative result counts. Step usage would be added again by the supervisor.
 		if u := parseAgyUsage(res["usage"]); u != nil {
-			events = append(events, protocol.NormalizedEvent{Timestamp: now, Kind: protocol.EventUsage, Usage: u})
+			events = append(events, protocol.NormalizedEvent{Kind: protocol.EventUsage, Usage: u})
 		}
 		status, _ := res["status"].(string)
 		respText, _ := res["response"].(string)
 		if status != "SUCCESS" {
 			msg, fallback, terminal := agyResultError(res, status)
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventError,
 				Text:          msg,
 				ErrorFallback: fallback,
 				TerminalError: terminal,
-				Raw:           append([]byte(nil), line...),
 			})
 		} else if strings.TrimSpace(respText) != "" {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventMessage,
 				MessagePhase:  protocol.MessagePhaseFinalAnswer,
 				MessageScope:  protocol.MessageScopeRoot,
 				Text:          respText,
 				TurnCompleted: true,
-				Raw:           append([]byte(nil), line...),
 			})
 		} else if deniedErr := formatAgyDeniedActionsError(res["denied_actions"]); deniedErr != "" {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventError,
 				Text:          deniedErr,
 				TerminalError: true,
-				Raw:           append([]byte(nil), line...),
 			})
 		} else {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventTurnCompleted,
 				MessageScope:  protocol.MessageScopeRoot,
 				TurnCompleted: true,
@@ -201,20 +192,15 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		}
 		return events
 	case "error":
-		msg := extractAgyErrorText(raw["error"])
-		if msg == "" {
-			msg = extractAgyErrorText(raw["message"])
-		}
+		msg := cmp.Or(extractAgyErrorText(raw["error"]), extractAgyErrorText(raw["message"]))
 		fallback := msg == ""
 		if fallback {
 			msg = string(line)
 		}
 		return []protocol.NormalizedEvent{{
-			Timestamp:     now,
 			Kind:          protocol.EventError,
 			Text:          msg,
 			ErrorFallback: fallback,
-			Raw:           append([]byte(nil), line...),
 		}}
 	}
 	return nil
@@ -286,30 +272,23 @@ func parseAgyUsage(v any) *protocol.TokenUsage {
 }
 
 func extractAgyErrorText(root any) string {
-	const maxDepth, maxVisits = 16, 64
-	type node struct {
-		value any
-		depth int
-	}
-	stack := []node{{root, 0}}
 	visits := 0
-	for len(stack) > 0 {
-		n := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		switch v := n.value.(type) {
-		case string:
-			if msg := strings.TrimSpace(v); msg != "" {
-				return msg
-			}
-		case map[string]any:
-			if n.depth >= maxDepth || visits >= maxVisits {
-				continue
-			}
-			visits++
-			// Push in reverse order so message takes priority over error and detail.
-			for _, key := range []string{"detail", "error", "message"} {
-				if child, ok := v[key]; ok {
-					stack = append(stack, node{child, n.depth + 1})
+	return walkAgyErrorText(root, 0, &visits)
+}
+
+func walkAgyErrorText(v any, depth int, visits *int) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if depth >= 16 || *visits >= 64 {
+			return ""
+		}
+		*visits++
+		for _, key := range []string{"message", "error", "detail"} {
+			if child, ok := x[key]; ok {
+				if msg := walkAgyErrorText(child, depth+1, visits); msg != "" {
+					return msg
 				}
 			}
 		}
@@ -344,35 +323,29 @@ func formatAgyDeniedActionsError(v any) string {
 	if len(items) == 0 {
 		return ""
 	}
-	seen := make(map[string]struct{}, len(items))
 	labels := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		var label string
 		switch m := item.(type) {
 		case map[string]any:
 			action, _ := m["action"].(string)
 			display, _ := m["display_name"].(string)
-			action = strings.TrimSpace(action)
-			display = strings.TrimSpace(display)
-			switch {
-			case action != "" && display != "" && !strings.EqualFold(action, display):
+			action, display = strings.TrimSpace(action), strings.TrimSpace(display)
+			if action != "" && display != "" && !strings.EqualFold(action, display) {
 				label = fmt.Sprintf("%s (%s)", action, display)
-			case action != "":
-				label = action
-			case display != "":
-				label = display
+			} else {
+				label = cmp.Or(action, display)
 			}
 		case string:
 			label = strings.TrimSpace(m)
 		}
-		if label == "" {
-			continue
+		if label != "" {
+			if _, ok := seen[label]; !ok {
+				seen[label] = struct{}{}
+				labels = append(labels, label)
+			}
 		}
-		if _, dup := seen[label]; dup {
-			continue
-		}
-		seen[label] = struct{}{}
-		labels = append(labels, label)
 	}
 	if len(labels) == 0 {
 		return protocol.AgyPermissionDeniedPrefix + " (unknown action)"

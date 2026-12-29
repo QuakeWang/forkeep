@@ -48,6 +48,7 @@ type RunParams struct {
 	TeardownGrace      time.Duration
 	pipeGraceTimeout   time.Duration
 	pipeDrainTimeout   time.Duration
+	awakeSince         func() time.Duration
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
@@ -106,12 +107,9 @@ func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNoti
 	return b.String()
 }
 
-func Run(ctx context.Context, p RunParams) RunResult {
-	return runWithAwakeClock(ctx, p, nil)
-}
-
-func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.Duration) (result RunResult) {
+func Run(ctx context.Context, p RunParams) (result RunResult) {
 	startedAt := time.Now()
+	awakeSince := p.awakeSince
 	if awakeSince == nil {
 		// Keep the monotonic reading so system sleep does not count as idle time.
 		awakeSince = func() time.Duration { return max(0, time.Since(startedAt)) }
@@ -121,10 +119,14 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		logW = os.Stderr
 	}
 	var logMu sync.Mutex
-	logf := func(format string, args ...any) {
+	logLocked := func(event, format string, args ...any) {
+		prefix := []any{time.Now().UTC().Format(time.RFC3339), event, p.DispatchID}
+		_, _ = fmt.Fprintf(logW, "%s [supervisor] %s dispatch=%s "+format+"\n", append(prefix, args...)...)
+	}
+	logf := func(event, format string, args ...any) {
 		logMu.Lock()
 		defer logMu.Unlock()
-		_, _ = fmt.Fprintf(logW, format, args...)
+		logLocked(event, format, args...)
 	}
 	warnedArtifacts := make(map[string]struct{})
 	warnArtifactWrite := func(name string, err error) {
@@ -137,23 +139,20 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			return
 		}
 		warnedArtifacts[name] = struct{}{}
-		_, _ = fmt.Fprintf(logW, "%s [supervisor] warning: artifact_write_failed dispatch=%s file=%s error=%q\n",
-			time.Now().UTC().Format(time.RFC3339), p.DispatchID, name, err)
+		logLocked("warning: artifact_write_failed", "file=%s error=%q", name, err)
 	}
 
 	agentID := p.Driver.ID()
 	var stderrLineCount atomic.Int64
 	var stallWarningCount atomic.Int64
-	logExit := func() {
+	defer func() {
 		exitCode := "none"
 		if result.HasExitCode {
 			exitCode = strconv.Itoa(result.ExitCode)
 		}
-		exitedAt := time.Now()
-		logf("%s [supervisor] exit dispatch=%s agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d\n",
-			exitedAt.UTC().Format(time.RFC3339), p.DispatchID, agentID, result.ExecStatus, exitCode, max(0, exitedAt.Sub(startedAt).Milliseconds()), stderrLineCount.Load())
-	}
-	defer logExit()
+		logf("exit", "agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d",
+			agentID, result.ExecStatus, exitCode, max(0, time.Since(startedAt).Milliseconds()), stderrLineCount.Load())
+	}()
 
 	if err := os.MkdirAll(p.ArtifactDir, 0o700); err != nil {
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("create artifact dir: %v", err)}
@@ -177,8 +176,8 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	cmd.Env = buildWorkerEnv(p, cmdSpec)
 
 	const stdinPrefillBytes = 4096
-	var stdinR, stdinW *os.File
-	var stdinTruncated bool
+	var stdinR, stdinW, stdoutW, stderrW *os.File
+	var stdinTruncated, started bool
 	var stdinErr error
 	closeFiles := func(files ...*os.File) {
 		for _, f := range files {
@@ -187,6 +186,11 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			}
 		}
 	}
+	defer func() {
+		if !started {
+			closeFiles(stdinR, stdinW, stdoutW, stderrW)
+		}
+	}()
 	if cmdSpec.Stdin != "" {
 		stdinR, stdinW, err = os.Pipe()
 		if err != nil {
@@ -210,44 +214,43 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	}
 	// Use explicit OS pipes so cmd.Wait() can return as soon as the worker leader exits
 	// without closing read ends prematurely or deadlocking on stray children inheriting stdio.
-	stdoutR, stdoutW, err := os.Pipe()
+	var stdoutR, stderrR *os.File
+	stdoutR, stdoutW, err = os.Pipe()
 	if err != nil {
-		closeFiles(stdinR, stdinW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer stdoutR.Close()
-	stderrR, stderrW, err := os.Pipe()
+	stderrR, stderrW, err = os.Pipe()
 	if err != nil {
-		closeFiles(stdinR, stdinW, stdoutW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer stderrR.Close()
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
-	rawStdoutFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	openArtifact := func(name string) (*os.File, error) {
+		return os.OpenFile(filepath.Join(p.ArtifactDir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	}
+	rawStdoutFile, err := openArtifact("raw.stdout.log")
 	if err != nil {
-		closeFiles(stdinR, stdinW, stdoutW, stderrW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer rawStdoutFile.Close()
-
-	rawStderrFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	rawStderrFile, err := openArtifact("raw.stderr.log")
 	if err != nil {
-		closeFiles(stdinR, stdinW, stdoutW, stderrW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer rawStderrFile.Close()
-
-	eventsFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "events.ndjson"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	eventsFile, err := openArtifact("events.ndjson")
 	if err != nil {
-		closeFiles(stdinR, stdinW, stdoutW, stderrW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer eventsFile.Close()
+	var evBuf bytes.Buffer
+	evEnc := json.NewEncoder(&evBuf)
+	evEnc.SetEscapeHTML(false)
 
 	if ctx.Err() != nil {
-		closeFiles(stdinR, stdinW, stdoutW, stderrW)
 		return RunResult{ExecStatus: protocol.ExecStopped, ErrorMessage: "stopped"}
 	}
 	disableMCP := p.LaunchSpec.MCPPolicy != nil
@@ -264,12 +267,12 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	} else if idle <= 0 {
 		idle = 5 * time.Minute
 	}
-	logf("%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d wall_timeout_sec=%d idle_timeout_sec=%d\n",
-		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount, wall/time.Second, idle/time.Second)
+	logf("launch", "agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d wall_timeout_sec=%d idle_timeout_sec=%d",
+		agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount, wall/time.Second, idle/time.Second)
 	if err := cmd.Start(); err != nil {
-		closeFiles(stdinR, stdinW, stdoutW, stderrW)
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
 	}
+	started = true
 	closeFiles(stdinR, stdoutW, stderrW)
 
 	pid := cmd.Process.Pid
@@ -331,7 +334,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		teardownKilled            atomic.Bool
 		timedOutKind              string
 	)
-	recordActivity := func() { storeMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
+	recordActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
 	recordActivity()
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
@@ -353,7 +356,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		kind := providerFailureKind(msg)
 		return kind == protocol.FailureSafetyPolicy || kind == protocol.FailurePermissionDenied
 	}
-	cumulativeUsage := driver.ReportsCumulativeUsage(p.Driver)
+	cumulativeUsage := p.Driver.Capabilities().CumulativeUsage
 	recordEvent := func(ev protocol.NormalizedEvent) {
 		seq++
 		ev.Seq = seq
@@ -450,7 +453,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 					if fallbackErr == "" {
 						fallbackErr = ev.Text
 					}
-				} else if ev.TerminalError && isGenericTurnFailureMessage(ev.Text) && !isClassified(ev.Text) && isClassified(lastErr) {
+				} else if ev.TerminalError && isGenericTurnFailureMessage(ev.Text) && isClassified(lastErr) {
 					// A generic failed turn can wrap an earlier classified provider error.
 					break
 				} else {
@@ -466,9 +469,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		if ev.Text != "" || len(ev.Raw) > 64*1024 {
 			ev.Raw = nil
 		}
-		var evBuf bytes.Buffer
-		evEnc := json.NewEncoder(&evBuf)
-		evEnc.SetEscapeHTML(false)
+		evBuf.Reset()
 		if err := evEnc.Encode(ev); err != nil {
 			warnArtifactWrite("events.ndjson", err)
 		} else if _, err := eventsFile.Write(evBuf.Bytes()); err != nil {
@@ -524,8 +525,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 					return
 				case <-graceTimer.C:
 					teardownKilled.Store(true)
-					logf("%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
-						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, grace)
+					logf("teardown_grace_exceeded", "pgid=%d grace=%s", pgid, grace)
 					KillProcessGroup(pgid)
 					return
 				}
@@ -535,9 +535,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				}
 				timedOutKind = "wall"
 				awakeIdle, _ := idleAge()
-				ageSec := int64(awakeIdle / time.Second)
-				logf("%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
-					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
+				logf("timeout", "kind=wall pgid=%d turn_completed=false last_activity_age=%ds", pgid, awakeIdle/time.Second)
 				KillProcessGroup(pgid)
 				return
 			case <-idleTickC:
@@ -547,8 +545,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				awakeIdle, curActivityNs := idleAge()
 				if p.IdleWarnAfter > 0 && p.IdleWarnAfter < idle && awakeIdle >= p.IdleWarnAfter && warnedAtAwakeNs != curActivityNs {
 					n := int(stallWarningCount.Add(1))
-					logf("%s [supervisor] stall_warning dispatch=%s pgid=%d idle_age=%ds idle_timeout=%ds\n",
-						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, awakeIdle/time.Second, idle/time.Second)
+					logf("stall_warning", "pgid=%d idle_age=%ds idle_timeout=%ds", pgid, awakeIdle/time.Second, idle/time.Second)
 					if p.OnStallWarning != nil {
 						p.OnStallWarning(n)
 					}
@@ -556,9 +553,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				}
 				if awakeIdle >= idle {
 					timedOutKind = "idle"
-					ageSec := int64(awakeIdle / time.Second)
-					logf("%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
-						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
+					logf("timeout", "kind=idle pgid=%d turn_completed=false last_activity_age=%ds", pgid, awakeIdle/time.Second)
 					KillProcessGroup(pgid)
 					return
 				}
@@ -737,28 +732,13 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			result.ExecStatus = protocol.ExecTimedOut
 			result.ErrorMessage = fmt.Sprintf("worker exceeded %s timeout", timedOutKind)
 		}
-	case waitErr != nil:
+	case waitErr != nil || terminalErr:
 		result.ExecStatus = protocol.ExecCrashed
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = truncateStderr(stderrJoined)
+		fallback := "provider reported an error event"
+		if waitErr != nil {
+			fallback = TruncateSummary(waitErr.Error())
 		}
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = TruncateSummary(fallbackErr)
-		}
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = TruncateSummary(waitErr.Error())
-		}
-	case terminalErr:
-		result.ExecStatus = protocol.ExecCrashed
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = truncateStderr(stderrJoined)
-		}
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = TruncateSummary(fallbackErr)
-		}
-		if result.ErrorMessage == "" {
-			result.ErrorMessage = "provider reported an error event"
-		}
+		result.ErrorMessage = cmp.Or(result.ErrorMessage, truncateStderr(stderrJoined), TruncateSummary(fallbackErr), fallback)
 	default:
 		if result.LastMessage == "" && result.ErrorMessage == "" && len(stderrTail) > 0 {
 			result.ErrorMessage = truncateStderr(stderrJoined)
@@ -767,13 +747,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 			result.ErrorMessage = TruncateSummary(fmt.Sprintf("prompt stdin delivery incomplete: %v", stdinErr))
 		}
 	}
-	rawErr := strings.TrimSpace(lastErr)
-	if rawErr == "" {
-		rawErr = strings.TrimSpace(stderrJoined)
-	}
-	if rawErr == "" {
-		rawErr = strings.TrimSpace(fallbackErr)
-	}
+	rawErr := cmp.Or(strings.TrimSpace(lastErr), strings.TrimSpace(stderrJoined), strings.TrimSpace(fallbackErr))
 	// Truncation can remove the only policy phrase used to classify stored failures.
 	if (result.ExecStatus == protocol.ExecCrashed || (result.ExecStatus == protocol.ExecTimedOut && terminalErr)) &&
 		providerFailureKind(rawErr) == protocol.FailureSafetyPolicy && !protocol.IsSafetyPolicyRejection(result.ErrorMessage) {
@@ -783,8 +757,9 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	return result
 }
 
+// StoreMaxInt64 atomically updates dst to max(*dst, value).
 // Concurrent pipe reads and tool completions can publish timestamps out of order.
-func storeMaxInt64(dst *atomic.Int64, value int64) {
+func StoreMaxInt64(dst *atomic.Int64, value int64) {
 	for old := dst.Load(); old < value; old = dst.Load() {
 		if dst.CompareAndSwap(old, value) {
 			return
@@ -969,26 +944,8 @@ func truncateAtLimit(s, notice string, limit int) string {
 	return s[:cut] + notice
 }
 
-func stripDotSegments(p string) string {
-	sep := string(filepath.Separator)
-	leadingSlash := strings.HasPrefix(p, sep)
-	parts := strings.Split(p, sep)
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part == "" || part == "." {
-			continue
-		}
-		out = append(out, part)
-	}
-	res := strings.Join(out, sep)
-	if leadingSlash {
-		return sep + res
-	}
-	return res
-}
-
 func normalizeEditedPath(workRoot, raw string) string {
-	p := stripDotSegments(strings.TrimSpace(raw))
+	p := strings.TrimSpace(raw)
 	if p == "" {
 		return ""
 	}
@@ -1010,11 +967,7 @@ func normalizeEditedPath(workRoot, raw string) string {
 	}
 	target, err := workspace.CanonicalPath(candidate)
 	if err != nil {
-		// Fail closed when workRoot exists on disk (e.g. broken symlink or ".." in missing tail).
-		if _, statErr := os.Stat(workRoot); statErr == nil {
-			return ""
-		}
-		target = filepath.Clean(candidate)
+		return ""
 	}
 	rel, err := filepath.Rel(workRoot, target)
 	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -1037,9 +990,9 @@ func formatSignal(sig syscall.Signal) string {
 	return cmp.Or(sig.String(), fmt.Sprintf("SIG(%d)", int(sig)))
 }
 
-// ParseWorkerFooterWithSource extracts optional trailing OUTCOME / QUESTION lines,
+// ParseWorkerFooter extracts optional trailing OUTCOME / QUESTION lines,
 // reports whether the outcome was explicitly specified or inferred, and returns the untruncated summary.
-func ParseWorkerFooterWithSource(msg string) (protocol.WorkOutcome, protocol.OutcomeSource, string, string) {
+func ParseWorkerFooter(msg string) (protocol.WorkOutcome, protocol.OutcomeSource, string, string) {
 	var outcome protocol.WorkOutcome
 	var source protocol.OutcomeSource
 	var question string
@@ -1079,10 +1032,4 @@ func ParseWorkerFooterWithSource(msg string) (protocol.WorkOutcome, protocol.Out
 		summary = question
 	}
 	return outcome, source, question, summary
-}
-
-// ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
-func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
-	outcome, _, question, summary := ParseWorkerFooterWithSource(msg)
-	return outcome, question, summary
 }

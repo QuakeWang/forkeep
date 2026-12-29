@@ -81,64 +81,34 @@ func TestDispatchTimeouts(t *testing.T) {
 	}
 }
 
-func TestServiceTierValidationAndDaemon(t *testing.T) {
-	ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var upgraded atomic.Bool
-	var health, posts atomic.Int32
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestServiceTierValidation(t *testing.T) {
+	var posts atomic.Int32
+	startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/health" {
-			health.Add(1)
-			if upgraded.Load() {
-				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","capabilities":["service_tier"]}}`)
-			} else {
-				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
-			}
+			fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
 			return
 		}
 		posts.Add(1)
 		fmt.Fprint(w, `{"ok":true,"result":{"dispatch_id":"disp_1"}}`)
-	})}
-	go srv.Serve(ln)
-	defer srv.Close()
+	}))
 
-	checkError := func(want, hint string, args ...string) {
-		t.Helper()
-		var out, stderr bytes.Buffer
-		code := Run(append(args, "--json"), &out, &stderr)
-		var env protocol.Envelope
-		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.Error == nil || env.Error.Code != want || !strings.Contains(out.String(), hint) {
-			t.Fatalf("%q: want %s, exit=%d stdout=%s stderr=%s", args, want, code, &out, &stderr)
-		}
-	}
-	checkError("invalid_argument", "flag provided but not defined", "send", "--service-tier", "fast")
+	expectCLIError(t, "invalid_argument", "flag provided but not defined", "send", "--service-tier", "fast")
 	for _, cmd := range []string{"spawn", "retry"} {
-		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", "")
-		checkError("invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", " \t")
-		checkError("daemon_outdated", "forkeep daemon restart", cmd, "--service-tier", "fast")
+		expectCLIError(t, "invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", "")
+		expectCLIError(t, "invalid_argument", "--service-tier cannot be empty", cmd, "--service-tier", " \t")
 	}
 	if posts.Load() != 0 {
 		t.Fatalf("sent %d dispatches before validation", posts.Load())
 	}
-	checkSuccess := func(args ...string) {
-		t.Helper()
-		health.Store(0)
-		var out, stderr bytes.Buffer
-		if code := Run(args, &out, &stderr); code != 0 || !strings.Contains(out.String(), "dispatch=disp_1") || health.Load() != 1 {
-			t.Fatalf("%q: exit=%d health=%d stdout=%s stderr=%s", args, code, health.Load(), &out, &stderr)
+	for _, args := range [][]string{{"spawn"}, {"retry"}, {"spawn", "--service-tier", "fast"}} {
+		if got := runCLI(t, args...); !strings.Contains(got, "dispatch=disp_1") {
+			t.Fatalf("%q: %s", args, got)
 		}
 	}
-	checkSuccess("spawn")
-	checkSuccess("retry")
-	upgraded.Store(true)
-	checkSuccess("spawn", "--service-tier", "fast")
 
 	t.Setenv("FORKEEP_HOME", "/dev/null")
-	checkError("daemon_unavailable", "forkeep daemon status", "retry")
-	checkError("daemon_unavailable", "forkeep daemon status", "retry", "--service-tier", "fast")
+	expectCLIError(t, "daemon_unavailable", "forkeep daemon status", "retry")
+	expectCLIError(t, "daemon_unavailable", "forkeep daemon status", "retry", "--service-tier", "fast")
 }
 
 func TestServiceTierCLI(t *testing.T) {
@@ -248,11 +218,6 @@ func TestPrintToolEvents(t *testing.T) {
 			want: "] completed tool_call: read_file\n",
 		},
 		{
-			name: "completed file_change without id prefixes phase",
-			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, Text: "file_change (failed): a.go"},
-			want: "] completed file_change (failed): a.go\n",
-		},
-		{
 			name: "unphased tool event unchanged",
 			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, Text: "file_change: a.go"},
 			want: "] file_change: a.go\n",
@@ -301,75 +266,44 @@ func TestVersionDiagnostics(t *testing.T) {
 	t.Cleanup(func() { version.Version = original })
 	const restart = "Wait for active dispatches to finish, then run `forkeep daemon restart`."
 	current := version.Current()
-	modern := []string{"service_tier", "effective_timeouts"}
-	legacy := []string{"service_tier"}
 	for _, tc := range []struct {
-		name, doctorVersion, healthVersion string
-		healthPID                          int
-		capabilities                       []string
-		wantDoctorVersion                  string
-		doctorOutdated, statusOutdated     bool
+		name, daemonVersion string
+		wantMismatch        bool
 	}{
-		{"mismatch", "0.0.9", "0.0.9", 42, modern, "0.0.9", false, false},
-		{"match", current, current, 42, modern, current, false, false},
-		{"legacy", "", "0.0.9", 42, legacy, "0.0.9", true, false},
-		{"legacy same version", "", current, 42, legacy, current, true, true},
-		{"different PID", "", current, 99, legacy, "", false, true},
+		{"mismatch", "0.0.9", true},
+		{"match", current, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			paths := cliTestPaths(t)
-			ln, err := net.Listen("unix", paths.SocketPath)
-			if err != nil {
-				t.Fatal(err)
-			}
 			mux := http.NewServeMux()
 			mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.HealthCheckResponse{
-					Status: "ok", PID: tc.healthPID, Version: tc.healthVersion, Capabilities: tc.capabilities,
+					Status: "ok", PID: 42, Version: tc.daemonVersion,
 				}})
 			})
 			mux.HandleFunc("/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
-				resp := protocol.DoctorResponse{DaemonRunning: true, DaemonPID: 42, DaemonVersion: tc.doctorVersion}
-				if tc.doctorVersion != "" {
-					resp.Storage = &protocol.DoctorStorageSummary{DormantTasks: 20, ReclaimableArtifactDispatches: 2, ReclaimableArtifactBytes: 50 << 20}
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": resp})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.DoctorResponse{
+					DaemonRunning: true, DaemonPID: 42, DaemonVersion: tc.daemonVersion,
+					Storage: &protocol.DoctorStorageSummary{DormantTasks: 20, ReclaimableArtifactDispatches: 2, ReclaimableArtifactBytes: 50 << 20},
+				}})
 			})
-			srv := &http.Server{Handler: mux}
-			go srv.Serve(ln)
-			defer srv.Close()
+			startFakeDaemon(t, mux)
 
-			run := func(args ...string) string {
-				t.Helper()
-				var out, stderr bytes.Buffer
-				if code := Run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
-					t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
-				}
-				return out.String()
+			wantWarnings := 0
+			if tc.wantMismatch {
+				wantWarnings = 1
 			}
 			for _, args := range [][]string{{"doctor"}, {"daemon", "status"}} {
-				wantVer, outdated := tc.healthVersion, tc.statusOutdated
-				if args[0] == "doctor" {
-					wantVer, outdated = tc.wantDoctorVersion, tc.doctorOutdated
-				}
-				mismatch := wantVer != "" && wantVer != current
-				wantWarnings := 0
-				if mismatch || outdated {
-					wantWarnings = 1
-				}
-				raw := run(append(args, "--json")...)
+				raw := runCLI(t, append(args, "--json")...)
 				var env protocol.Envelope
 				var res protocol.DoctorResponse
 				if json.Unmarshal([]byte(raw), &env) != nil || !env.OK || json.Unmarshal(env.Result, &res) != nil ||
-					res.DaemonVersion != wantVer || res.CLIVersion != current || res.VersionMismatch != mismatch ||
-					!strings.Contains(raw, `"version_mismatch"`) || strings.Contains(raw, `"daemon_outdated"`) != outdated ||
-					res.DaemonOutdated != outdated ||
+					res.DaemonVersion != tc.daemonVersion || res.CLIVersion != current || res.VersionMismatch != tc.wantMismatch ||
 					strings.Count(strings.Join(res.NextSteps, "\n"), restart) != wantWarnings {
 					t.Fatalf("%v: unexpected JSON: %s", args, raw)
 				}
-				out := run(args...)
+				out := runCLI(t, args...)
 				if strings.Count(out, "Warning:") != wantWarnings || strings.Count(out, restart) != wantWarnings ||
-					!strings.Contains(out, fmt.Sprintf("version_mismatch=%t", mismatch)) || strings.Contains(out, "daemon_outdated=true") != outdated {
+					!strings.Contains(out, fmt.Sprintf("version_mismatch=%t", tc.wantMismatch)) {
 					t.Errorf("%v: unexpected text: %s", args, out)
 				}
 			}
@@ -521,42 +455,61 @@ func TestCLISubcommandHelpAndInstallSkillProtection(t *testing.T) {
 		t.Fatalf("resolveBriefPath failed: %q err=%v", rel, err)
 	}
 	cwdID := ""
-	if err := resolveWaitCwd([]string{"disp_1", "task_2"}, &cwdID); err != nil || cwdID != "" {
+	if err := resolveSelectorCwd(&cwdID, "disp_1", "task_2"); err != nil || cwdID != "" {
 		t.Fatalf("ID-only wait should leave cwd empty: %q err=%v", cwdID, err)
 	}
 	cwdName := ""
-	if err := resolveWaitCwd([]string{"disp_1", "coder"}, &cwdName); err != nil || !filepath.IsAbs(cwdName) {
+	if err := resolveSelectorCwd(&cwdName, "disp_1", "coder"); err != nil || !filepath.IsAbs(cwdName) {
 		t.Fatalf("named wait should resolve cwd to abs path: %q err=%v", cwdName, err)
 	}
 }
 
-func TestCLIRejectsConflictingFlagsAndUnexpectedPositionals(t *testing.T) {
+func TestCLIInvalidArgumentFlags(t *testing.T) {
+	cliTestPaths(t)
 	for _, args := range [][]string{
-		{"logs", "disp", "--raw", "-f", "--json"},
-		{"logs", "disp", "-f", "--cursor", "5", "--json"},
-		{"logs", "disp", "-f", "--limit", "10", "--json"},
-		{"gc", "coder", "--dry-run", "--json"},
-		{"install-skill", "codex", "--dry-run", "--json"},
-		{"ps", "--unknown-flag", "--json"},
-		{"ps", "--limit", "-1", "--json"},
-		{"ps", "--limit", "abc", "--json"},
-		{"spawn", "extra", "--agent", "codex", "--json"},
-		{"stop", "disp_1", "disp_2", "--json"},
-		{"stop", "--dispatch", "disp_1", "--dispatch", "disp_2", "--json"},
-		{"close", "task_1", "task_2", "--cleanup-worktree", "--discard-changes", "--json"},
-		{"close", "extra", "--task", "task_1", "--cleanup-worktree", "--json"},
-		{"close", "--task=", "task_1", "--cleanup-worktree", "--json"},
-		{"close", "--task", "task_1", "--task", "task_2", "--cleanup-worktree", "--json"},
-		{"diff", "task_1", "task_2", "--stat", "--json"},
-		{"guide", "core", "extra", "--json"},
+		{"logs", "disp", "--raw", "-f"},
+		{"logs", "disp", "-f", "--cursor", "5"},
+		{"logs", "disp", "-f", "--limit", "10"},
+		{"gc", "coder", "--dry-run"},
+		{"gc", "--max-age-hours", "-1"},
+		{"gc", "--max-age-hours", "0"},
+		{"gc", "--max-age-hours", "87601"},
+		{"gc", "--artifacts=false"},
+		{"gc", "--artifacts", "--max-age-hours", "0"},
+		{"gc", "--older-than", "1h"},
+		{"gc", "--artifacts", "--older-than", ""},
+		{"gc", "--artifacts", "--older-than", "0h0m"},
+		{"gc", "--artifacts", "--older-than", "1h", "--older-than", "2h"},
+		{"gc", "--artifacts", "--older-than", "3650d1s"},
+		{"gc", "--artifacts", "--older-than", "1m1m"},
+		{"install-skill", "codex", "--dry-run"},
+		{"ps", "--unknown-flag"},
+		{"ps", "--limit", "-1"},
+		{"ps", "--limit", "abc"},
+		{"spawn", "extra", "--agent", "codex"},
+		{"stop", "disp_1", "disp_2"},
+		{"stop", "--dispatch", "disp_1", "--dispatch", "disp_2"},
+		{"close", "task_1", "task_2", "--cleanup-worktree", "--discard-changes"},
+		{"close", "extra", "--task", "task_1", "--cleanup-worktree"},
+		{"close", "--task=", "task_1", "--cleanup-worktree"},
+		{"close", "--task", "task_1", "--task", "task_2", "--cleanup-worktree"},
+		{"close", "review", "--missing-workspace"},
+		{"close", "--task", "", "--missing-workspace"},
+		{"close", "--cleanup-worktree=false", "--older-than", "24h"},
+		{"close", "review", "--dry-run=false"},
+		{"close", "--missing-workspace=false"},
+		{"close", "--readonly-only"},
+		{"close", "--dry-run"},
+		{"close", "--missing-workspace", "--cwd", "."},
+		{"close", "--older-than", "1h", "--older-than", "2h"},
+		{"close", "--older-than", "1h", "--cwd", ""},
+		{"close", "--older-than", "1h", "--cwd", "   "},
+		{"close", "--older-than", ""},
+		{"close", "--older-than", "59s"},
+		{"diff", "task_1", "task_2", "--stat"},
+		{"guide", "core", "extra"},
 	} {
-		var stdout, stderr bytes.Buffer
-		code := Run(args, &stdout, &stderr)
-		var env protocol.Envelope
-		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil || code != 1 || stderr.Len() != 0 ||
-			env.Error == nil || env.Error.Code != "invalid_argument" {
-			t.Fatalf("args=%v exit=%d stdout=%s stderr=%s", args, code, &stdout, &stderr)
-		}
+		expectCLIError(t, "invalid_argument", "", args...)
 	}
 }
 
@@ -569,6 +522,39 @@ func cliTestPaths(t *testing.T) config.Paths {
 		t.Fatal(err)
 	}
 	return paths
+}
+
+func startFakeDaemon(t *testing.T, handler http.Handler) config.Paths {
+	t.Helper()
+	paths := cliTestPaths(t)
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+	return paths
+}
+
+func runCLI(t *testing.T, args ...string) string {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	if code := Run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+	}
+	return out.String()
+}
+
+func expectCLIError(t *testing.T, wantCode, hint string, args ...string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	code := Run(append(args, "--json"), &out, &stderr)
+	var env protocol.Envelope
+	if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
+		env.Error == nil || env.Error.Code != wantCode || (hint != "" && !strings.Contains(out.String(), hint)) {
+		t.Fatalf("%v: want %s (%q), exit=%d stdout=%s stderr=%s", args, wantCode, hint, code, &out, &stderr)
+	}
 }
 
 func startCLITestDaemon(t *testing.T, paths config.Paths) (*daemon.Client, protocol.HealthCheckResponse) {
@@ -594,59 +580,32 @@ func startCLITestDaemon(t *testing.T, paths config.Paths) (*daemon.Client, proto
 	return client, before
 }
 
-func TestParseOlderThanDuration(t *testing.T) {
+func TestParseDurationSeconds(t *testing.T) {
 	for raw, want := range map[string]int64{
 		"1m": 60, "24h": 86400, "7d": 604800, "1d12h": 129600, "1h30m": 5400, "3650d": 315360000,
 	} {
-		if got, err := parseOlderThanDuration(raw); err != nil || got != want {
+		if got, err := parseDurationSeconds(raw, 60, maxOlderThanSec); err != nil || got != want {
 			t.Errorf("%q = %d, %v, want %d", raw, got, err, want)
 		}
 	}
 	for _, raw := range []string{
-		"", "0", "59s", "-1d", "1.5d", "500ms", "1d1d", "1w", "3651d", "9223372036854775807d",
+		"", "0", "0s", "59s", "-1d", "1.5d", "500ms", "1d1d", "1w", "3651d", "9223372036854775807d",
 	} {
-		if got, err := parseOlderThanDuration(raw); err == nil {
-			t.Errorf("accepted %q as %d", raw, got)
-		}
-	}
-}
-
-func TestGCValidation(t *testing.T) {
-	cliTestPaths(t)
-	for _, flags := range [][]string{
-		{"--max-age-hours", "-1"}, {"--max-age-hours", "0"}, {"--max-age-hours", "87601"}, {"--max-age-hours", "3000000"},
-		{"--artifacts=false"}, {"--artifacts", "--max-age-hours", "0"}, {"--older-than", "1h"},
-		{"--artifacts", "--older-than", ""}, {"--artifacts", "--older-than", "00"},
-		{"--artifacts", "--older-than", "0h0m"}, {"--artifacts", "--older-than", "1h0s"},
-		{"--artifacts", "--older-than", "1h", "--older-than", "2h"},
-		{"--artifacts", "--older-than", "3650d1s"}, {"--artifacts", "--older-than", "00s"},
-		{"--artifacts", "--older-than", "1m1m"}, {"--artifacts", "--older-than", "9223372036854775807d"},
-	} {
-		args := append([]string{"gc", "--json"}, flags...)
-		var out, stderr bytes.Buffer
-		code := Run(args, &out, &stderr)
-		var env protocol.Envelope
-		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.Error == nil || env.Error.Code != "invalid_argument" {
-			t.Errorf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
+		if got, err := parseDurationSeconds(raw, 60, maxOlderThanSec); err == nil {
+			t.Errorf("close accepted %q as %d", raw, got)
 		}
 	}
 	for _, raw := range []string{"0", "0s", "0m", "0h", "0d"} {
-		if _, err := parseOlderThanDuration(raw); err == nil || !strings.Contains(err.Error(), "between 1m and 3650d") {
-			t.Errorf("close accepted or misreported %q: %v", raw, err)
+		if got, err := parseDurationSeconds(raw, 0, maxOlderThanSec); err != nil || got != 0 {
+			t.Errorf("artifacts %q = %d, %v, want 0", raw, got, err)
 		}
 	}
-	if _, err := parseDurationSeconds("", 0, 3650*86400); err == nil || !strings.Contains(err.Error(), "0s/0m/0h/0d") {
+	if _, err := parseDurationSeconds("", 0, maxOlderThanSec); err == nil || !strings.Contains(err.Error(), "0s/0m/0h/0d") {
 		t.Errorf("unexpected artifact age error: %v", err)
 	}
 }
 
 func TestGCArtifactsCLI(t *testing.T) {
-	paths := cliTestPaths(t)
-	ln, err := net.Listen("unix", paths.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
@@ -660,15 +619,6 @@ func TestGCArtifactsCLI(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"ok":true,"result":{"items":[]}}`)
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
-	var out, stderr bytes.Buffer
-	code := Run([]string{"gc", "--artifacts", "--json"}, &out, &stderr)
-	if code != 1 || !strings.Contains(out.String(), `"daemon_outdated"`) || stderr.Len() != 0 || worktreeCalls.Load() != 0 {
-		t.Fatalf("old daemon: exit=%d stdout=%s stderr=%s worktree calls=%d", code, &out, &stderr, worktreeCalls.Load())
-	}
-
 	requests := make(chan protocol.GCArtifactsRequest, 1)
 	mux.HandleFunc("POST /v1/gc/artifacts", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.GCArtifactsRequest
@@ -678,22 +628,16 @@ func TestGCArtifactsCLI(t *testing.T) {
 		requests <- req
 		fmt.Fprint(w, `{"ok":true,"result":{"dry_run":true,"items":[],"reclaimed_bytes":0}}`)
 	})
-	run := func(flags ...string) string {
-		t.Helper()
-		var out, stderr bytes.Buffer
-		if code := Run(append([]string{"gc"}, flags...), &out, &stderr); code != 0 || stderr.Len() != 0 {
-			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", flags, code, &out, &stderr)
-		}
-		return out.String()
-	}
-	for raw, want := range map[string]int64{"": -1, "0": 0, "0s": 0, "0m": 0, "0h": 0, "0d": 0, "1s": 1, "12h": 43200, "3650d": 315360000} {
-		flags := []string{"--artifacts", "--dry-run", "--json"}
+	startFakeDaemon(t, mux)
+
+	for raw, want := range map[string]int64{"": -1, "0": 0, "1s": 1, "12h": 43200, "3650d": 315360000} {
+		args := []string{"gc", "--artifacts", "--dry-run", "--json"}
 		if raw != "" {
-			flags = append(flags, "--older-than", raw)
+			args = append(args, "--older-than", raw)
 		}
 		var env protocol.Envelope
 		var result protocol.GCArtifactsResponse
-		if got := run(flags...); json.Unmarshal([]byte(got), &env) != nil || !env.OK ||
+		if got := runCLI(t, args...); json.Unmarshal([]byte(got), &env) != nil || !env.OK ||
 			json.Unmarshal(env.Result, &result) != nil || result.Items == nil || len(result.Items) != 0 {
 			t.Fatalf("empty JSON: %s", got)
 		}
@@ -702,11 +646,11 @@ func TestGCArtifactsCLI(t *testing.T) {
 			t.Errorf("%q: unexpected request %+v", raw, req)
 		}
 	}
-	if got := run("--artifacts", "--dry-run"); got != "Nothing to reclaim.\n" {
+	if got := runCLI(t, "gc", "--artifacts", "--dry-run"); got != "Nothing to reclaim.\n" {
 		t.Fatalf("empty text: %q", got)
 	}
 	<-requests
-	if got := run("--max-age-hours", "7", "--dry-run"); got != "Nothing to reclaim.\n" || worktreeCalls.Load() != 1 {
+	if got := runCLI(t, "gc", "--max-age-hours", "7", "--dry-run"); got != "Nothing to reclaim.\n" || worktreeCalls.Load() != 1 {
 		t.Fatalf("worktree cleanup: %q, calls=%d", got, worktreeCalls.Load())
 	}
 }
@@ -734,8 +678,11 @@ func TestGCArtifactsSummary(t *testing.T) {
 		var out bytes.Buffer
 		c := command{stdout: &out}
 		c.printGCArtifacts(protocol.GCArtifactsResponse{DryRun: tc.dry, Items: tc.items, ReclaimedBytes: tc.total})
-		if tc.dry && !strings.HasPrefix(out.String(), "would_remove     disp_a             task_a               1.5 KiB  raw.stdout.log\n") {
-			t.Errorf("misaligned artifact row: %q", out.String())
+		if tc.dry {
+			first, _, _ := strings.Cut(out.String(), "\n")
+			if strings.Join(strings.Fields(first), " ") != "would_remove disp_a task_a 1.5 KiB raw.stdout.log" {
+				t.Errorf("unexpected artifact row: %q", first)
+			}
 		}
 		if strings.Count(out.String(), "\n") != len(tc.items)+1 || !strings.HasSuffix(out.String(), tc.want+"\n") {
 			t.Errorf("got %q, want footer %q", out.String(), tc.want)
@@ -744,56 +691,31 @@ func TestGCArtifactsSummary(t *testing.T) {
 }
 
 func TestLogsMissingNoteCLI(t *testing.T) {
-	paths := cliTestPaths(t)
-	st, err := store.Open(paths.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	task := protocol.Task{ID: "task_old", Status: protocol.TaskClosed}
-	d := protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ArtifactDir: filepath.Join(paths.DispatchesDir, "disp_old"), ExecStatus: protocol.ExecCompleted}
-	if err := st.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
-		t.Fatal(err)
-	}
-	startCLITestDaemon(t, paths)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
+	})
+	mux.HandleFunc("POST /v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"result":{"note":"Log file is not present (reclaimed or never written)."}}`)
+	})
+	startFakeDaemon(t, mux)
+
 	var out, stderr bytes.Buffer
-	if code := Run([]string{"logs", d.ID, "--raw"}, &out, &stderr); code != 0 || out.Len() != 0 || !strings.HasPrefix(stderr.String(), "note: Log file is not present") {
+	if code := Run([]string{"logs", "disp_old", "--raw"}, &out, &stderr); code != 0 || out.Len() != 0 ||
+		!strings.HasPrefix(stderr.String(), "note: Log file is not present") {
 		t.Fatalf("text: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
 	}
 	note := stderr.String()
-	stderr.Reset()
 	var env protocol.Envelope
 	var resp protocol.LogsResponse
-	if code := Run([]string{"logs", d.ID, "--json"}, &out, &stderr); code != 0 || stderr.Len() != 0 ||
-		json.Unmarshal(out.Bytes(), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil || "note: "+resp.Note+"\n" != note {
-		t.Fatalf("JSON: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
-	}
-}
-
-func TestCloseBulkValidation(t *testing.T) {
-	cliTestPaths(t)
-	for _, flags := range [][]string{
-		{"review", "--missing-workspace"}, {"--task", "", "--missing-workspace"},
-		{"--cleanup-worktree=false", "--older-than", "24h"}, {"review", "--dry-run=false"},
-		{"--missing-workspace=false"}, {"--readonly-only"}, {"--dry-run"},
-		{"--missing-workspace", "--cwd", "."}, {"--older-than", "1h", "--older-than", "2h"},
-		{"--older-than", "1h", "--cwd", ""}, {"--older-than", "1h", "--cwd", "   "},
-		{"--older-than", ""}, {"--older-than", "59s"},
-	} {
-		args := append([]string{"close", "--json"}, flags...)
-		var out, stderr bytes.Buffer
-		code := Run(args, &out, &stderr)
-		var env protocol.Envelope
-		if code != 1 || stderr.Len() != 0 || json.Unmarshal(out.Bytes(), &env) != nil ||
-			env.Error == nil || env.Error.Code != "invalid_argument" {
-			t.Errorf("%q: exit=%d stdout=%s stderr=%s", args, code, &out, &stderr)
-		}
+	if raw := runCLI(t, "logs", "disp_old", "--json"); json.Unmarshal([]byte(raw), &env) != nil || !env.OK ||
+		json.Unmarshal(env.Result, &resp) != nil || "note: "+resp.Note+"\n" != note {
+		t.Fatalf("JSON: %s", raw)
 	}
 }
 
 func TestCloseBulkCLI(t *testing.T) {
-	paths := cliTestPaths(t)
-	ln, err := net.Listen("unix", paths.SocketPath)
+	cwd, err := workspace.ResolveExistingDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -801,30 +723,6 @@ func TestCloseBulkCLI(t *testing.T) {
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
-
-	for _, args := range [][]string{{"close", "--missing-workspace"}, {"close", "--older-than", "24h", "--json"}} {
-		var stdout, stderr bytes.Buffer
-		code := Run(args, &stdout, &stderr)
-		output := stderr.String()
-		if args[len(args)-1] == "--json" {
-			output = stdout.String()
-			var env protocol.Envelope
-			if stderr.Len() != 0 || json.Unmarshal(stdout.Bytes(), &env) != nil || env.Error == nil || env.Error.Code != "daemon_outdated" {
-				t.Fatalf("JSON error: %s, %s", &stdout, &stderr)
-			}
-		}
-		if code == 0 || !strings.Contains(output, "daemon_outdated") || !strings.Contains(output, "forkeep daemon restart") || strings.Contains(output, "--force") {
-			t.Fatalf("%v: exit=%d, output=%s", args, code, output)
-		}
-	}
-
-	cwd, err := workspace.ResolveExistingDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux.HandleFunc("POST /v1/close/bulk", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.CloseBulkRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -850,34 +748,25 @@ func TestCloseBulkCLI(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"ok":true,"result":{"task_id":"task_b","status":"closed"}}`)
 	})
-	run := func(flags ...string) string {
-		t.Helper()
-		var out, stderr bytes.Buffer
-		if code := Run(append([]string{"close"}, flags...), &out, &stderr); code != 0 || stderr.Len() != 0 {
-			t.Fatalf("%q: exit=%d stdout=%s stderr=%s", flags, code, &out, &stderr)
-		}
-		return out.String()
-	}
-	args := []string{"--missing-workspace=false", "--older-than", "24h", "--cwd", ".", "--readonly-only", "--dry-run"}
-	if out := run(args...); strings.Join(strings.Fields(out), " ") != "retained_active task_a - /a (live) skipped_unreadable task_b review /b (unreadable)" {
+	startFakeDaemon(t, mux)
+
+	args := []string{"close", "--missing-workspace=false", "--older-than", "24h", "--cwd", ".", "--readonly-only", "--dry-run"}
+	if out := runCLI(t, args...); strings.Join(strings.Fields(out), " ") != "retained_active task_a - /a (live) skipped_unreadable task_b review /b (unreadable)" {
 		t.Errorf("text: %s", out)
 	}
 	var env protocol.Envelope
 	var resp protocol.CloseBulkResponse
-	if out := run(append(args, "--json")...); json.Unmarshal([]byte(out), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil || len(resp.Items) != 2 {
+	if out := runCLI(t, append(args, "--json")...); json.Unmarshal([]byte(out), &env) != nil || !env.OK || json.Unmarshal(env.Result, &resp) != nil || len(resp.Items) != 2 {
 		t.Errorf("JSON: %s", out)
 	}
-	if out := run("--missing-workspace"); out != "Nothing to close.\n" {
+	if out := runCLI(t, "close", "--missing-workspace"); out != "Nothing to close.\n" {
 		t.Errorf("empty: %s", out)
 	}
-	if out := run("review", "--cleanup-worktree"); out != "Closed task_b (worktree_removed=false)\n" {
+	if out := runCLI(t, "close", "review", "--cleanup-worktree"); out != "Closed task_b (worktree_removed=false)\n" {
 		t.Errorf("single: %s", out)
 	}
-	if out := run("--cwd", "/a", "--cwd", "/b", "review"); out != "Closed task_b (worktree_removed=false)\n" {
+	if out := runCLI(t, "close", "--cwd", "/a", "--cwd", "/b", "review"); out != "Closed task_b (worktree_removed=false)\n" {
 		t.Errorf("repeated --cwd: %s", out)
-	}
-	if out := run("--help"); !strings.Contains(out, "across all repos unless --cwd is set") || !strings.Contains(out, "external volumes") {
-		t.Errorf("help: %s", out)
 	}
 }
 
@@ -985,147 +874,34 @@ func TestCloseBulkPhysicalCwd(t *testing.T) {
 }
 
 func TestPSLimit(t *testing.T) {
-	paths := cliTestPaths(t)
-	repo, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherRepo := t.TempDir()
-	st, err := store.Open(paths.DBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 52; i++ {
-		task := protocol.Task{ID: fmt.Sprintf("task_%02d", i), RepoRoot: repo, Status: protocol.TaskDormant, UpdatedAt: int64(i)}
-		if i == 51 {
-			task.RepoRoot = otherRepo
-		} else if i == 50 {
-			task.Status = protocol.TaskClosed
-		}
-		d := protocol.Dispatch{ID: "disp_" + task.ID, TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
-		if err := st.CreateTaskAndDispatch(context.Background(), task, d, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	startCLITestDaemon(t, paths)
-	run := func(args ...string) string {
-		t.Helper()
-		var stdout, stderr bytes.Buffer
-		if code := Run(args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
-			t.Fatalf("%v: exit=%d stdout=%s stderr=%s", args, code, &stdout, &stderr)
-		}
-		return stdout.String()
-	}
-	emptyRepo := t.TempDir()
-	for _, tc := range []struct {
-		args        []string
-		want, total int
-	}{
-		{[]string{"ps"}, 50, 52},
-		{[]string{"ps", "--limit", "0"}, 52, 52},
-		{[]string{"ps", "--cwd", repo, "--open", "--limit", "2"}, 2, 50},
-		{[]string{"ps", "--cwd", emptyRepo}, 0, 0},
-	} {
-		truncated := tc.want < tc.total
-		raw := run(append(tc.args, "--json")...)
-		var env protocol.Envelope
-		var ps protocol.PSResponse
-		if json.Unmarshal([]byte(raw), &env) != nil || !env.OK || json.Unmarshal(env.Result, &ps) != nil ||
-			len(ps.Tasks) != tc.want || ps.TotalTasks != tc.total || ps.Truncated != truncated {
-			t.Fatalf("%v: unexpected JSON: %s", tc.args, raw)
-		}
-		out := run(tc.args...)
-		notice := fmt.Sprintf("Showing %d of %d tasks (truncated; use --limit 0 to show all).\n", tc.want, tc.total)
-		if strings.Count(out, "\ntask_") != tc.want || strings.Contains(out, "truncated") != truncated ||
-			strings.Contains(out, "No tasks recorded.") != (tc.want == 0) ||
-			(truncated && !strings.HasSuffix(out, notice)) {
-			t.Errorf("%v: unexpected output: %s", tc.args, out)
-		}
-	}
-}
-
-func TestPSOutdatedDaemonCompatibility(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "sm-oldps-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sockPath := filepath.Join(dir, "forkeep.sock")
-	t.Setenv("FORKEEP_HOME", dir)
-	t.Setenv("FORKEEP_SOCK", sockPath)
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var count atomic.Int32
+	var resp protocol.PSResponse
+	var gotQuery string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1,"version":"0.1.0"}}`)
+		fmt.Fprint(w, `{"ok":true,"result":{"status":"ok","pid":1}}`)
 	})
-	mux.HandleFunc("/v1/ps", func(w http.ResponseWriter, r *http.Request) {
-		tasks := make([]protocol.PSTaskSummary, count.Load())
-		for i := range tasks {
-			tasks[i].Task.ID = fmt.Sprintf("task_%02d", i)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"daemon_pid": 1, "tasks": tasks}})
+	mux.HandleFunc("GET /v1/ps", func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": resp})
 	})
-	srv := &http.Server{Handler: mux}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		if err := <-done; err != http.ErrServerClosed {
-			t.Errorf("legacy daemon: %v", err)
-		}
-	})
+	startFakeDaemon(t, mux)
 
-	const wantStep = "Wait for active dispatches to finish, then run `forkeep daemon restart` and retry."
-	for _, tc := range []struct {
-		count int
-		args  []string
-		fail  bool
-	}{
-		{50, []string{"ps"}, true},
-		{3, []string{"ps", "--limit", "0"}, true},
-		{3, []string{"ps", "--limit", "50"}, true},
-		{3, []string{"ps"}, false},
-	} {
-		count.Store(int32(tc.count))
-		var stdout, stderr bytes.Buffer
-		code := Run(tc.args, &stdout, &stderr)
-		if tc.fail {
-			if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "daemon_outdated") ||
-				!strings.Contains(stderr.String(), wantStep) || strings.Contains(stderr.String(), "--force") {
-				t.Errorf("%v: exit=%d stdout=%s stderr=%s", tc.args, code, &stdout, &stderr)
-			}
-		} else if code != 0 || stderr.Len() != 0 || strings.Count(stdout.String(), "\ntask_") != tc.count ||
-			strings.Contains(stdout.String(), "truncated") {
-			t.Errorf("%v: exit=%d stdout=%s stderr=%s", tc.args, code, &stdout, &stderr)
-		}
-
-		stdout.Reset()
-		stderr.Reset()
-		code = Run(append(tc.args, "--json"), &stdout, &stderr)
-		var env protocol.Envelope
-		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil || stderr.Len() != 0 {
-			t.Fatalf("%v: invalid response: %v stdout=%s stderr=%s", tc.args, err, &stdout, &stderr)
-		}
-		if tc.fail {
-			if code != 1 || env.OK || env.Error == nil || env.Error.Code != "daemon_outdated" ||
-				!strings.Contains(strings.Join(env.Error.NextSteps, " "), wantStep) ||
-				strings.Contains(strings.Join(env.Error.NextSteps, " "), "--force") {
-				t.Errorf("%v: exit=%d stdout=%s", tc.args, code, &stdout)
-			}
-			continue
-		}
-		ps := protocol.PSResponse{Truncated: true}
-		if code != 0 || !env.OK || json.Unmarshal(env.Result, &ps) != nil || len(ps.Tasks) != tc.count ||
-			ps.TotalTasks != tc.count || ps.Truncated {
-			t.Errorf("%v: exit=%d stdout=%s", tc.args, code, &stdout)
-		}
+	repo, err := workspace.CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = protocol.PSResponse{
+		DaemonPID: 1, TotalTasks: 50, Truncated: true,
+		Tasks: []protocol.PSTaskSummary{{Task: protocol.Task{ID: "task_01"}}, {Task: protocol.Task{ID: "task_02"}}},
+	}
+	out := runCLI(t, "ps", "--cwd", repo, "--open", "--limit", "2")
+	if !strings.Contains(gotQuery, "limit=2") || !strings.Contains(gotQuery, "open=1") ||
+		strings.Count(out, "\ntask_") != 2 || !strings.HasSuffix(out, "Showing 2 of 50 tasks (truncated; use --limit 0 to show all).\n") {
+		t.Fatalf("truncated ps: query=%q out=%s", gotQuery, out)
+	}
+	resp = protocol.PSResponse{DaemonPID: 1}
+	if out := runCLI(t, "ps", "--limit", "0"); !strings.Contains(gotQuery, "limit=0") || !strings.Contains(out, "No tasks recorded.") {
+		t.Fatalf("empty ps: query=%q out=%s", gotQuery, out)
 	}
 }
 
@@ -1148,6 +924,9 @@ func TestInvalidConfigRestartPreservesDaemon(t *testing.T) {
 }
 
 func TestRunLockFreeReflectsActiveFlock(t *testing.T) {
+	if runLockFree("") {
+		t.Fatalf("expected empty run lock path to fail closed")
+	}
 	lockPath := filepath.Join(t.TempDir(), "daemon.run.lock")
 	if !runLockFree(lockPath) {
 		t.Fatalf("expected missing run lock file to report free")
@@ -1212,37 +991,15 @@ func TestRunLockFreeReflectsActiveFlock(t *testing.T) {
 	}
 }
 
-func TestFormatUsage(t *testing.T) {
-	for _, tc := range []struct {
-		usage protocol.TokenUsage
-		want  string
-	}{
-		{protocol.TokenUsage{InputTokens: 20, OutputTokens: 6}, "in=20 cached=0 out=6"},
-		{protocol.TokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 6}, "in=20 cached=5 (25.0%) out=6"},
-		{protocol.TokenUsage{InputTokens: 20, OutputTokens: 6, ReasoningOutputTokens: 3}, "in=20 cached=0 out=6 reasoning=3"},
-		{protocol.TokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 6, ReasoningOutputTokens: 3}, "in=20 cached=5 (25.0%) out=6 reasoning=3"},
-	} {
-		if got := formatUsage(&tc.usage); got != tc.want {
-			t.Errorf("formatUsage(%+v) = %q, want %q", tc.usage, got, tc.want)
-		}
-	}
-}
-
 func TestStopExitCode(t *testing.T) {
 	for confirmed, want := range map[bool]int{false: 1, true: 0} {
-		ln, err := net.Listen("unix", cliTestPaths(t).SocketPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/health" {
 				fmt.Fprint(w, `{"ok":true,"result":{"status":"ok"}}`)
 				return
 			}
 			fmt.Fprintf(w, `{"ok":true,"result":{"dispatch_id":"disp_1","exec_status":"stopped","confirmed":%t}}`, confirmed)
-		})}
-		go srv.Serve(ln)
-		defer srv.Close()
+		}))
 
 		var out, stderr bytes.Buffer
 		line := fmt.Sprintf("Stopped disp_1 (exec=stopped confirmed=%t)\n", confirmed)
@@ -1259,96 +1016,36 @@ func TestStopExitCode(t *testing.T) {
 	}
 }
 
-func TestPrintWaitUsage(t *testing.T) {
-	total := protocol.TokenUsage{InputTokens: 20, OutputTokens: 6, ReasoningOutputTokens: 3}
+func TestPrintWait(t *testing.T) {
+	total := protocol.TokenUsage{InputTokens: 20, CachedInputTokens: 5, OutputTokens: 6, ReasoningOutputTokens: 3}
 	first := total
 	delta := protocol.TokenUsage{InputTokens: 5, OutputTokens: 2}
-	const totalText = "in=20 cached=0 out=6 reasoning=3\n"
+	const totalText = "in=20 cached=5 (25.0%) out=6 reasoning=3\n"
 	for _, tc := range []struct {
-		usage, total *protocol.TokenUsage
-		want         string
+		item protocol.WaitDispatchItem
+		want string
 	}{
-		{&first, &total, "  usage: " + totalText},
-		{&delta, &total, "  usage: in=5 cached=0 out=2\n  usage_total: " + totalText},
-		{nil, &total, "  usage_total: " + totalText},
-		{&delta, nil, "  usage: in=5 cached=0 out=2\n"},
+		{protocol.WaitDispatchItem{Report: &protocol.WorkerReport{Usage: &first, UsageTotal: &total}}, "  usage: " + totalText},
+		{protocol.WaitDispatchItem{Report: &protocol.WorkerReport{Usage: &delta, UsageTotal: &total}}, "  usage: in=5 cached=0 out=2\n  usage_total: " + totalText},
+		{protocol.WaitDispatchItem{Report: &protocol.WorkerReport{UsageTotal: &total}}, "  usage_total: " + totalText},
+		{protocol.WaitDispatchItem{ErrorMessage: "permission denied"}, "  error: permission denied\n"},
+		{protocol.WaitDispatchItem{ErrorMessage: "stderr note", Report: &protocol.WorkerReport{Summary: "All checks passed."}}, "  error: stderr note\n  summary: All checks passed.\n"},
+		{protocol.WaitDispatchItem{Report: &protocol.WorkerReport{Summary: "OK"}}, "  summary: OK\n"},
 	} {
 		var stdout bytes.Buffer
 		c := &command{stdout: &stdout}
-		c.printWait(protocol.WaitResponse{NextSteps: []string{"Inspect logs."}, Dispatches: []protocol.WaitDispatchItem{{
-			Report: &protocol.WorkerReport{Usage: tc.usage, UsageTotal: tc.total},
-		}}})
-		want := tc.want + "Next: Inspect logs.\n"
-		if _, got, ok := strings.Cut(stdout.String(), "\n"); !ok || got != want {
-			t.Errorf("wait lines = %q, want %q", got, want)
+		c.printWait(protocol.WaitResponse{NextSteps: []string{"Inspect logs."}, Dispatches: []protocol.WaitDispatchItem{tc.item}})
+		if _, got, ok := strings.Cut(stdout.String(), "\n"); !ok || got != tc.want+"Next: Inspect logs.\n" {
+			t.Errorf("wait lines = %q, want %q", got, tc.want+"Next: Inspect logs.\n")
 		}
 	}
 }
 
-func TestPrintWaitIncludesErrorMessage(t *testing.T) {
-	var stdout bytes.Buffer
-	c := &command{stdout: &stdout}
-	c.printWait(protocol.WaitResponse{
-		Dispatches: []protocol.WaitDispatchItem{
-			{
-				DispatchID:         "disp_err",
-				TaskID:             "task_err",
-				AgentID:            "agy",
-				ExecStatus:         protocol.ExecCrashed,
-				WorkOutcome:        protocol.OutcomeUnreported,
-				ElapsedSec:         3,
-				LastActivityAgeSec: 1,
-				ErrorMessage:       "agy headless permission denied: read_file (ReadFile)",
-			},
-			{
-				DispatchID:         "disp_ok",
-				TaskID:             "task_ok",
-				AgentID:            "codex",
-				ExecStatus:         protocol.ExecCompleted,
-				WorkOutcome:        protocol.OutcomeDone,
-				ElapsedSec:         5,
-				LastActivityAgeSec: 0,
-				Report: &protocol.WorkerReport{
-					Summary: "All checks passed.",
-				},
-			},
-			{
-				DispatchID:         "disp_both",
-				TaskID:             "task_both",
-				AgentID:            "agy",
-				ExecStatus:         protocol.ExecCompleted,
-				WorkOutcome:        protocol.OutcomeUnreported,
-				ElapsedSec:         2,
-				LastActivityAgeSec: 0,
-				ErrorMessage:       "jetski: permission denied",
-				Report: &protocol.WorkerReport{
-					Summary: "(completed with empty final message; inspect logs with `forkeep logs`)",
-				},
-			},
-		},
-	})
-	out := stdout.String()
-	if !strings.Contains(out, "disp_err (task=task_err agent=agy) exec=crashed outcome=unreported elapsed=3s idle=1s\n  error: agy headless permission denied: read_file (ReadFile)\n") {
-		t.Fatalf("expected error line for disp_err, got:\n%s", out)
-	}
-	if strings.Contains(out, "disp_ok (task=task_ok agent=codex) exec=completed outcome=done elapsed=5s idle=0s\n  error:") {
-		t.Fatalf("expected no error line when ErrorMessage is empty, got:\n%s", out)
-	}
-	if !strings.Contains(out, "disp_both (task=task_both agent=agy) exec=completed outcome=unreported elapsed=2s idle=0s\n  error: jetski: permission denied\n  summary: (completed with empty final message; inspect logs with `forkeep logs`)\n") {
-		t.Fatalf("expected both error and summary lines for disp_both, got:\n%s", out)
-	}
-}
-
 func TestSendIfDispatchValidationCapabilityAndOutput(t *testing.T) {
-	paths := cliTestPaths(t)
-	ln, err := net.Listen("unix", paths.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var hasCap atomic.Bool
 	var gotReq protocol.SendRequest
 	var posts atomic.Int32
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	startFakeDaemon(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/health" {
 			caps := []string{"service_tier", "effective_timeouts"}
 			if hasCap.Load() {
@@ -1362,48 +1059,27 @@ func TestSendIfDispatchValidationCapabilityAndOutput(t *testing.T) {
 		posts.Add(1)
 		_ = json.NewDecoder(r.Body).Decode(&gotReq)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.SendResponse{
-			TaskID:                "task_1",
-			TaskName:              "coder",
-			DispatchID:            "disp_2",
-			InterruptedDispatchID: gotReq.IfDispatchID,
-			AgentID:               "codex",
+			TaskID: "task_1", TaskName: "coder", DispatchID: "disp_2",
+			InterruptedDispatchID: gotReq.IfDispatchID, AgentID: "codex",
 		}})
-	})}
-	go srv.Serve(ln)
-	defer srv.Close()
+	}))
 
 	brief := filepath.Join(t.TempDir(), "body.md")
 	if err := os.WriteFile(brief, []byte("follow-up"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Empty --if-dispatch is rejected before contacting daemon.
 	for _, val := range []string{"", "   "} {
-		var out, stderr bytes.Buffer
-		code := Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", val, "--body-file", brief, "--json"}, &out, &stderr)
-		if code != 1 || !strings.Contains(out.String(), `"invalid_argument"`) || !strings.Contains(out.String(), "--if-dispatch cannot be empty") {
-			t.Fatalf("empty --if-dispatch %q: exit=%d out=%s err=%s", val, code, &out, &stderr)
-		}
+		expectCLIError(t, "invalid_argument", "--if-dispatch cannot be empty", "send", "--task", "task_1", "--interrupt", "--if-dispatch", val, "--body-file", brief)
 	}
-	// Old daemon without if_dispatch capability is rejected with daemon_outdated before posting /v1/send.
-	var out, stderr bytes.Buffer
-	code := Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief, "--json"}, &out, &stderr)
-	if code != 1 || !strings.Contains(out.String(), `"daemon_outdated"`) || !strings.Contains(out.String(), "--if-dispatch") {
-		t.Fatalf("outdated daemon: exit=%d out=%s err=%s", code, &out, &stderr)
-	}
+	expectCLIError(t, "daemon_outdated", "--if-dispatch", "send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief)
 	if posts.Load() != 0 {
 		t.Fatalf("expected 0 /v1/send calls before capability check passed, got %d", posts.Load())
 	}
 
-	// Upgraded daemon receives if_dispatch_id and text output prints interrupted=<id>.
 	hasCap.Store(true)
-	out.Reset()
-	stderr.Reset()
-	code = Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief}, &out, &stderr)
-	if code != 0 || stderr.Len() != 0 || gotReq.IfDispatchID != "disp_1" || !gotReq.Interrupt {
-		t.Fatalf("upgraded send: exit=%d req=%+v out=%s err=%s", code, gotReq, &out, &stderr)
-	}
-	if !strings.Contains(out.String(), "Resumed task=task_1 name=coder dispatch=disp_2 agent=codex interrupted=disp_1") {
-		t.Fatalf("unexpected text output: %q", out.String())
+	out := runCLI(t, "send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief)
+	if gotReq.IfDispatchID != "disp_1" || !gotReq.Interrupt || !strings.Contains(out, "Resumed task=task_1 name=coder dispatch=disp_2 agent=codex interrupted=disp_1") {
+		t.Fatalf("upgraded send: req=%+v out=%q", gotReq, out)
 	}
 }

@@ -17,23 +17,14 @@ import (
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "t@e.com"}, {"config", "user.name", "T"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v (%s)", args, err, out)
-		}
-	}
+	mustGit(t, dir, "init", "-b", "main")
+	mustGit(t, dir, "config", "user.email", "t@e.com")
+	mustGit(t, dir, "config", "user.name", "T")
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"add", "main.go"}, {"commit", "-m", "initial"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v (%s)", args, err, out)
-		}
-	}
+	mustGit(t, dir, "add", "main.go")
+	mustGit(t, dir, "commit", "-m", "initial")
 	return dir
 }
 
@@ -109,6 +100,79 @@ func TestResolveExistingDir(t *testing.T) {
 	}
 }
 
+func TestResolvePathChainSecurityBoundaries(t *testing.T) {
+	root, err := CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(root, "existing")
+	if err := os.Mkdir(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Valid symlink + caller missing tail (not dangling).
+	validLink := filepath.Join(root, "valid-link")
+	if err := os.Symlink(existing, validLink); err != nil {
+		t.Fatal(err)
+	}
+	got, links, err := ResolvePathChain(filepath.Join(validLink, "missing"), false)
+	if err != nil || got != filepath.Join(existing, "missing") || !slices.Equal(links, []string{validLink}) {
+		t.Fatalf("valid symlink + missing tail: got=%q links=%q err=%v", got, links, err)
+	}
+
+	// Nested symlink whose outer target ends in a missing component IS dangling.
+	innerLink := filepath.Join(root, "inner-link")
+	outerLink := filepath.Join(root, "outer-link")
+	if err := os.Symlink(existing, innerLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(innerLink, "missing"), outerLink); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := ResolvePathChain(outerLink, false); err == nil {
+		t.Errorf("nested dangling symlink allowed with allowDangling=false: %q", got)
+	}
+	got, links, err = ResolvePathChain(filepath.Join(outerLink, "leaf"), true)
+	if err != nil || got != filepath.Join(existing, "missing", "leaf") || !slices.Equal(links, []string{outerLink, innerLink}) {
+		t.Errorf("nested dangling symlink with allowDangling=true: got=%q links=%q err=%v", got, links, err)
+	}
+
+	// Symlink target with missing component followed by ".." fails closed in both modes.
+	dotDotLink := filepath.Join(root, "dotdot-link")
+	if err := os.Symlink(root+"/nope/../existing", dotDotLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowDangling := range []bool{false, true} {
+		if got, _, err := ResolvePathChain(dotDotLink, allowDangling); err == nil {
+			t.Errorf("allowDangling=%t accepted missing/.. in symlink target: %q", allowDangling, got)
+		}
+	}
+
+	// Symlink loop fails closed while still returning traversed links collected before the cap.
+	loopA, loopB := filepath.Join(root, "loop-a"), filepath.Join(root, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if _, links, err := ResolvePathChain(loopA, true); err == nil || len(links) == 0 {
+		t.Errorf("symlink loop: expected error with collected links, got links=%q err=%v", links, err)
+	}
+
+	// Regular file parent traversal fails closed (including trailing slash and dot segment).
+	for _, p := range []string{file + "/", file + "/.", file + "/sub"} {
+		for _, allowDangling := range []bool{false, true} {
+			if got, _, err := ResolvePathChain(p, allowDangling); err == nil {
+				t.Errorf("ResolvePathChain(%q, %t) = %q, want error", p, allowDangling, got)
+			}
+		}
+	}
+}
+
 func TestResolveRepoRoot(t *testing.T) {
 	ctx := context.Background()
 	repo := initTempGitRepo(t)
@@ -131,42 +195,37 @@ func TestResolveRepoRoot(t *testing.T) {
 	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
 	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
 	missing := filepath.Join(plain, "deleted")
-	for _, tc := range []struct{ dir, root string }{
-		{repo, repo}, {sub, repo}, {link, repo}, {wt, wt}, {plain, plain}, {missing, missing},
+	for _, tc := range []struct {
+		dir, root string
+		isGit     bool
+	}{
+		{repo, repo, true}, {sub, repo, true}, {link, repo, true}, {wt, wt, true}, {plain, plain, false}, {missing, missing, false},
 	} {
 		want, _ := CanonicalPath(tc.root)
-		if got, err := ResolveRepoRoot(ctx, tc.dir); err != nil || got != want {
-			t.Errorf("ResolveRepoRoot(%q) = %q, %v, want %q", tc.dir, got, err, want)
+		if got, isGit, err := ResolveGitRoot(ctx, tc.dir); err != nil || got != want || isGit != tc.isGit {
+			t.Errorf("ResolveGitRoot(%q) = %q, %t, %v, want %q, %t", tc.dir, got, isGit, err, want, tc.isGit)
 		}
 	}
 	if err := os.Chtimes(filepath.Join(repo, "main.go"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := InspectRepo(ctx, repo); err != nil || info.Dirty {
-		t.Fatalf("inspect after timestamp change: %+v, %v", info, err)
+	if snap := Snapshot(ctx, repo); len(snap.ChangedFiles) != 0 {
+		t.Fatalf("snapshot after timestamp change: %+v", snap)
 	}
 	if st, err := os.Stat(index); err != nil || !st.ModTime().Equal(old) {
 		t.Fatalf("index changed: %v, %v", st, err)
 	}
-	if got := SanitizeGitEnv([]string{"GIT_DIR=/repo"}); len(got) != 0 {
-		t.Fatalf("SanitizeGitEnv leaked GIT_DIR or injected extra vars: %v", got)
-	}
 	// Trailing space in a repository directory name must not collapse onto a sibling repo.
 	spaced := filepath.Join(plain, "repo ")
-	if _, err := runGit(ctx, plain, "init", "-b", "main", "repo "); err != nil {
-		t.Fatal(err)
-	}
+	mustGit(t, plain, "init", "-b", "main", "repo ")
 	wantSpaced, _ := CanonicalPath(spaced)
-	if got, err := ResolveRepoRoot(ctx, spaced); err != nil || got != wantSpaced {
-		t.Errorf("ResolveRepoRoot(%q) = %q, %v, want %q", spaced, got, err, wantSpaced)
-	}
-	if info, err := InspectRepo(ctx, spaced); err != nil || !info.IsGit || info.RepoRoot != wantSpaced {
-		t.Errorf("InspectRepo(%q) = %+v, %v, want %q", spaced, info, err, wantSpaced)
+	if got, isGit, err := ResolveGitRoot(ctx, spaced); err != nil || !isGit || got != wantSpaced {
+		t.Errorf("ResolveGitRoot(%q) = %q, %t, %v, want %q", spaced, got, isGit, err, wantSpaced)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if got, err := ResolveRepoRoot(cancelled, sub); got != "" || err != context.Canceled {
-		t.Fatalf("cancelled lookup = %q, %v", got, err)
+	if got, isGit, err := ResolveGitRoot(cancelled, sub); got != "" || isGit || err != context.Canceled {
+		t.Fatalf("cancelled ResolveGitRoot = %q, %t, %v", got, isGit, err)
 	}
 }
 
@@ -417,9 +476,6 @@ func TestDirtySubmodule(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "dep", "main.go"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := InspectRepo(ctx, wt.WorktreePath); err != nil || !info.Dirty {
-		t.Fatalf("InspectRepo missed submodule: %+v, %v", info, err)
-	}
 	if snap := Snapshot(ctx, wt.WorktreePath); len(snap.ChangedFiles) != 1 || snap.ChangedFiles[0] != "dep" {
 		t.Fatalf("Snapshot missed submodule: %+v", snap)
 	}
@@ -477,24 +533,18 @@ func TestDiffUnbornRevertedUnicodeAndNonGit(t *testing.T) {
 
 	// Unborn repo: EmptyTreeSHA preserves diff before and after the first commit.
 	unborn := t.TempDir()
-	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "user.email", "t@e.com"}, {"config", "user.name", "T"}} {
-		if _, err := runGit(ctx, unborn, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	mustGit(t, unborn, "init", "-b", "main")
+	mustGit(t, unborn, "config", "user.email", "t@e.com")
+	mustGit(t, unborn, "config", "user.name", "T")
 	base := EmptyTreeSHA(ctx, unborn)
 	_ = os.WriteFile(filepath.Join(unborn, "中文说明.txt"), []byte("hello\n"), 0o644)
 	if diffPre, err := Diff(ctx, unborn, base, false); err != nil || len(diffPre.ChangedFiles) != 1 || diffPre.ChangedFiles[0] != "中文说明.txt" || !strings.Contains(diffPre.Patch, "+hello") {
 		t.Fatalf("unborn UTF-8 untracked diff failed: %+v err=%v", diffPre, err)
 	}
-	if _, err := runGit(ctx, unborn, "add", "中文说明.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runGit(ctx, unborn, "commit", "-m", "first"); err != nil {
-		t.Fatal(err)
-	}
-	if head, err := runGit(ctx, unborn, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) == "" {
-		t.Fatalf("expected committed HEAD, got %q err=%v", head, err)
+	mustGit(t, unborn, "add", "中文说明.txt")
+	mustGit(t, unborn, "commit", "-m", "first")
+	if head := strings.TrimSpace(mustGit(t, unborn, "rev-parse", "HEAD")); head == "" {
+		t.Fatalf("expected committed HEAD")
 	}
 	if diffPost, err := Diff(ctx, unborn, base, false); err != nil || len(diffPost.ChangedFiles) != 1 || !strings.Contains(diffPost.Patch, "+hello") {
 		t.Fatalf("unborn first commit diff lost: %+v err=%v", diffPost, err)
@@ -502,13 +552,10 @@ func TestDiffUnbornRevertedUnicodeAndNonGit(t *testing.T) {
 
 	// Tracked file committed as v2 then reverted in working tree to v1 must not appear as (untracked).
 	repo := initTempGitRepo(t)
-	baseSHA, _ := runGit(ctx, repo, "rev-parse", "HEAD")
-	baseSHA = strings.TrimSpace(baseSHA)
+	baseSHA := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
 	orig, _ := os.ReadFile(filepath.Join(repo, "main.go"))
 	_ = os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main // v2\n"), 0o644)
-	if _, err := runGit(ctx, repo, "commit", "-am", "v2"); err != nil {
-		t.Fatal(err)
-	}
+	mustGit(t, repo, "commit", "-am", "v2")
 	_ = os.WriteFile(filepath.Join(repo, "main.go"), orig, 0o644)
 	if rev, err := Diff(ctx, repo, baseSHA, true); err != nil || strings.Contains(rev.DiffStat, "(untracked)") || len(rev.ChangedFiles) != 0 {
 		t.Fatalf("reverted tracked file mislabeled: %+v err=%v", rev, err)
@@ -546,9 +593,11 @@ func TestGitEnvSanitizationAndPathOverlap(t *testing.T) {
 	t.Setenv("GIT_DIR", filepath.Join(repoA, ".git"))
 	t.Setenv("GIT_WORK_TREE", repoA)
 	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(repoA, ".git", "objects"))
-	infoB, err := InspectRepo(ctx, repoB)
-	if err != nil || !infoB.IsGit || !PathsOverlap(infoB.RepoRoot, repoB) {
-		t.Fatalf("InspectRepo(%s) hijacked by GIT_* env: %+v err=%v", repoB, infoB, err)
+	if got := SanitizeGitEnv([]string{"GIT_DIR=/repo"}); len(got) != 0 {
+		t.Fatalf("SanitizeGitEnv leaked GIT_DIR or injected extra vars: %v", got)
+	}
+	if rootB, isGit, err := ResolveGitRoot(ctx, repoB); err != nil || !isGit || !PathsOverlap(rootB, repoB) {
+		t.Fatalf("ResolveGitRoot(%s) hijacked by GIT_* env: root=%q isGit=%t err=%v", repoB, rootB, isGit, err)
 	}
 
 	plain := filepath.Join(t.TempDir(), "plain")
@@ -678,7 +727,7 @@ exec %q "$@"
 		t.Fatalf("bounded snapshot lost file entries: files=%d bytes=%d canceled=%d",
 			len(cappedFiles.ChangedFiles), len(cappedBytes.ChangedFiles), len(canceledSnap.ChangedFiles))
 	}
-	if fullSnap.Incomplete || isIncompleteDirtyHash(fullSnap.DirtyHash) {
+	if isIncompleteDirtyHash(fullSnap.DirtyHash) {
 		t.Fatalf("expected full snapshot to be complete, got %+v", fullSnap)
 	}
 	for name, s := range map[string]SnapshotInfo{
@@ -687,7 +736,7 @@ exec %q "$@"
 		"cappedPartialFile": cappedPartialFile,
 		"canceledSnap":      canceledSnap,
 	} {
-		if !s.Incomplete || !isIncompleteDirtyHash(s.DirtyHash) || fullSnap.DirtyHash == s.DirtyHash {
+		if !isIncompleteDirtyHash(s.DirtyHash) || fullSnap.DirtyHash == s.DirtyHash {
 			t.Fatalf("%s: expected incomplete dirty hash distinct from full=%s, got %+v", name, fullSnap.DirtyHash, s)
 		}
 	}
@@ -702,7 +751,7 @@ exec %q "$@"
 		}
 	}
 	snap1 := Snapshot(ctx, bigRepo)
-	if !snap1.Incomplete || !isIncompleteDirtyHash(snap1.DirtyHash) {
+	if !isIncompleteDirtyHash(snap1.DirtyHash) {
 		t.Fatalf("expected >%d dirty files snapshot to be marked incomplete, got %+v", maxHashFiles, snap1)
 	}
 	lastFile := filepath.Join(bigRepo, fmt.Sprintf("u_%03d.txt", maxHashFiles))
@@ -718,7 +767,7 @@ exec %q "$@"
 		_ = os.Remove(filepath.Join(bigRepo, fmt.Sprintf("u_%03d.txt", i)))
 	}
 	snapClean := Snapshot(ctx, bigRepo)
-	if snapClean.Incomplete || isIncompleteDirtyHash(snapClean.DirtyHash) {
+	if isIncompleteDirtyHash(snapClean.DirtyHash) {
 		t.Fatalf("expected small dirty set snapshot to be complete, got %+v", snapClean)
 	}
 	if changed, notice := ComputeDelta(ctx, bigRepo, snapClean.HeadSHA, snapClean.DirtyHash); changed {

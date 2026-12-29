@@ -17,32 +17,28 @@ import (
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
+func defaultSandbox(mode protocol.TaskMode) protocol.SandboxPolicy {
+	if mode == protocol.ModeReadonly {
+		return protocol.SandboxReadonly
+	}
+	return protocol.SandboxWorkspaceWrite
+}
+
 func (e *Engine) resolveSandbox(mode protocol.TaskMode, requested protocol.SandboxPolicy) (protocol.SandboxPolicy, error) {
 	if requested == "" {
-		if mode == protocol.ModeReadonly {
-			return protocol.SandboxReadonly, nil
-		}
-		return protocol.SandboxWorkspaceWrite, nil
+		return defaultSandbox(mode), nil
 	}
 	switch requested {
 	case protocol.SandboxReadonly:
 		return requested, nil
-	case protocol.SandboxWorkspaceWrite:
+	case protocol.SandboxWorkspaceWrite, protocol.SandboxFullAccess:
 		if mode == protocol.ModeReadonly {
 			return "", &protocol.ErrorBody{
 				Code:    "invalid_argument",
-				Message: "--mode readonly cannot be combined with writable sandbox policy workspace_write.",
+				Message: fmt.Sprintf("--mode readonly cannot be combined with writable sandbox policy %s.", requested),
 			}
 		}
-		return requested, nil
-	case protocol.SandboxFullAccess:
-		if mode == protocol.ModeReadonly {
-			return "", &protocol.ErrorBody{
-				Code:    "invalid_argument",
-				Message: "--mode readonly cannot be combined with writable sandbox policy full_access.",
-			}
-		}
-		if !e.cfg.AllowFullAccess {
+		if requested == protocol.SandboxFullAccess && !e.cfg.AllowFullAccess {
 			return "", &protocol.ErrorBody{
 				Code:      "full_access_disabled",
 				Message:   "Sandbox policy full_access is disabled in ~/.forkeep/config.json.",
@@ -100,7 +96,7 @@ func (e *Engine) resumeHint(task protocol.Task, agentID, sessionID string) strin
 }
 
 func resolveRepoRoot(ctx context.Context, cwd string) (string, error) {
-	root, err := workspace.ResolveRepoRoot(ctx, cwd)
+	root, _, err := workspace.ResolveGitRoot(ctx, cwd)
 	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return root, err
 	}
@@ -347,27 +343,20 @@ func (e *Engine) closeBulkCandidates(ctx context.Context, req protocol.CloseBulk
 
 func (e *Engine) checkRetryBreaker(ctx context.Context, task protocol.Task) error {
 	outcomes, err := e.store.RecentDispatchStatuses(ctx, task.ID, retryBreakerThreshold)
-	if err != nil {
+	if err != nil || len(outcomes) != retryBreakerThreshold {
 		return err
-	}
-	if len(outcomes) != retryBreakerThreshold {
-		return nil
 	}
 	for _, d := range outcomes {
 		kind, _ := protocol.ClassifyFailure(d.ExecStatus, d.AgentID, d.ErrorMessage)
-		if !d.ExecStatus.IsInfraFailure() || !kind.CountsTowardCircuitBreaker() {
+		if !kind.CountsTowardCircuitBreaker() {
 			return nil
 		}
-	}
-	latestID := task.ID
-	if prev, perr := e.store.LatestDispatch(ctx, task.ID); perr == nil {
-		latestID = prev.ID
 	}
 	return &protocol.ErrorBody{
 		Code:    "retry_circuit_open",
 		Message: fmt.Sprintf("Task %s has %d consecutive infrastructure failures; automatic retry halted.", task.ID, retryBreakerThreshold),
 		NextSteps: []string{
-			fmt.Sprintf("Inspect recent failures with `forkeep logs %s --json` and report the root cause to the user.", latestID),
+			fmt.Sprintf("Inspect recent failures with `forkeep logs %s --json` and report the root cause to the user.", outcomes[0].ID),
 			fmt.Sprintf("Do NOT bypass this breaker by creating a duplicate task; only run `forkeep retry --task %s --force --spec-file <file> --json` if the user explicitly asks to retry.", task.ID),
 		},
 	}
@@ -446,11 +435,7 @@ func validateReuseCompat(existing protocol.Task, existingSandbox protocol.Sandbo
 	if req.Sandbox != "" {
 		wantSandbox := existingSandbox
 		if wantSandbox == "" {
-			if existing.Mode == protocol.ModeReadonly {
-				wantSandbox = protocol.SandboxReadonly
-			} else {
-				wantSandbox = protocol.SandboxWorkspaceWrite
-			}
+			wantSandbox = defaultSandbox(existing.Mode)
 		}
 		if req.Sandbox != wantSandbox {
 			return &protocol.ErrorBody{
@@ -551,11 +536,6 @@ func noResumableSessionErr(task protocol.Task) *protocol.ErrorBody {
 		Message:   fmt.Sprintf("Task %s has no recorded provider session id to resume.", task.ID),
 		NextSteps: []string{next},
 	}
-}
-
-func isErrorCode(err error, code string) bool {
-	var eb *protocol.ErrorBody
-	return errors.As(err, &eb) && eb.Code == code
 }
 
 func firstLineTitle(s string) string {

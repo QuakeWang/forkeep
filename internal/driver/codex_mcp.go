@@ -29,16 +29,40 @@ func mcpProbeError(reason string) *protocol.ErrorBody {
 }
 
 func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (LaunchSpec, error) {
+	resume := spec.ResumeSessionID != ""
 	if spec.ServiceTier != "" {
-		if spec.ResumeSessionID != "" {
+		if resume {
 			return LaunchSpec{}, &protocol.ErrorBody{
 				Code:      "unsupported_service_tier",
 				Message:   "codex exec resume does not support --service-tier.",
 				NextSteps: []string{"Omit --service-tier or start a fresh session with `forkeep retry`."},
 			}
 		}
-		if err := d.probeServiceTier(ctx, spec.WorkDir); err != nil {
-			return LaunchSpec{}, err
+		flags, err := d.probeExecFlags(ctx, spec.WorkDir, false, codexServiceTierProbeTimeout)
+		if err != nil && ctx.Err() != nil {
+			return LaunchSpec{}, ctx.Err()
+		}
+		if err != nil || !flags.hasServiceTier {
+			msg := "`codex exec --help` does not list --service-tier."
+			if err != nil {
+				msg = fmt.Sprintf("Could not check --service-tier support with `codex exec --help`: %v.", err)
+			}
+			return LaunchSpec{}, &protocol.ErrorBody{
+				Code:      "unsupported_service_tier",
+				Message:   msg,
+				NextSteps: []string{"Upgrade to Codex CLI 0.180.0+ or omit --service-tier."},
+			}
+		}
+		if spec.Effort != "" {
+			spec.UseEffortFlag = flags.hasEffort
+		}
+	} else if spec.Effort != "" {
+		flags, err := d.probeExecFlags(ctx, spec.WorkDir, resume, codexHelpProbeTimeout)
+		if err != nil && ctx.Err() != nil {
+			return LaunchSpec{}, ctx.Err()
+		}
+		if err == nil {
+			spec.UseEffortFlag = flags.hasEffort
 		}
 	}
 	if !d.DisableMCP {
@@ -110,27 +134,6 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 	slices.Sort(names)
 	spec.MCPPolicy = &MCPPolicy{DisabledServers: slices.Compact(names)}
 	return spec, nil
-}
-
-func (d CodexDriver) probeServiceTier(ctx context.Context, workDir string) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := probeCommand(ctx, d.BinaryName(), "exec", "--help")
-	cmd.Dir = workDir
-	cmd.Env = workspace.SanitizeGitEnv(cmd.Env)
-	var stdout, stderr probeOutput
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	message := "`codex exec --help` does not list --service-tier."
-	if err := runProbeCommand(cmd); err != nil {
-		message = fmt.Sprintf("Could not check --service-tier support with `codex exec --help`: %v.", err)
-	} else if stdout.hasFlag("--service-tier") || stderr.hasFlag("--service-tier") {
-		return nil
-	}
-	return &protocol.ErrorBody{
-		Code:      "unsupported_service_tier",
-		Message:   message,
-		NextSteps: []string{"Upgrade to Codex CLI 0.180.0+ or omit --service-tier."},
-	}
 }
 
 func tomlBasicString(s string) (string, error) {

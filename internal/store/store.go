@@ -171,22 +171,6 @@ func ensureSchema(db *sql.DB) error {
 	if _, err := tx.Exec(schemaSQL); err != nil {
 		return err
 	}
-	// Legacy builds may already have a service tier. Unknown timeouts stay NULL.
-	for _, col := range []struct{ name, definition string }{
-		{"resolved_service_tier", "TEXT NOT NULL DEFAULT ''"},
-		{"effective_wall_timeout_sec", "INTEGER"},
-		{"effective_idle_timeout_sec", "INTEGER"},
-	} {
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatches') WHERE name = ?)`, col.name).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := tx.Exec("ALTER TABLE dispatches ADD COLUMN " + col.name + " " + col.definition); err != nil {
-				return fmt.Errorf("add dispatches.%s: %w", col.name, err)
-			}
-		}
-	}
 	if _, err := tx.Exec("SELECT " + taskColumns + " FROM tasks LIMIT 0"); err != nil {
 		return fmt.Errorf("incompatible state database, use a fresh FORKEEP_HOME: %w", err)
 	}
@@ -282,64 +266,48 @@ func (s *Store) SessionServiceTier(ctx context.Context, taskID, agentID, provide
 	return tier, err
 }
 
-// PreviousSessionUsage scans back to the latest earlier usage for the same task,
-// agent and provider session, returning nil, false, nil if none was recorded.
+// PreviousSessionUsage scans back to the latest earlier cumulative usage snapshot for
+// the same task, agent, and provider session, returning nil, nil if none was recorded.
 // Skipping turns interrupted or crashed before reporting lets the next settled
 // turn account for the missing increment exactly once in the session sum.
-func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (prev *protocol.TokenUsage, legacy bool, err error) {
+func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (*protocol.TokenUsage, error) {
 	var d protocol.Dispatch
-	err = s.db.QueryRowContext(ctx, `SELECT task_id, seq_no, kind, agent_id, provider_session_id
+	err := s.db.QueryRowContext(ctx, `SELECT task_id, seq_no, kind, agent_id, provider_session_id
 		FROM dispatches WHERE id = ?`, dispatchID).Scan(&d.TaskID, &d.SeqNo, &d.Kind, &d.AgentID, &d.ProviderSessionID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, ErrNotFound
+		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if d.ProviderSessionID == "" {
 		if d.Kind == protocol.DispatchFollowup {
-			return nil, false, fmt.Errorf("followup dispatch %s has no provider session ID", dispatchID)
+			return nil, fmt.Errorf("followup dispatch %s has no provider session ID", dispatchID)
 		}
-		return nil, false, nil
+		return nil, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx, `SELECT report_json FROM dispatches
 		WHERE task_id = ? AND agent_id = ? AND provider_session_id = ? AND seq_no < ? AND report_json != ''
 		ORDER BY seq_no DESC`, d.TaskID, d.AgentID, d.ProviderSessionID, d.SeqNo)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		var rep protocol.WorkerReport
 		if err := json.Unmarshal(raw, &rep); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if rep.UsageTotal != nil {
-			return rep.UsageTotal, false, nil
-		}
-		if rep.Usage != nil {
-			return rep.Usage, true, nil
+			return rep.UsageTotal, nil
 		}
 	}
-	return nil, false, rows.Err()
-}
-
-func (s *Store) FindActiveEditTask(ctx context.Context, worktreePath string) (*protocol.Task, error) {
-	tasks, err := s.listTasks(ctx, "WHERE mode = 'edit' AND status = 'running'")
-	if err != nil {
-		return nil, err
-	}
-	for i := range tasks {
-		if workspace.PathsOverlap(tasks[i].WorktreePath, worktreePath) {
-			return &tasks[i], nil
-		}
-	}
-	return nil, nil
+	return nil, rows.Err()
 }
 
 func checkLease(ctx context.Context, tx *sql.Tx, path string) error {
@@ -380,9 +348,8 @@ func (s *Store) CreateTaskAndDispatch(ctx context.Context, t protocol.Task, d pr
 	})
 }
 
-func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string, d protocol.Dispatch, clearSession, acquireLease, promoteToEdit bool) (protocol.Task, error) {
-	var updated protocol.Task
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
+func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string, d protocol.Dispatch, clearSession, acquireLease, promoteToEdit bool) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
 		t, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", taskID))
 		if err != nil {
 			return err
@@ -410,10 +377,8 @@ func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string,
 		t.Status, t.ActiveDispatchID, t.SessionAgentID, t.UpdatedAt = protocol.TaskRunning, d.ID, d.AgentID, d.StartedAt
 		_, err = tx.ExecContext(ctx, `UPDATE tasks SET mode = ?, status = ?, active_dispatch_id = ?, session_agent_id = ?, provider_session_id = ?, updated_at = ?
 			WHERE id = ?`, t.Mode, t.Status, t.ActiveDispatchID, t.SessionAgentID, t.ProviderSessionID, t.UpdatedAt, t.ID)
-		updated = t
 		return err
 	})
-	return updated, err
 }
 
 func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) error {
@@ -662,13 +627,14 @@ func (s *Store) LatestDispatch(ctx context.Context, taskID string) (protocol.Dis
 }
 
 type RecentDispatchOutcome struct {
+	ID           string
 	ExecStatus   protocol.ExecStatus
 	AgentID      string
 	ErrorMessage string
 }
 
 func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit int) ([]RecentDispatchOutcome, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT exec_status, agent_id, error_message FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
+	rows, err := s.db.QueryContext(ctx, "SELECT id, exec_status, agent_id, error_message FROM dispatches WHERE task_id = ? ORDER BY seq_no DESC LIMIT ?", taskID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +642,7 @@ func (s *Store) RecentDispatchStatuses(ctx context.Context, taskID string, limit
 	var out []RecentDispatchOutcome
 	for rows.Next() {
 		var st RecentDispatchOutcome
-		if err := rows.Scan(&st.ExecStatus, &st.AgentID, &st.ErrorMessage); err != nil {
+		if err := rows.Scan(&st.ID, &st.ExecStatus, &st.AgentID, &st.ErrorMessage); err != nil {
 			return nil, err
 		}
 		out = append(out, st)

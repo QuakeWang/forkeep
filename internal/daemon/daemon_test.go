@@ -64,7 +64,32 @@ func startTestDaemon(t *testing.T, paths config.Paths) (context.CancelFunc, *Cli
 	return nil, nil, nil
 }
 
-func TestCloseBulkRPC(t *testing.T) {
+func TestHandleStrictJSON(t *testing.T) {
+	var called bool
+	h := handleStrictJSON(func(_ context.Context, req protocol.CloseBulkRequest) (any, error) {
+		called = true
+		return req, nil
+	})
+	for _, raw := range []string{
+		"", " \t\n", "null", "[]", `{"older_than_sec":86400}{}`,
+		`{"older_than_sec":86400,"dryRun":true}`,
+		`{"older_than_sec":86400,"DRY_RUN":true}`,
+		`{"older_than_sec":86400,"cwd":null,"dry_run":null}`,
+		`{"missing_workspace":true,"older_than_sec":null}`,
+		`{"older_than_sec":86400,"dry_run":true,"dry_run":false}`,
+		`{"older_than_sec":86400,"dry_run":true,"DRY_RUN":false}`,
+	} {
+		called = false
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(http.MethodPost, "/v1/close/bulk", strings.NewReader(raw)))
+		var env protocol.Envelope
+		if json.Unmarshal(rec.Body.Bytes(), &env) != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" || called {
+			t.Fatalf("POST %q: called=%t body=%s", raw, called, rec.Body.String())
+		}
+	}
+}
+
+func TestCloseBulkAndWorktreeGCRPC(t *testing.T) {
 	ctx := context.Background()
 	_, paths := testPaths(t, "sm-close-*")
 	st, err := store.Open(paths.DBPath)
@@ -74,8 +99,7 @@ func TestCloseBulkRPC(t *testing.T) {
 	defer st.Close()
 	task := protocol.Task{ID: "task_old", Name: "review", RepoRoot: paths.DataDir, WorktreePath: paths.DataDir,
 		Placement: protocol.PlacementCurrent, Mode: protocol.ModeReadonly, Status: protocol.TaskDormant, UpdatedAt: 1}
-	d := protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ExecStatus: protocol.ExecCompleted}
-	if err := st.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+	if err := st.CreateTaskAndDispatch(ctx, task, protocol.Dispatch{ID: "disp_old", TaskID: task.ID, ExecStatus: protocol.ExecCompleted}, false); err != nil {
 		t.Fatal(err)
 	}
 	cancel, client, done := startTestDaemon(t, paths)
@@ -85,21 +109,21 @@ func TestCloseBulkRPC(t *testing.T) {
 			t.Errorf("daemon: %v", err)
 		}
 	}()
-	for _, tc := range []struct{ raw, code string }{
-		{"", "invalid_json"},
-		{" \t\n", "invalid_json"},
-		{`{"older_than_sec":86400,"dryRun":true}`, "invalid_json"},
-		{`{"older_than_sec":86400}{}`, "invalid_json"},
-		{`{"older_than_sec":86400,"cwd":null,"dry_run":null}`, "invalid_json"},
-		{`{"missing_workspace":true,"older_than_sec":null}`, "invalid_json"},
-		{`{"older_than_sec":86400,"dry_run":true,"dry_run":false}`, "invalid_json"},
-		{`{"older_than_sec":86400,"dry_run":true,"DRY_RUN":false}`, "invalid_json"},
-		{`{"older_than_sec":86400,"DRY_RUN":true}`, "invalid_json"},
-		{`null`, "invalid_json"},
-		{`[]`, "invalid_json"},
-		{`{"older_than_sec":86400,"cwd":""}`, "invalid_cwd"},
+	if resp, err := client.http.Get("http://unix/v1/gc"); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /v1/gc: %s", resp.Status)
+		}
+	}
+	// Reject invalid JSON on both destructive endpoints without mutating state.
+	for _, tc := range []struct{ route, body, code string }{
+		{"/v1/close/bulk", `{"older_than_sec":86400,"dryRun":true}`, "invalid_json"},
+		{"/v1/close/bulk", `{"older_than_sec":86400,"cwd":""}`, "invalid_cwd"},
+		{"/v1/gc", `{"unknown":true}`, "invalid_json"},
 	} {
-		resp, err := client.http.Post("http://unix/v1/close/bulk", "application/json", strings.NewReader(tc.raw))
+		resp, err := client.http.Post("http://unix"+tc.route, "application/json", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,63 +131,22 @@ func TestCloseBulkRPC(t *testing.T) {
 		err = json.NewDecoder(resp.Body).Decode(&env)
 		resp.Body.Close()
 		if err != nil || env.OK || env.Error == nil || env.Error.Code != tc.code {
-			t.Fatalf("POST %s: env=%+v err=%v", tc.raw, env, err)
-		}
-		if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskDormant {
-			t.Fatalf("task changed after invalid request %s: %+v, %v", tc.raw, got, err)
+			t.Fatalf("POST %s %s: env=%+v err=%v", tc.route, tc.body, env, err)
 		}
 	}
-	age := int64(86400)
-	for _, action := range []string{"would_close", "closed"} {
-		req := protocol.CloseBulkRequest{OlderThanSec: &age, ReadonlyOnly: true, DryRun: action == "would_close"}
-		var resp protocol.CloseBulkResponse
-		if err := client.Call(ctx, "/v1/close/bulk", req, &resp); err != nil {
-			t.Fatal(err)
-		}
-		want := protocol.CloseBulkItem{TaskID: task.ID, TaskName: task.Name, RepoRoot: task.RepoRoot,
-			WorktreePath: task.WorktreePath, Mode: task.Mode, Action: action, Reason: "dormant >= 24h"}
-		if len(resp.Items) != 1 || resp.Items[0] != want {
-			t.Fatalf("got %+v, want %+v", resp, want)
-		}
+	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskDormant {
+		t.Fatalf("task changed after invalid request: %+v, %v", got, err)
 	}
-	if got, err := st.GetTask(ctx, task.ID); err != nil || got.Status != protocol.TaskClosed || got.UpdatedAt != 1 {
-		t.Fatalf("archived task: %+v, %v", got, err)
-	}
-}
 
-func TestWorktreeGCRPC(t *testing.T) {
-	_, paths := testPaths(t, "sm-wt-gc-*")
-	cancel, client, done := startTestDaemon(t, paths)
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("daemon: %v", err)
-		}
-	}()
-	const url = "http://unix/v1/gc"
-	resp, err := client.http.Get(url)
-	if err != nil {
-		t.Fatal(err)
+	age := int64(86400)
+	var closeResp protocol.CloseBulkResponse
+	if err := client.Call(ctx, "/v1/close/bulk", protocol.CloseBulkRequest{OlderThanSec: &age, ReadonlyOnly: true}, &closeResp); err != nil ||
+		len(closeResp.Items) != 1 || closeResp.Items[0].Action != "closed" {
+		t.Fatalf("close bulk: %+v, %v", closeResp, err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /v1/gc: %s", resp.Status)
-	}
-	for _, raw := range []string{"", `{"unknown":true}`} {
-		resp, err := client.http.Post(url, "application/json", strings.NewReader(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var env protocol.Envelope
-		err = json.NewDecoder(resp.Body).Decode(&env)
-		resp.Body.Close()
-		if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
-			t.Fatalf("POST %q: env=%+v err=%v", raw, env, err)
-		}
-	}
-	var result protocol.GCResponse
-	if err := client.Call(context.Background(), "/v1/gc", protocol.GCRequest{}, &result); err != nil || result.Items == nil || len(result.Items) != 0 {
-		t.Fatalf("expected empty GC array, got %#v, %v", result, err)
+	var gcResp protocol.GCResponse
+	if err := client.Call(ctx, "/v1/gc", protocol.GCRequest{}, &gcResp); err != nil || gcResp.Items == nil || len(gcResp.Items) != 0 {
+		t.Fatalf("gc: %#v, %v", gcResp, err)
 	}
 }
 
@@ -195,21 +178,18 @@ func TestGCArtifactsRPC(t *testing.T) {
 			t.Errorf("daemon: %v", err)
 		}
 	}()
-	for _, raw := range []string{"", " \t\n", "null", "[]", "{}{}", `{"older_than_sec":null}`,
-		`{"dry_run":null}`, `{"dryRun":true}`, `{"dry_run":true,"dry_run":false}`, `{"older_than_sec":0,"older_than_sec":1}`} {
-		resp, err := client.http.Post("http://unix/v1/gc/artifacts", "application/json", strings.NewReader(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var env protocol.Envelope
-		err = json.NewDecoder(resp.Body).Decode(&env)
-		resp.Body.Close()
-		if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
-			t.Fatalf("POST %q: env=%+v err=%v", raw, env, err)
-		}
-		if data, err := os.ReadFile(log); err != nil || string(data) != "{}\n" {
-			t.Fatalf("log changed after invalid request %q: %q, %v", raw, data, err)
-		}
+	resp, err := client.http.Post("http://unix/v1/gc/artifacts", "application/json", strings.NewReader(`{"dryRun":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env protocol.Envelope
+	err = json.NewDecoder(resp.Body).Decode(&env)
+	resp.Body.Close()
+	if err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_json" {
+		t.Fatalf("invalid POST /v1/gc/artifacts: env=%+v err=%v", env, err)
+	}
+	if data, err := os.ReadFile(log); err != nil || string(data) != "{}\n" {
+		t.Fatalf("log changed after invalid request: %q, %v", data, err)
 	}
 	var result protocol.GCArtifactsResponse
 	if err := client.Call(ctx, "/v1/gc/artifacts", protocol.GCArtifactsRequest{}, &result); err != nil ||
@@ -219,7 +199,7 @@ func TestGCArtifactsRPC(t *testing.T) {
 	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("log still present: %v", err)
 	}
-	resp, err := client.http.Get("http://unix/v1/logs?dispatch=disp_old&follow=1")
+	resp, err = client.http.Get("http://unix/v1/logs?dispatch=disp_old&follow=1")
 	if err != nil {
 		t.Fatal(err)
 	}

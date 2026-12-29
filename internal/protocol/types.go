@@ -144,9 +144,8 @@ const (
 type MessageScope string
 
 const (
-	MessageScopeRoot    MessageScope = "root"
-	MessageScopeChild   MessageScope = "child"
-	MessageScopeUnknown MessageScope = "unknown"
+	MessageScopeRoot  MessageScope = "root"
+	MessageScopeChild MessageScope = "child"
 )
 
 const (
@@ -586,7 +585,6 @@ type DoctorResponse struct {
 	DaemonVersion   string                `json:"daemon_version,omitempty"`
 	CLIVersion      string                `json:"cli_version,omitempty"`
 	VersionMismatch bool                  `json:"version_mismatch"`
-	DaemonOutdated  bool                  `json:"daemon_outdated,omitempty"`
 	DataDir         string                `json:"data_dir"`
 	DBPath          string                `json:"db_path"`
 	SocketPath      string                `json:"socket_path"`

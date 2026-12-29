@@ -295,6 +295,23 @@ func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (strin
 	}
 }
 
+// ValidateFollowupServiceTier rejects any --service-tier on a resumed session while preserving syntax and agent-support errors.
+func ValidateFollowupServiceTier(agentID, rawTier string) error {
+	trimmed := strings.TrimSpace(rawTier)
+	if trimmed == "" {
+		return nil
+	}
+	if normalizeAgentID(agentID) != "codex" {
+		_, err := ResolveServiceTier(agentID, trimmed, nil)
+		return err
+	}
+	return &protocol.ErrorBody{
+		Code:      "unsupported_service_tier",
+		Message:   "Cannot set --service-tier when resuming an existing session; codex exec resume does not support changing service tier.",
+		NextSteps: []string{"Omit --service-tier to resume, or start a fresh session with `forkeep retry` or a new task."},
+	}
+}
+
 // Cursor receives effort through --model, so the ID and the reported effort must agree.
 func resolveCursorParameters(query, effort string) (protocol.ResolvedModelInfo, error) {
 	id := strings.TrimSuffix(query, "]")

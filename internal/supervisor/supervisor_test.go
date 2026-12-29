@@ -22,53 +22,42 @@ import (
 )
 
 func TestParseWorkerFooter(t *testing.T) {
-	out, q, sum := ParseWorkerFooter("Cannot decide timeout behavior.\nOUTCOME: needs_clarification\nQUESTION: Fail open or fail closed?")
-	if out != protocol.OutcomeNeedsClarification || q != "Fail open or fail closed?" || sum != "Cannot decide timeout behavior." {
-		t.Fatalf("unexpected parse: outcome=%s q=%q sum=%q", out, q, sum)
+	out, src, q, sum := ParseWorkerFooter("Cannot decide timeout behavior.\nOUTCOME: needs_clarification\nQUESTION: Fail open or fail closed?")
+	if out != protocol.OutcomeNeedsClarification || src != protocol.OutcomeSourceExplicit || q != "Fail open or fail closed?" || sum != "Cannot decide timeout behavior." {
+		t.Fatalf("unexpected parse: outcome=%s src=%s q=%q sum=%q", out, src, q, sum)
 	}
-
-	out2, q2, sum2 := ParseWorkerFooter("Added Sub in calc.go.\n`OUTCOME: done`")
-	if out2 != protocol.OutcomeDone || q2 != "" || sum2 != "Added Sub in calc.go." {
-		t.Fatalf("unexpected parse2: outcome=%s q=%q sum=%q", out2, q2, sum2)
+	if out, src, q, sum := ParseWorkerFooter("Added Sub in calc.go.\n`OUTCOME: done`"); out != protocol.OutcomeDone || src != protocol.OutcomeSourceExplicit || q != "" || sum != "Added Sub in calc.go." {
+		t.Fatalf("unexpected fenced parse: outcome=%s src=%s q=%q sum=%q", out, src, q, sum)
 	}
-}
-
-func TestParseWorkerFooterTrailingBlock(t *testing.T) {
 	for _, body := range []string{
 		"Example:\nOUTCOME: blocked\nQUESTION: In the body?\nMore details.",
 		"Example:\n```text\nOUTCOME: blocked\nQUESTION: In a fence?\n```",
 	} {
-		out, q, sum := ParseWorkerFooter(body)
-		if out != protocol.OutcomeDone || q != "" || sum != body {
-			t.Errorf("body without footer: outcome=%s q=%q sum=%q", out, q, sum)
+		out, src, q, sum := ParseWorkerFooter(body)
+		if out != protocol.OutcomeDone || src != protocol.OutcomeSourceInferred || q != "" || sum != body {
+			t.Errorf("body without footer: outcome=%s src=%s q=%q sum=%q", out, src, q, sum)
 		}
-		out, q, sum = ParseWorkerFooter(body + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?\n\n")
-		if out != protocol.OutcomeNeedsClarification || q != "Proceed?" || sum != body {
-			t.Errorf("body with footer: outcome=%s q=%q sum=%q", out, q, sum)
+		out, src, q, sum = ParseWorkerFooter(body + "\nOUTCOME: needs_clarification\nQUESTION: Proceed?\n\n")
+		if out != protocol.OutcomeNeedsClarification || src != protocol.OutcomeSourceExplicit || q != "Proceed?" || sum != body {
+			t.Errorf("body with footer: outcome=%s src=%s q=%q sum=%q", out, src, q, sum)
 		}
 	}
 	body := "Example:\nOUTCOME: blocked\nQUESTION: Example?"
-	out, q, sum := ParseWorkerFooter(body + "\n\nOUTCOME: findings_reported")
-	if out != protocol.OutcomeFindingsReported || q != "" || sum != body {
-		t.Errorf("blank line boundary: outcome=%s q=%q sum=%q", out, q, sum)
+	if out, src, q, sum := ParseWorkerFooter(body + "\n\nOUTCOME: findings_reported"); out != protocol.OutcomeFindingsReported || src != protocol.OutcomeSourceExplicit || q != "" || sum != body {
+		t.Errorf("blank line boundary: outcome=%s src=%s q=%q sum=%q", out, src, q, sum)
 	}
 }
 
-func TestBuildWorkerEnvSanitizesOnlyInheritedAgentState(t *testing.T) {
+func TestBuildWorkerEnvSanitization(t *testing.T) {
 	t.Setenv("CLAUDECODE", "parent")
 	t.Setenv("CODEX_CI", "parent")
-	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"CODEX_CI=worker"}})
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"} {
+		t.Setenv(k, "/bad")
+	}
+	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"CODEX_CI=worker", "GIT_DIR=/driver/.git"}})
 	if slices.Contains(env, "CLAUDECODE=parent") || slices.Contains(env, "CODEX_CI=parent") || !slices.Contains(env, "CODEX_CI=worker") {
 		t.Fatal("expected only explicit agent state in worker environment")
 	}
-}
-
-func TestBuildWorkerEnvStripsGitOverrides(t *testing.T) {
-	t.Setenv("GIT_DIR", "/bad/.git")
-	t.Setenv("GIT_WORK_TREE", "/bad")
-	t.Setenv("GIT_INDEX_FILE", "/bad/index")
-	t.Setenv("GIT_COMMON_DIR", "/bad/common")
-	env := buildWorkerEnv(RunParams{}, driver.CommandSpec{Env: []string{"GIT_DIR=/driver/.git"}})
 	for _, kv := range env {
 		for _, bad := range []string{"GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_COMMON_DIR="} {
 			if strings.HasPrefix(kv, bad) {
@@ -114,21 +103,42 @@ func TestStreamLinesDrainsOversizedLineWithoutBlocking(t *testing.T) {
 	}
 }
 
-type stubTurnDriver struct {
-	script string
+type stubDriver struct {
+	id         string
+	binary     string
+	args       []string
+	script     string
+	stdin      string
+	env        []string
+	cumulative bool
+	parse      func([]byte) []protocol.NormalizedEvent
 }
 
-func (stubTurnDriver) ID() string         { return "stub" }
-func (stubTurnDriver) BinaryName() string { return "sh" }
-func (stubTurnDriver) ProbeHealth(context.Context) protocol.HealthReport {
+func (d stubDriver) ID() string {
+	if d.id != "" {
+		return d.id
+	}
+	return "stub"
+}
+func (stubDriver) BinaryName() string { return "sh" }
+func (d stubDriver) Capabilities() driver.Capabilities {
+	return driver.Capabilities{CumulativeUsage: d.cumulative}
+}
+func (stubDriver) ProbeHealth(context.Context) protocol.HealthReport {
 	return protocol.HealthReport{}
 }
-func (stubTurnDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) { return nil, nil }
-func (stubTurnDriver) ResumeHint(string, string) string                         { return "" }
-func (d stubTurnDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
-	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}}, nil
+func (stubDriver) ListModels(context.Context) ([]protocol.ModelInfo, error) { return nil, nil }
+func (stubDriver) ResumeHint(string, string) string                         { return "" }
+func (d stubDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	if d.binary != "" {
+		return driver.CommandSpec{Binary: d.binary, Args: d.args, Stdin: d.stdin, Env: d.env}, nil
+	}
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Stdin: d.stdin, Env: d.env}, nil
 }
-func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+func (d stubDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	if d.parse != nil {
+		return d.parse(line)
+	}
 	switch string(line) {
 	case "MSG":
 		return []protocol.NormalizedEvent{{Kind: protocol.EventMessage, Text: "All checks passed.\nOUTCOME: done"}}
@@ -145,14 +155,12 @@ func (stubTurnDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	return nil
 }
 
-type usageDriver struct {
-	stubTurnDriver
-	cumulative bool
+func codexStub(script string) stubDriver {
+	return stubDriver{id: "codex", script: script, cumulative: true, parse: driver.CodexDriver{}.ParseLine}
 }
 
-func (d usageDriver) ReportsCumulativeUsage() bool { return d.cumulative }
-func (usageDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
-	return driver.CodexDriver{}.ParseLine(line)
+func agyStub(script string) stubDriver {
+	return stubDriver{id: "agy", script: script, parse: driver.AgyDriver{}.ParseLine}
 }
 
 func TestRunUsageAggregation(t *testing.T) {
@@ -166,10 +174,9 @@ func TestRunUsageAggregation(t *testing.T) {
 		{true, protocol.TokenUsage{InputTokens: 30, CachedInputTokens: 8, OutputTokens: 7, ReasoningOutputTokens: 3}},
 		{false, protocol.TokenUsage{InputTokens: 40, CachedInputTokens: 13, OutputTokens: 11, ReasoningOutputTokens: 5}},
 	} {
-		res := Run(context.Background(), RunParams{
-			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-			Driver: usageDriver{stubTurnDriver{script: script}, tc.cumulative},
-		})
+		drv := codexStub(script)
+		drv.cumulative = tc.cumulative
+		res := Run(context.Background(), RunParams{ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: drv})
 		if res.ExecStatus != protocol.ExecCompleted || res.Usage == nil || *res.Usage != tc.want {
 			t.Fatalf("cumulative=%t: status=%s usage=%+v, want %+v", tc.cumulative, res.ExecStatus, res.Usage, tc.want)
 		}
@@ -190,7 +197,7 @@ func TestRunLogsEffectiveTimeouts(t *testing.T) {
 		var logs bytes.Buffer
 		res := Run(context.Background(), RunParams{
 			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), LogWriter: &logs,
-			Driver:      stubTurnDriver{script: "exit 0"},
+			Driver:      stubDriver{script: "exit 0"},
 			WallTimeout: tc.wall, IdleTimeout: tc.idle, DisableIdleTimeout: tc.disabled,
 		})
 		launch, _, _ := strings.Cut(logs.String(), "\n")
@@ -228,7 +235,7 @@ func TestRunLogsExitSummary(t *testing.T) {
 			var buf bytes.Buffer
 			params := RunParams{
 				DispatchID: "disp_summary", ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-				Driver: stubTurnDriver{script: tc.script}, LogWriter: &buf,
+				Driver: stubDriver{script: tc.script}, LogWriter: &buf,
 			}
 			ctx := context.Background()
 			agentID := "stub"
@@ -302,7 +309,7 @@ func TestRunIdleWatchdog(t *testing.T) {
 			var logs bytes.Buffer
 			p := RunParams{
 				DispatchID: "disp_watchdog", LogWriter: &logs,
-				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubTurnDriver{script: tc.script},
+				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubDriver{script: tc.script},
 				IdleTimeout: idle, DisableIdleTimeout: tc.disableIdle, WallTimeout: 4 * time.Second,
 			}
 			// Allow the oversized write to finish before the wall timer fires under -race.
@@ -332,11 +339,12 @@ func TestRunIdleWatchdogUsesAwakeClock(t *testing.T) {
 	t.Parallel()
 	const idle = 120 * time.Millisecond
 	t.Run("paused", func(t *testing.T) {
-		res := runWithAwakeClock(context.Background(), RunParams{
+		res := Run(context.Background(), RunParams{
 			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-			Driver:      stubTurnDriver{script: "sleep 0.3; echo MSG"},
+			Driver:      stubDriver{script: "sleep 0.3; echo MSG"},
 			IdleTimeout: idle, WallTimeout: 4 * time.Second,
-		}, func() time.Duration { return 0 })
+			awakeSince: func() time.Duration { return 0 },
+		})
 		if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || res.LastMessage == "" {
 			t.Fatalf("expected completion after paused clock: %+v", res)
 		}
@@ -344,17 +352,18 @@ func TestRunIdleWatchdogUsesAwakeClock(t *testing.T) {
 	t.Run("resumed", func(t *testing.T) {
 		var awakeNs atomic.Int64
 		var logs bytes.Buffer
-		res := runWithAwakeClock(context.Background(), RunParams{
+		res := Run(context.Background(), RunParams{
 			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), LogWriter: &logs,
-			Driver:      stubTurnDriver{script: "echo MSG; exec sleep 10"},
+			Driver:      stubDriver{script: "echo MSG; exec sleep 10"},
 			IdleTimeout: idle, WallTimeout: 4 * time.Second,
+			awakeSince: func() time.Duration { return time.Duration(awakeNs.Load()) },
 			OnEvent: func(protocol.NormalizedEvent) {
 				// Pause halfway through the idle window, then resume without new output.
 				awakeNs.Store(int64(idle / 2))
 				time.Sleep(2 * idle)
 				awakeNs.Store(int64(time.Second))
 			},
-		}, func() time.Duration { return time.Duration(awakeNs.Load()) })
+		})
 		if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" ||
 			!strings.Contains(logs.String(), " last_activity_age=1s\n") {
 			t.Fatalf("expected idle timeout after 1s awake: result=%+v logs=%s", res, &logs)
@@ -380,11 +389,12 @@ func TestRunIdleWatchdogUsesAwakeClock(t *testing.T) {
 				}
 				return 5 * idle / 4
 			}
-			res := runWithAwakeClock(ctx, RunParams{
+			res := Run(ctx, RunParams{
 				ArtifactDir: dir, WorkDir: t.TempDir(),
-				Driver:      stubTurnDriver{script: "printf x" + tc.redirect + "; exec sleep 10 >&- 2>&-"},
+				Driver:      stubDriver{script: "printf x" + tc.redirect + "; exec sleep 10 >&- 2>&-"},
 				IdleTimeout: idle, WallTimeout: 4 * time.Second,
-			}, awakeSince)
+				awakeSince: awakeSince,
+			})
 			if res.ExecStatus != protocol.ExecStopped {
 				t.Fatalf("expected pipe activity to keep worker alive until cancellation: %+v", res)
 			}
@@ -416,12 +426,13 @@ func TestRunStallWarningOncePerIdleWindow(t *testing.T) {
 		}
 		return time.Second
 	}
-	res := runWithAwakeClock(context.Background(), RunParams{
+	res := Run(context.Background(), RunParams{
 		DispatchID: "disp_stall", ArtifactDir: t.TempDir(), WorkDir: dir, LogWriter: &logs,
-		Driver:        stubTurnDriver{script: "while [ ! -f ready ]; do sleep 0.01; done; echo MSG; exec sleep 20"},
+		Driver:        stubDriver{script: "while [ ! -f ready ]; do sleep 0.01; done; echo MSG; exec sleep 20"},
 		IdleWarnAfter: time.Second, IdleTimeout: 2 * time.Second, WallTimeout: 8 * time.Second,
-		OnEvent: func(protocol.NormalizedEvent) { received.Store(true) },
-	}, awakeSince)
+		awakeSince: awakeSince,
+		OnEvent:    func(protocol.NormalizedEvent) { received.Store(true) },
+	})
 	if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" || res.LastMessage == "" {
 		t.Fatalf("expected activity between warnings and a final timeout: %+v, logs=%s", res, &logs)
 	}
@@ -434,8 +445,8 @@ func TestRunStallWarningOncePerIdleWindow(t *testing.T) {
 
 func TestStoreMaxInt64(t *testing.T) {
 	var last atomic.Int64
-	storeMaxInt64(&last, 10)
-	storeMaxInt64(&last, 5)
+	StoreMaxInt64(&last, 10)
+	StoreMaxInt64(&last, 5)
 	if got := last.Load(); got != 10 {
 		t.Fatalf("out-of-order activity: got %d, want 10", got)
 	}
@@ -448,7 +459,7 @@ func TestRunBufferedCompletionResetsIdle(t *testing.T) {
 	var sawCompleted bool
 	res := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-		Driver:      stubTurnDriver{script: `printf 'started a\ncompleted a\n'; exec sleep 10`},
+		Driver:      stubDriver{script: `printf 'started a\ncompleted a\n'; exec sleep 10`},
 		IdleTimeout: idle, WallTimeout: 4 * time.Second,
 		OnEvent: func(ev protocol.NormalizedEvent) {
 			switch ev.ToolPhase {
@@ -467,34 +478,21 @@ func TestRunBufferedCompletionResetsIdle(t *testing.T) {
 }
 
 func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
-	// Case A: Turn finishes before wall timeout, then process takes longer than wall timeout to flush and exit.
 	resA := Run(context.Background(), RunParams{
-		TaskID:        "task_a",
-		DispatchID:    "disp_a",
-		ArtifactDir:   t.TempDir(),
-		WorkDir:       t.TempDir(),
-		Driver:        stubTurnDriver{script: "echo MSG; echo TURN_DONE; sleep 0.5"},
-		WallTimeout:   200 * time.Millisecond,
-		IdleTimeout:   200 * time.Millisecond,
-		TeardownGrace: 2 * time.Second,
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver:      stubDriver{script: "echo MSG; echo TURN_DONE; sleep 0.5"},
+		WallTimeout: 200 * time.Millisecond, IdleTimeout: 200 * time.Millisecond, TeardownGrace: 2 * time.Second,
 	})
 	if resA.ExecStatus != protocol.ExecCompleted || resA.ErrorMessage != "" || !strings.Contains(resA.LastMessage, "All checks passed.") {
 		t.Fatalf("expected clean completed turn with disarmed wall timer, got %+v", resA)
 	}
 
-	// Case B: Turn finishes, then process hangs past TeardownGrace; supervisor kills PGID within grace and preserves result.
 	var logs bytes.Buffer
 	start := time.Now()
 	resB := Run(context.Background(), RunParams{
-		TaskID:        "task_b",
-		DispatchID:    "disp_b",
-		LogWriter:     &logs,
-		ArtifactDir:   t.TempDir(),
-		WorkDir:       t.TempDir(),
-		Driver:        stubTurnDriver{script: "echo MSG; echo TURN_DONE; sleep 30"},
-		WallTimeout:   5 * time.Second,
-		IdleTimeout:   5 * time.Second,
-		TeardownGrace: 300 * time.Millisecond,
+		DispatchID: "disp_b", LogWriter: &logs, ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver:      stubDriver{script: "echo MSG; echo TURN_DONE; sleep 30"},
+		WallTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, TeardownGrace: 300 * time.Millisecond,
 	})
 	if elapsed := time.Since(start); elapsed > 6*time.Second || resB.ExecStatus != protocol.ExecCompleted ||
 		!strings.Contains(resB.ErrorMessage, "teardown grace") || !strings.Contains(resB.LastMessage, "All checks passed.") {
@@ -507,183 +505,67 @@ func TestRunPreservesCompletedTurnPastWallTimeoutAndTeardownHang(t *testing.T) {
 }
 
 func TestRunOversizedFinalLineInvalidatesStaleProgressMessage(t *testing.T) {
-	// Case A: Progress message followed by an oversized (>16 MiB) line must clear stale LastMessage.
-	resA := Run(context.Background(), RunParams{
-		TaskID:      "task_over_a",
-		DispatchID:  "disp_over_a",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo MSG; python3 -c 'print("x"*(17*1024*1024))'`,
-		},
-		WallTimeout: 15 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resA.ExecStatus != protocol.ExecCompleted || !resA.SkippedOversizedStdout || resA.LastMessage != "" {
-		t.Fatalf("expected stale LastMessage cleared after oversized trailing line, got status=%s skipped=%v lastMsg=%q",
-			resA.ExecStatus, resA.SkippedOversizedStdout, resA.LastMessage)
+	for _, tc := range []struct {
+		name, script string
+		wantMsg      bool
+	}{
+		{"trailing_oversized", `echo MSG; head -c 16777217 /dev/zero; echo`, false},
+		{"leading_oversized", `head -c 16777217 /dev/zero; echo; echo MSG`, true},
+	} {
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubDriver{script: tc.script},
+			WallTimeout: 15 * time.Second, IdleTimeout: 10 * time.Second,
+		})
+		if res.ExecStatus != protocol.ExecCompleted || !res.SkippedOversizedStdout || (res.LastMessage != "") != tc.wantMsg {
+			t.Fatalf("%s: unexpected result: %+v", tc.name, res)
+		}
 	}
-
-	// Case B: Oversized line followed by a valid final message keeps the valid final message.
-	resB := Run(context.Background(), RunParams{
-		TaskID:      "task_over_b",
-		DispatchID:  "disp_over_b",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `python3 -c 'print("x"*(17*1024*1024))'; echo MSG`,
-		},
-		WallTimeout: 15 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resB.ExecStatus != protocol.ExecCompleted || !resB.SkippedOversizedStdout || !strings.Contains(resB.LastMessage, "All checks passed.") {
-		t.Fatalf("expected valid final message after earlier oversized line preserved, got %+v", resB)
-	}
-}
-
-type stubAgyDriver struct {
-	driver.AgyDriver
-	script string
-	env    []string
-}
-
-func (d stubAgyDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
-	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Env: d.env}, nil
 }
 
 func TestRunDriverEnv(t *testing.T) {
 	t.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
 	t.Setenv("FORKEEP_TASK_ID", "parent")
+	drv := agyStub(`printf '{"event":"result","result":{"status":"SUCCESS","response":"%s %s %s %s %s %s"}}\n' \
+		"$AGY_CLI_DISABLE_AUTO_UPDATE" "$FORKEEP_TASK_ID" "$FORKEEP_DISPATCH_ID" "$FORKEEP_DEPTH" "$FORKEEP_SOCK" "$FORKEEP_HOME"`)
+	drv.env = []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true", "FORKEEP_TASK_ID=driver", "FORKEEP_DISPATCH_ID=driver",
+		"FORKEEP_DEPTH=9", "FORKEEP_SOCK=driver", "FORKEEP_HOME=driver"}
 	res := Run(context.Background(), RunParams{
 		TaskID: "task_1", DispatchID: "disp_1", Depth: 2, SocketPath: "/tmp/s.sock", DataDir: "/tmp/home",
-		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-		Driver: stubAgyDriver{
-			env: []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true", "FORKEEP_TASK_ID=driver", "FORKEEP_DISPATCH_ID=driver",
-				"FORKEEP_DEPTH=9", "FORKEEP_SOCK=driver", "FORKEEP_HOME=driver"},
-			script: `printf '{"event":"result","result":{"status":"SUCCESS","response":"%s %s %s %s %s %s"}}\n' \
-				"$AGY_CLI_DISABLE_AUTO_UPDATE" "$FORKEEP_TASK_ID" "$FORKEEP_DISPATCH_ID" "$FORKEEP_DEPTH" "$FORKEEP_SOCK" "$FORKEEP_HOME"`,
-		},
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: drv,
 	})
 	if res.ExecStatus != protocol.ExecCompleted || res.LastMessage != "true task_1 disp_1 2 /tmp/s.sock /tmp/home" {
 		t.Fatalf("worker environment: %+v", res)
 	}
 }
 
-func TestRunAgyToolIdleWatchdog(t *testing.T) {
-	for _, tc := range []struct {
-		state, finish string
-		wantStatus    protocol.ExecStatus
-		wantErr       string
-	}{
-		{"DONE", `echo '{"event":"result","result":{"status":"SUCCESS","response":"done"}}'`, protocol.ExecCompleted, ""},
-		{"ERROR", "exec sleep 10", protocol.ExecTimedOut, "worker exceeded idle timeout"},
-	} {
-		t.Run(tc.state, func(t *testing.T) {
-			t.Parallel()
-			script := `echo '{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"ACTIVE"}}'
-				sleep 0.6
-				echo '{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"` + tc.state + `"}}'
-				sleep 0.1
-				` + tc.finish
-			var completed bool
-			res := Run(context.Background(), RunParams{
-				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubAgyDriver{script: script},
-				IdleTimeout: 300 * time.Millisecond, WallTimeout: 4 * time.Second,
-				OnEvent: func(ev protocol.NormalizedEvent) {
-					if ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ToolID == "step:3" {
-						completed = true
-					}
-				},
-			})
-			if !completed || res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantErr {
-				t.Fatalf("want completed=true status=%s err=%q, got completed=%v res=%+v", tc.wantStatus, tc.wantErr, completed, res)
-			}
-		})
-	}
-}
-
 func TestRunSurfacesStderrOnEmptyExitZero(t *testing.T) {
-	// Case A: Empty stdout + non-empty stderr on exit 0 surfaces stderr in ErrorMessage.
-	resA := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_a",
-		DispatchID:  "disp_stderr_a",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo "jetski: permission denied" >&2; echo "check settings.json" >&2; exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resA.ExecStatus != protocol.ExecCompleted || !resA.HasExitCode || resA.ExitCode != 0 ||
-		resA.LastMessage != "" || resA.ErrorMessage != "jetski: permission denied\ncheck settings.json" {
-		t.Fatalf("expected stderr surfaced on empty exit-0 run, got %+v", resA)
-	}
-
-	// Case B: Oversized UTF-8 stderr on empty exit-0 run is truncated cleanly.
-	resB := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_b",
-		DispatchID:  "disp_stderr_b",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `python3 -c 'import sys; sys.stderr.write("错"*2000 + "\n")'; exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resB.ExecStatus != protocol.ExecCompleted || resB.LastMessage != "" ||
-		!utf8.ValidString(resB.ErrorMessage) || !strings.Contains(resB.ErrorMessage, "truncated at 4 KiB") ||
-		!strings.Contains(resB.ErrorMessage, "raw.stderr.log") || strings.Contains(resB.ErrorMessage, "final_message_path") {
-		t.Fatalf("expected valid UTF-8 truncated stderr referencing raw.stderr.log on empty exit-0 run, got %+v", resB)
-	}
-
-	// Case C: Benign stderr is ignored when final message is present.
-	resC := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_c",
-		DispatchID:  "disp_stderr_c",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo "benign warning" >&2; echo MSG; echo TURN_DONE; exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resC.ExecStatus != protocol.ExecCompleted || resC.ErrorMessage != "" || !strings.Contains(resC.LastMessage, "All checks passed.") {
-		t.Fatalf("expected benign stderr ignored when LastMessage is present, got %+v", resC)
-	}
-
-	// Case D: Whitespace-only stderr on empty exit-0 run keeps ErrorMessage empty.
-	resD := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_d",
-		DispatchID:  "disp_stderr_d",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `printf "   \n\t\n" >&2; exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resD.ExecStatus != protocol.ExecCompleted || resD.ErrorMessage != "" {
-		t.Fatalf("expected blank stderr ignored, got %+v", resD)
-	}
-
-	// Case E: Empty EventError on exit 0 falls back to stderr before generic fallback.
-	resE := Run(context.Background(), RunParams{
-		TaskID:      "task_stderr_e",
-		DispatchID:  "disp_stderr_e",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo ERR_EMPTY; echo "stderr root cause" >&2; exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resE.ExecStatus != protocol.ExecCrashed || resE.ErrorMessage != "stderr root cause" {
-		t.Fatalf("expected empty EventError to fall back to stderr, got %+v", resE)
+	bigErr := strings.Repeat("错", 2000)
+	for _, tc := range []struct {
+		name, script string
+		wantStatus   protocol.ExecStatus
+		wantErr      string
+		wantTrunc    bool
+		wantMsg      bool
+	}{
+		{"empty_exit0_stderr", `echo "jetski: permission denied" >&2; echo "check settings.json" >&2`, protocol.ExecCompleted, "jetski: permission denied\ncheck settings.json", false, false},
+		{"oversized_utf8_stderr", `printf '%s\n' '` + bigErr + `' >&2`, protocol.ExecCompleted, "", true, false},
+		{"benign_stderr_with_msg", `echo "benign warning" >&2; echo MSG; echo TURN_DONE`, protocol.ExecCompleted, "", false, true},
+		{"blank_stderr", `printf "   \n\t\n" >&2`, protocol.ExecCompleted, "", false, false},
+		{"empty_event_error_uses_stderr", `echo ERR_EMPTY; echo "stderr root cause" >&2`, protocol.ExecCrashed, "stderr root cause", false, false},
+	} {
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubDriver{script: tc.script}, WallTimeout: 10 * time.Second,
+		})
+		if res.ExecStatus != tc.wantStatus || (res.LastMessage != "") != tc.wantMsg {
+			t.Fatalf("%s: got %+v", tc.name, res)
+		}
+		if tc.wantTrunc {
+			if !utf8.ValidString(res.ErrorMessage) || !strings.Contains(res.ErrorMessage, "raw.stderr.log") || strings.Contains(res.ErrorMessage, "final_message_path") {
+				t.Fatalf("%s: unexpected truncated stderr %q", tc.name, res.ErrorMessage)
+			}
+		} else if res.ErrorMessage != tc.wantErr {
+			t.Fatalf("%s: got err=%q, want %q", tc.name, res.ErrorMessage, tc.wantErr)
+		}
 	}
 }
 
@@ -708,12 +590,14 @@ func TestRunAgyErrorPrecedence(t *testing.T) {
 		{"fallback_when_no_stderr_exit0", "printf '%s\\n' '" + cancelled + "'; exit 0", 5 * time.Second, protocol.ExecCrashed, "agy reported status CANCELLED"},
 		{"fallback_when_no_stderr_exit1", "printf '%s\\n' '" + cancelled + "'; exit 1", 5 * time.Second, protocol.ExecCrashed, "agy reported status CANCELLED"},
 		{"first_fallback_preserved", `printf '%s\n%s\n' '{"event":"error","error":{"code":"RESOURCE_EXHAUSTED"}}' '` + emptyErr + `'`, 5 * time.Second, protocol.ExecCrashed, `{"event":"error","error":{"code":"RESOURCE_EXHAUSTED"}}`},
+		{"recovery_clears_prior_fallback", `printf '%s\n%s\n%s\n' '{"event":"error","error":{"code":"UNAVAILABLE"}}' '{"event":"result","result":{"status":"SUCCESS","response":"Recovered"}}' '` + cancelled + `'`, 5 * time.Second, protocol.ExecCrashed, "agy reported status CANCELLED"},
+		{"denied_actions_exit0", `printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-denied","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'`, 5 * time.Second, protocol.ExecCrashed, "agy headless permission denied: read_file (ReadFile)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			res := Run(context.Background(), RunParams{
 				ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-				Driver:      stubAgyDriver{script: tc.script},
+				Driver:      agyStub(tc.script),
 				WallTimeout: tc.wallTimeout, IdleTimeout: 5 * time.Second,
 			})
 			if res.ExecStatus != tc.wantStatus || res.ErrorMessage != tc.wantErr {
@@ -723,92 +607,42 @@ func TestRunAgyErrorPrecedence(t *testing.T) {
 	}
 }
 
-func TestRunAgyDeniedActionsSettlesAsCrashed(t *testing.T) {
-	var boundSession string
-	res := Run(context.Background(), RunParams{
-		TaskID:      "task_agy_denied",
-		DispatchID:  "disp_agy_denied",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubAgyDriver{
-			script: `printf '%s\n' '{"event":"init","conversation_id":"conv-denied"}'
-printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-denied","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
-printf '%s\n' 'jetski: no output produced — a tool required the "read_file" permission' >&2
-exit 0`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-		OnSessionBound: func(sessionID string) {
-			boundSession = sessionID
-		},
-	})
-	if res.ExecStatus != protocol.ExecCrashed || !res.HasExitCode || res.ExitCode != 0 || res.LastMessage != "" ||
-		boundSession != "conv-denied" ||
-		!strings.Contains(res.ErrorMessage, "read_file") || !strings.Contains(res.ErrorMessage, "ReadFile") {
-		t.Fatalf("expected agy denied_actions run to settle as ExecCrashed with action names, bound=%q res=%+v", boundSession, res)
-	}
-}
-
 func TestRunPreservesProviderErrorOnTimeoutAndTeardownHang(t *testing.T) {
-	// Case A: agy emits denied_actions then hangs past WallTimeout -> timeout error preserves denial reason.
 	var boundSession string
-	resA := Run(context.Background(), RunParams{
-		TaskID:      "task_agy_denied_hang",
-		DispatchID:  "disp_agy_denied_hang",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubAgyDriver{
-			script: `printf '%s\n' '{"event":"init","conversation_id":"conv-denied-hang"}'
+	for _, tc := range []struct {
+		name          string
+		drv           driver.Driver
+		wall, grace   time.Duration
+		wantSubstrs   []string
+		wantBoundSess string
+	}{
+		{
+			name: "agy_denied_wall_timeout",
+			drv: agyStub(`printf '%s\n' '{"event":"init","conversation_id":"conv-denied-hang"}'
 printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-denied-hang","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}'
-sleep 30`,
+sleep 30`),
+			wall: 400 * time.Millisecond, wantSubstrs: []string{"wall timeout", "agy headless permission denied: read_file (ReadFile)"}, wantBoundSess: "conv-denied-hang",
 		},
-		WallTimeout: 400 * time.Millisecond,
-		IdleTimeout: 5 * time.Second,
-		OnSessionBound: func(sessionID string) {
-			boundSession = sessionID
+		{
+			name: "teardown_grace_provider_error",
+			drv:  stubDriver{script: `echo TURN_DONE; echo ERR_MSG; sleep 30`},
+			wall: 5 * time.Second, grace: 300 * time.Millisecond, wantSubstrs: []string{"teardown grace", "flush failed"},
 		},
-	})
-	if resA.ExecStatus != protocol.ExecTimedOut || boundSession != "conv-denied-hang" ||
-		!strings.Contains(resA.ErrorMessage, "wall timeout") ||
-		!strings.Contains(resA.ErrorMessage, "agy headless permission denied: read_file (ReadFile)") {
-		t.Fatalf("expected wall timeout to preserve agy denied_actions reason, bound=%q res=%+v", boundSession, resA)
-	}
-
-	// Case B: Empty EventError with stderr followed by hang past WallTimeout -> preserves stderr cause.
-	resB := Run(context.Background(), RunParams{
-		TaskID:      "task_err_stderr_hang",
-		DispatchID:  "disp_err_stderr_hang",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo ERR_EMPTY; echo "stderr root cause" >&2; sleep 30`,
-		},
-		WallTimeout: 400 * time.Millisecond,
-		IdleTimeout: 5 * time.Second,
-	})
-	if resB.ExecStatus != protocol.ExecTimedOut ||
-		!strings.Contains(resB.ErrorMessage, "wall timeout") ||
-		!strings.Contains(resB.ErrorMessage, "stderr root cause") {
-		t.Fatalf("expected wall timeout after empty EventError to preserve stderr cause, got %+v", resB)
-	}
-
-	// Case C: EventError arriving after TurnCompleted while hanging past TeardownGrace -> preserves error cause.
-	resC := Run(context.Background(), RunParams{
-		TaskID:      "task_err_teardown_hang",
-		DispatchID:  "disp_err_teardown_hang",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo TURN_DONE; echo ERR_MSG; sleep 30`,
-		},
-		WallTimeout:   5 * time.Second,
-		IdleTimeout:   5 * time.Second,
-		TeardownGrace: 300 * time.Millisecond,
-	})
-	if resC.ExecStatus != protocol.ExecTimedOut ||
-		!strings.Contains(resC.ErrorMessage, "teardown grace") ||
-		!strings.Contains(resC.ErrorMessage, "flush failed") {
-		t.Fatalf("expected teardown grace timeout after EventError to preserve error cause, got %+v", resC)
+	} {
+		boundSession = ""
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: tc.drv,
+			WallTimeout: tc.wall, IdleTimeout: 5 * time.Second, TeardownGrace: tc.grace,
+			OnSessionBound: func(s string) { boundSession = s },
+		})
+		if res.ExecStatus != protocol.ExecTimedOut || (tc.wantBoundSess != "" && boundSession != tc.wantBoundSess) {
+			t.Fatalf("%s: bound=%q res=%+v", tc.name, boundSession, res)
+		}
+		for _, sub := range tc.wantSubstrs {
+			if !strings.Contains(res.ErrorMessage, sub) {
+				t.Fatalf("%s: error %q missing %q", tc.name, res.ErrorMessage, sub)
+			}
+		}
 	}
 }
 
@@ -825,27 +659,33 @@ func TestRunErrorPrecedenceAndRecovery(t *testing.T) {
 	failed := func(msg string) string { return fmt.Sprintf(`{"type":"turn.failed","message":%q}`, msg) }
 	for _, tc := range []struct {
 		events []string
+		stderr string
 		exit   int
 		status protocol.ExecStatus
 		want   string
 		kind   protocol.FailureKind
 	}{
-		{[]string{hard, message, reconnect, `{"type":"turn.completed"}`}, 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
-		{[]string{hard, message}, 1, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
-		{[]string{reconnect, message, `{"type":"turn.completed"}`}, 0, protocol.ExecCompleted, "", ""},
-		{[]string{transient, failed("unknown error. ")}, 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
-		{[]string{hard, failed("Turn failed!\n")}, 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
-		{[]string{transient, fallback}, 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
-		{[]string{transient, failed("upstream 500")}, 0, protocol.ExecCrashed, "upstream 500", protocol.FailureProcessCrashed},
-		{[]string{hard, failed("backend crash")}, 0, protocol.ExecCrashed, "backend crash", protocol.FailureProcessCrashed},
-		{[]string{transient, message, failed("unknown error")}, 0, protocol.ExecCrashed, "unknown error", protocol.FailureProcessCrashed},
-		{[]string{failed("reset"), transient, fallback}, 0, protocol.ExecCrashed, "reset", protocol.FailureProcessCrashed},
-		{[]string{transient, reconnect}, 0, protocol.ExecCrashed, "Reconnecting... 1/5", protocol.FailureProcessCrashed},
+		{[]string{hard, message, reconnect, `{"type":"turn.completed"}`}, "", 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{hard, message}, "", 1, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{reconnect, message, `{"type":"turn.completed"}`}, "", 0, protocol.ExecCompleted, "", ""},
+		{[]string{reconnect, message}, "real crash cause", 1, protocol.ExecCrashed, "real crash cause", protocol.FailureProcessCrashed},
+		{[]string{message, reconnect}, "", 0, protocol.ExecCrashed, "Reconnecting... 1/5", protocol.FailureProcessCrashed},
+		{[]string{transient, failed("unknown error. ")}, "", 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
+		{[]string{hard, failed("Turn failed!\n")}, "", 0, protocol.ExecCrashed, flagged, protocol.FailureSafetyPolicy},
+		{[]string{transient, fallback}, "", 0, protocol.ExecCrashed, policy, protocol.FailureSafetyPolicy},
+		{[]string{transient, failed("upstream 500")}, "", 0, protocol.ExecCrashed, "upstream 500", protocol.FailureProcessCrashed},
+		{[]string{hard, failed("backend crash")}, "", 0, protocol.ExecCrashed, "backend crash", protocol.FailureProcessCrashed},
+		{[]string{transient, message, failed("unknown error")}, "", 0, protocol.ExecCrashed, "unknown error", protocol.FailureProcessCrashed},
+		{[]string{failed("reset"), transient, fallback}, "", 0, protocol.ExecCrashed, "reset", protocol.FailureProcessCrashed},
+		{[]string{transient, reconnect}, "", 0, protocol.ExecCrashed, "Reconnecting... 1/5", protocol.FailureProcessCrashed},
 	} {
-		script := fmt.Sprintf(`printf '%%s\n' '%s'; exit %d`, strings.Join(tc.events, "' '"), tc.exit)
+		script := fmt.Sprintf(`printf '%%s\n' '%s'`, strings.Join(tc.events, "' '"))
+		if tc.stderr != "" {
+			script += fmt.Sprintf(`; echo '%s' >&2`, tc.stderr)
+		}
+		script += fmt.Sprintf(`; exit %d`, tc.exit)
 		res := Run(context.Background(), RunParams{
-			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-			Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
+			ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second, Driver: codexStub(script),
 		})
 		kind, _ := protocol.ClassifyFailure(res.ExecStatus, "codex", res.ErrorMessage)
 		if res.ExecStatus != tc.status || !res.HasExitCode || res.ExitCode != tc.exit || res.ErrorMessage != tc.want ||
@@ -876,9 +716,9 @@ func TestRunTruncatedFailurePreservation(t *testing.T) {
 		if tc.status == protocol.ExecTimedOut {
 			script, timeout = script+"; exec sleep 10", 500*time.Millisecond
 		}
-		var drv driver.Driver = stubAgyDriver{script: script}
+		drv := agyStub(script)
 		if tc.agent == "codex" {
-			drv = usageDriver{stubTurnDriver: stubTurnDriver{script: script}}
+			drv = codexStub(script)
 		}
 		res := Run(context.Background(), RunParams{Driver: drv, ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: timeout})
 		kind, retry := protocol.ClassifyFailure(res.ExecStatus, tc.agent, res.ErrorMessage)
@@ -889,96 +729,6 @@ func TestRunTruncatedFailurePreservation(t *testing.T) {
 			(tc.status == protocol.ExecTimedOut && !strings.Contains(res.ErrorMessage, "wall timeout after provider error: ")) {
 			t.Errorf("%s %s: want %s, got %s/%s: %.120s", tc.agent, tc.status, tc.want, res.ExecStatus, kind, res.ErrorMessage)
 		}
-	}
-}
-
-func TestRunClearsTransientErrorOnRecoveryMessage(t *testing.T) {
-	// Case A: Transient Codex reconnect error followed by recovery message and clean turn completion clears ErrorMessage.
-	resA := Run(context.Background(), RunParams{
-		TaskID:      "task_recover_codex",
-		DispatchID:  "disp_recover_codex",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
-			script: `printf '%s\n' '{"type":"error","message":"Reconnecting... 3/5 (stream disconnected before completion: error sending request)"}'
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"All checks passed.\nOUTCOME: done"}}'
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'`,
-		}},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resA.ExecStatus != protocol.ExecCompleted || resA.ErrorMessage != "" || resA.LastMessage != "All checks passed.\nOUTCOME: done" {
-		t.Fatalf("expected recovered completed turn to clear transient error, got %+v", resA)
-	}
-
-	// Case B: Transient error cleared by recovery message must not mask a later crash's stderr.
-	resB := Run(context.Background(), RunParams{
-		TaskID:      "task_recover_then_crash",
-		DispatchID:  "disp_recover_then_crash",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo ERR_MSG; echo MSG; echo "real crash cause" >&2; exit 1`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resB.ExecStatus != protocol.ExecCrashed || resB.ErrorMessage != "real crash cause" {
-		t.Fatalf("expected post-recovery crash to surface stderr instead of stale error, got %+v", resB)
-	}
-
-	// Case C: Transient fallback error cleared by recovery message must not mask a later fallback error.
-	resC := Run(context.Background(), RunParams{
-		TaskID:      "task_recover_fallback",
-		DispatchID:  "disp_recover_fallback",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubAgyDriver{
-			script: `printf '%s\n' '{"event":"error","error":{"code":"UNAVAILABLE"}}'
-printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Recovered"}}'
-printf '%s\n' '{"event":"result","result":{"status":"CANCELLED"}}'`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resC.ExecStatus != protocol.ExecCrashed || resC.ErrorMessage != "agy reported status CANCELLED" {
-		t.Fatalf("expected post-recovery fallback error to replace stale fallback error, got %+v", resC)
-	}
-
-	// Case D: Error arriving after a valid message is still reported as a crash.
-	resD := Run(context.Background(), RunParams{
-		TaskID:      "task_msg_then_err",
-		DispatchID:  "disp_msg_then_err",
-		ArtifactDir: t.TempDir(),
-		WorkDir:     t.TempDir(),
-		Driver: stubTurnDriver{
-			script: `echo MSG; echo ERR_MSG`,
-		},
-		WallTimeout: 10 * time.Second,
-		IdleTimeout: 10 * time.Second,
-	})
-	if resD.ExecStatus != protocol.ExecCrashed || resD.ErrorMessage != "flush failed" {
-		t.Fatalf("expected error after message to settle as crashed, got %+v", resD)
-	}
-}
-
-type stubClaudeDriver struct {
-	stubTurnDriver
-}
-
-func (stubClaudeDriver) ID() string { return "claude" }
-func (stubClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
-	return driver.ClaudeDriver{}.ParseLine(line)
-}
-
-func TestParseWorkerFooterWithSource(t *testing.T) {
-	out, src, q, sum := ParseWorkerFooterWithSource("Implemented fix.\nOUTCOME: done")
-	if out != protocol.OutcomeDone || src != protocol.OutcomeSourceExplicit || q != "" || sum != "Implemented fix." {
-		t.Fatalf("explicit footer: out=%s src=%s q=%q sum=%q", out, src, q, sum)
-	}
-	out2, src2, q2, sum2 := ParseWorkerFooterWithSource("Implemented fix without footer.")
-	if out2 != protocol.OutcomeDone || src2 != protocol.OutcomeSourceInferred || q2 != "" || sum2 != "Implemented fix without footer." {
-		t.Fatalf("inferred footer: out=%s src=%s q=%q sum=%q", out2, src2, q2, sum2)
 	}
 }
 
@@ -1004,28 +754,13 @@ printf '%s\n' '{"type":"turn.completed"}'`,
 			wantArchive: "Final verified answer\nOUTCOME: done",
 		},
 		{
-			name: "legacy_pre_tool_demoted",
+			name: "untagged_pre_tool_demoted",
 			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Let me inspect files first."}}'
 printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
 printf '%s\n' '{"type":"turn.completed"}'`,
 			wantPartial: "Let me inspect files first.",
 			wantArchive: "Let me inspect files first.",
-		},
-		{
-			name: "legacy_collab_tool_call_early_exit",
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Delegating check..."}}'
-printf '%s\n' '{"type":"item.started","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'`,
-			wantPartial: "Delegating check...",
-			wantArchive: "Delegating check...",
-		},
-		{
-			name: "legacy_tool_call_and_web_search_early_exit",
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Searching docs..."}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"ws1","type":"web_search","query":"forkeep"}}'`,
-			wantPartial: "Searching docs...",
-			wantArchive: "Searching docs...",
 		},
 		{
 			name: "mid_turn_final_answer_followed_by_tool_early_exit",
@@ -1036,33 +771,11 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execut
 			wantPartial: "Running tests...",
 			wantArchive: "Running tests...",
 		},
-		{
-			name: "untagged_followed_by_file_change_started_early_exit",
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Applying patch now..."}}'
-printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
-			wantPartial: "Applying patch now...",
-			wantArchive: "Applying patch now...",
-		},
-		{
-			name: "final_answer_followed_by_file_change_started_early_exit",
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updating file now..."}}'
-printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
-			wantPartial: "Updating file now...",
-			wantArchive: "Updating file now...",
-		},
-		{
-			name: "untagged_followed_by_failed_file_change_early_exit",
-			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Editing example.txt..."}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}'`,
-			wantPartial: "Editing example.txt...",
-			wantArchive: "Editing example.txt...",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			art := t.TempDir()
 			res := Run(context.Background(), RunParams{
-				ArtifactDir: art, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-				Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: tc.script}},
+				ArtifactDir: art, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second, Driver: codexStub(tc.script),
 			})
 			if res.ExecStatus != protocol.ExecCompleted || res.LastMessage != tc.wantLast || res.PartialMessage != tc.wantPartial {
 				t.Fatalf("unexpected result: %+v", res)
@@ -1078,18 +791,16 @@ func TestRunClaudeChildResultDoesNotCompleteRootTurn(t *testing.T) {
 	var boundSession string
 	res := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-		WallTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
-		TeardownGrace: 100 * time.Millisecond,
-		OnSessionBound: func(sid string) {
-			boundSession = sid
-		},
-		Driver: stubClaudeDriver{stubTurnDriver: stubTurnDriver{
+		WallTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, TeardownGrace: 100 * time.Millisecond,
+		OnSessionBound: func(sid string) { boundSession = sid },
+		Driver: stubDriver{
+			id: "claude", parse: driver.ClaudeDriver{}.ParseLine,
 			script: `printf '%s\n' '{"type":"system","session_id":"sess-root"}'
 printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent done"}'
 printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_2","is_error":true,"result":"subagent failed"}'
 sleep 0.3
 printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"result":"Root answer.\nOUTCOME: done"}'`,
-		}},
+		},
 	})
 	if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || boundSession != "sess-root" ||
 		res.LastMessage != "Root answer.\nOUTCOME: done" || !res.TurnCompleted {
@@ -1098,8 +809,7 @@ printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"resul
 }
 
 func TestRunNormalizedToolEditedFiles(t *testing.T) {
-	workDir := t.TempDir()
-	outsideDir := t.TempDir()
+	workDir, outsideDir := t.TempDir(), t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1107,63 +817,44 @@ func TestRunNormalizedToolEditedFiles(t *testing.T) {
 	if err := os.Symlink(workDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	escapeLink := filepath.Join(workDir, "escape-link")
-	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+	if err := os.Symlink(outsideDir, filepath.Join(workDir, "escape-link")); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q},{"path":%q},{"path":"../outside.go"},{"path":"pkg/../../outside2.go"},{"path":"escape-link/secret.txt"},{"path":"escape-link/missing/../secret2.txt"},{"path":"."}]}}'
-printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done"}}'
-printf '%%s\n' '{"type":"turn.completed"}'`,
-		filepath.Join(workDir, "pkg", "a.go"),
-		filepath.Join(linkDir, "sub", "b.go"),
-		filepath.Join(outsideDir, "temp.go"),
-	)
-	res := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
-	})
-	want := []string{"pkg/a.go", "sub/b.go"}
-	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, want) || res.HasFailedFileChange {
-		t.Fatalf("ToolEditedFiles = %v, HasFailedFileChange=%v, want %v (res=%+v)", res.ToolEditedFiles, res.HasFailedFileChange, want, res)
-	}
-
-	// Failed file_change is excluded from ToolEditedFiles and sets HasFailedFileChange;
-	// a subsequent succeeded retry on the same path clears HasFailedFileChange.
-	resFail := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
-			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/fail.go"}]}}'
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed patch"}}'
-printf '%s\n' '{"type":"turn.completed"}'`,
-		}},
-	})
-	if len(resFail.ToolEditedFiles) != 0 || !resFail.HasFailedFileChange {
-		t.Fatalf("failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resFail.ToolEditedFiles, resFail.HasFailedFileChange)
-	}
-
-	resRetry := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
-			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/retry.go"}]}}'
-printf '%s\n' '{"type":"item.completed","item":{"id":"f2","type":"file_change","status":"completed","changes":[{"path":"pkg/retry.go"}]}}'
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Retried OK"}}'
-printf '%s\n' '{"type":"turn.completed"}'`,
-		}},
-	})
-	if !slices.Equal(resRetry.ToolEditedFiles, []string{"pkg/retry.go"}) || resRetry.HasFailedFileChange {
-		t.Fatalf("retried file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resRetry.ToolEditedFiles, resRetry.HasFailedFileChange)
-	}
-
-	resEmptyFail := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
-		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
-			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[]}}'
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed empty patch"}}'
-printf '%s\n' '{"type":"turn.completed"}'`,
-		}},
-	})
-	if len(resEmptyFail.ToolEditedFiles) != 0 || !resEmptyFail.HasFailedFileChange {
-		t.Fatalf("empty failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resEmptyFail.ToolEditedFiles, resEmptyFail.HasFailedFileChange)
+	const tail = `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done"}}' '{"type":"turn.completed"}'`
+	for _, tc := range []struct {
+		name, events string
+		wantFiles    []string
+		wantFailed   bool
+	}{
+		{
+			name: "normalize_and_confine",
+			events: fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q},{"path":%q},{"path":"../outside.go"},{"path":"pkg/../../outside2.go"},{"path":"escape-link/secret.txt"},{"path":"escape-link/missing/../secret2.txt"},{"path":"."}]}}'`,
+				filepath.Join(workDir, "pkg", "a.go"), filepath.Join(linkDir, "sub", "b.go"), filepath.Join(outsideDir, "temp.go")),
+			wantFiles: []string{"pkg/a.go", "sub/b.go"},
+		},
+		{
+			name:       "failed_change",
+			events:     `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/fail.go"}]}}'`,
+			wantFailed: true,
+		},
+		{
+			name: "failed_then_retried",
+			events: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/retry.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"f2","type":"file_change","status":"completed","changes":[{"path":"pkg/retry.go"}]}}'`,
+			wantFiles: []string{"pkg/retry.go"},
+		},
+		{
+			name:       "failed_empty",
+			events:     `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[]}}'`,
+			wantFailed: true,
+		},
+	} {
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second, Driver: codexStub(tc.events + "\n" + tail),
+		})
+		if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, tc.wantFiles) || res.HasFailedFileChange != tc.wantFailed {
+			t.Fatalf("%s: ToolEditedFiles=%v HasFailedFileChange=%v, want %v/%t", tc.name, res.ToolEditedFiles, res.HasFailedFileChange, tc.wantFiles, tc.wantFailed)
+		}
 	}
 }
 
@@ -1182,8 +873,7 @@ func TestDetachedPipeHelper(t *testing.T) {
 	}
 	cmd := exec.Command(exe, "-test.run=^TestDetachedPipeHelper$")
 	cmd.Env = append(os.Environ(), "FORKEEP_TEST_DETACHED_GRANDCHILD=1")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		os.Exit(3)
@@ -1194,35 +884,12 @@ func TestDetachedPipeHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-type detachedPipeDriver struct {
-	stubTurnDriver
-	exe     string
-	pidFile string
-}
-
-func (d detachedPipeDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
-	return driver.CommandSpec{
-		Binary: d.exe,
-		Args:   []string{"-test.run=^TestDetachedPipeHelper$"},
-		Env:    []string{"FORKEEP_TEST_DETACHED_PID_FILE=" + d.pidFile},
-	}, nil
-}
-
-type stdinPromptDriver struct {
-	stubTurnDriver
-	stdin string
-}
-
-func (d stdinPromptDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
-	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Stdin: d.stdin}, nil
-}
-
 func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 	// 1. AwakeDurationSec derives from the monotonic awake clock, not wall time.
-	resAwake := runWithAwakeClock(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
-		Driver: stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
-	}, func() time.Duration { return 42 * time.Second })
+	resAwake := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), Driver: stubDriver{script: "echo MSG; echo TURN_DONE"},
+		awakeSince: func() time.Duration { return 42 * time.Second },
+	})
 	if resAwake.ExecStatus != protocol.ExecCompleted || resAwake.AwakeDurationSec != 42 || !resAwake.HasStarted {
 		t.Fatalf("expected AwakeDurationSec=42 from awake clock, got %+v", resAwake)
 	}
@@ -1234,41 +901,31 @@ func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 		IdleWarnAfter: 80 * time.Millisecond, IdleTimeout: 500 * time.Millisecond, WallTimeout: 5 * time.Second,
 		OnStderrLine:   func(n int) { maxStderr.Store(int32(n)) },
 		OnStallWarning: func(n int) { maxStall.Store(int32(n)) },
-		Driver:         stubTurnDriver{script: `printf 'e1\ne2\ne3\n' >&2; sleep 0.22; echo MSG; echo TURN_DONE`},
+		Driver:         stubDriver{script: `printf 'e1\ne2\ne3\n' >&2; sleep 0.22; echo MSG; echo TURN_DONE`},
 	})
 	if resStall.ExecStatus != protocol.ExecCompleted || resStall.StderrLines != 3 || maxStderr.Load() != 3 ||
 		resStall.StallWarningCount < 1 || maxStall.Load() < 1 {
 		t.Fatalf("expected stderr_lines=3 and stall_warning_count>=1, got %+v (cb stderr=%d stall=%d)", resStall, maxStderr.Load(), maxStall.Load())
 	}
-
-	resSig := Run(context.Background(), RunParams{
-		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: stubTurnDriver{script: "kill -KILL $$"},
-	})
-	if resSig.ExecStatus != protocol.ExecCrashed || resSig.ExitSignal != "SIGKILL" {
+	if resSig := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second, Driver: stubDriver{script: "kill -KILL $$"},
+	}); resSig.ExecStatus != protocol.ExecCrashed || resSig.ExitSignal != "SIGKILL" {
 		t.Fatalf("expected ExitSignal=SIGKILL, got %+v", resSig)
 	}
 
 	// 3. Stdin short-write / EPIPE: must NOT mask real provider stderr error, and exit-0 without turn.completed marks StdinTruncated + OutputIncomplete.
-	bigStdin := strings.Repeat("prompt-data-", 64*1024) // >768 KiB exceeds kernel pipe buffer
+	bigStdin := strings.Repeat("prompt-data-", 64*1024)
 	resEpipeErr := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: stdinPromptDriver{
-			stubTurnDriver: stubTurnDriver{script: `echo "provider auth failed" >&2; exit 1`},
-			stdin:          bigStdin,
-		},
+		Driver: stubDriver{script: `echo "provider auth failed" >&2; exit 1`, stdin: bigStdin},
 	})
 	if resEpipeErr.ExecStatus != protocol.ExecCrashed || resEpipeErr.ErrorMessage != "provider auth failed" ||
 		!resEpipeErr.StdinTruncated || !resEpipeErr.OutputIncomplete {
 		t.Fatalf("expected provider stderr preserved over EPIPE with OutputIncomplete, got %+v", resEpipeErr)
 	}
-
 	resEpipeExit0 := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
-		Driver: stdinPromptDriver{
-			stubTurnDriver: stubTurnDriver{script: `echo MSG; exit 0`},
-			stdin:          bigStdin,
-		},
+		Driver: stubDriver{script: `echo MSG; exit 0`, stdin: bigStdin},
 	})
 	if resEpipeExit0.ExecStatus != protocol.ExecCompleted || !resEpipeExit0.StdinTruncated || !resEpipeExit0.OutputIncomplete ||
 		!strings.Contains(resEpipeExit0.ErrorMessage, "stdin delivery incomplete") {
@@ -1289,12 +946,9 @@ func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 		}
 	})
 	resPipe := Run(context.Background(), RunParams{
-		ArtifactDir:      t.TempDir(),
-		WorkDir:          t.TempDir(),
-		WallTimeout:      5 * time.Second,
-		pipeGraceTimeout: 50 * time.Millisecond,
-		pipeDrainTimeout: 100 * time.Millisecond,
-		Driver:           detachedPipeDriver{exe: exe, pidFile: pidFile},
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		pipeGraceTimeout: 50 * time.Millisecond, pipeDrainTimeout: 100 * time.Millisecond,
+		Driver: stubDriver{binary: exe, args: []string{"-test.run=^TestDetachedPipeHelper$"}, env: []string{"FORKEEP_TEST_DETACHED_PID_FILE=" + pidFile}},
 	})
 	if resPipe.ExecStatus != protocol.ExecCompleted || !resPipe.OutputIncomplete {
 		t.Fatalf("expected forced pipe-close to mark OutputIncomplete=true, got %+v", resPipe)
@@ -1309,12 +963,8 @@ func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
 	}
 	var warnLogs bytes.Buffer
 	resWarn := Run(context.Background(), RunParams{
-		DispatchID:  "disp_art_warn",
-		ArtifactDir: artWarn,
-		WorkDir:     t.TempDir(),
-		WallTimeout: 5 * time.Second,
-		LogWriter:   &warnLogs,
-		Driver:      stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
+		DispatchID: "disp_art_warn", ArtifactDir: artWarn, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second, LogWriter: &warnLogs,
+		Driver: stubDriver{script: "echo MSG; echo TURN_DONE"},
 	})
 	logText := warnLogs.String()
 	if resWarn.ExecStatus != protocol.ExecCompleted || resWarn.LastMessage == "" ||

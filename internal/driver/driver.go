@@ -20,33 +20,11 @@ type LaunchPreparer interface {
 	PrepareLaunch(ctx context.Context, spec LaunchSpec) (LaunchSpec, error)
 }
 
-type WritableDirConsumer interface {
-	SupportsWritableDirs() bool
-}
-
-func SupportsWritableDirs(d Driver) bool {
-	c, ok := d.(WritableDirConsumer)
-	return ok && c.SupportsWritableDirs()
-}
-
-// CumulativeUsageReporter reports session totals across resumed dispatches.
-type CumulativeUsageReporter interface {
-	ReportsCumulativeUsage() bool
-}
-
-func ReportsCumulativeUsage(d Driver) bool {
-	c, ok := d.(CumulativeUsageReporter)
-	return ok && c.ReportsCumulativeUsage()
-}
-
-// StructuredFileChangeReporter indicates a driver extracts edited paths from file-change events.
-type StructuredFileChangeReporter interface {
-	ReportsFileChanges() bool
-}
-
-func ReportsFileChanges(d Driver) bool {
-	c, ok := d.(StructuredFileChangeReporter)
-	return ok && c.ReportsFileChanges()
+// Capabilities declares optional runtime features supported by a Driver.
+type Capabilities struct {
+	WritableDirs          bool
+	CumulativeUsage       bool
+	StructuredFileChanges bool
 }
 
 type LaunchSpec struct {
@@ -54,6 +32,7 @@ type LaunchSpec struct {
 	Prompt          string
 	Model           string
 	Effort          string
+	UseEffortFlag   bool // Set by PrepareLaunch when the CLI supports `--effort` directly.
 	ServiceTier     string
 	Sandbox         protocol.SandboxPolicy
 	ResumeSessionID string
@@ -71,6 +50,7 @@ type CommandSpec struct {
 type Driver interface {
 	ID() string
 	BinaryName() string
+	Capabilities() Capabilities
 	ProbeHealth(ctx context.Context) protocol.HealthReport
 	ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 	BuildCommand(spec LaunchSpec) (CommandSpec, error)

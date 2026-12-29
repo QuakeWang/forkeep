@@ -39,17 +39,13 @@ func Serve(ctx context.Context, paths config.Paths) error {
 		return err
 	}
 	// Hold a non-blocking exclusive lifetime lock so two daemons can never run concurrently or reconcile a live DB.
-	runLockPath := paths.RunLockPath
-	if runLockPath == "" {
-		runLockPath = filepath.Join(paths.DataDir, "daemon.run.lock")
-	}
-	runLockFile, err := os.OpenFile(runLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	runLockFile, err := os.OpenFile(paths.RunLockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open daemon run lock: %w", err)
 	}
 	if err := syscall.Flock(int(runLockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = runLockFile.Close()
-		return fmt.Errorf("another forkeep daemon already holds %s: %w", runLockPath, err)
+		return fmt.Errorf("another forkeep daemon already holds %s: %w", paths.RunLockPath, err)
 	}
 	defer func() {
 		_ = syscall.Flock(int(runLockFile.Fd()), syscall.LOCK_UN)
@@ -166,10 +162,10 @@ func Serve(ctx context.Context, paths config.Paths) error {
 	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {
 		force := r.URL.Query().Get("force") == "1"
 		admitMu.Lock()
-		// Check admitInFlight before BusyCount: admitted handlers register in Engine before decrementing admitInFlight.
+		// Check admitInFlight before ActiveCount: admitted handlers register in Engine before decrementing admitInFlight.
 		busy := int(admitInFlight.Load())
 		if busy == 0 {
-			busy = eng.BusyCount()
+			busy = eng.ActiveCount()
 		}
 		if busy > 0 && !force {
 			admitMu.Unlock()
@@ -293,7 +289,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 					return
 				case <-t.C:
 					admitMu.Lock()
-					idleReady := !shuttingDown.Load() && inFlight.Load() == 0 && admitInFlight.Load() == 0 && eng.BusyCount() == 0 &&
+					idleReady := !shuttingDown.Load() && inFlight.Load() == 0 && admitInFlight.Load() == 0 && eng.ActiveCount() == 0 &&
 						time.Now().Unix()-lastReqUnix.Load() >= int64(cfg.DaemonIdleShutdownSec)
 					if idleReady {
 						shuttingDown.Store(true)
@@ -532,11 +528,10 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func writeOK(w http.ResponseWriter, res any) {
-	var rawBuf bytes.Buffer
-	rawEnc := json.NewEncoder(&rawBuf)
-	rawEnc.SetEscapeHTML(false)
-	_ = rawEnc.Encode(res)
-	writeJSON(w, protocol.Envelope{OK: true, Result: bytes.TrimSpace(rawBuf.Bytes())})
+	writeJSON(w, struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: res})
 }
 
 func writeErr(w http.ResponseWriter, err error) {
