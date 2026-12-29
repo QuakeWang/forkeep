@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	maxHashFileBytes  = 1 << 20  // 1 MiB cap per dirty file when computing delta digest
-	maxHashTotalBytes = 16 << 20 // 16 MiB total dirty-file read budget per snapshot
-	maxHashFiles      = 200      // Maximum dirty files to content-hash per snapshot
-	maxDiffBytes      = 64 << 10
+	maxHashFileBytes          = 1 << 20  // 1 MiB cap per dirty file when computing delta digest
+	maxHashTotalBytes         = 16 << 20 // 16 MiB total dirty-file read budget per snapshot
+	maxHashFiles              = 200      // Maximum dirty files to content-hash per snapshot
+	maxDiffBytes              = 64 << 10
+	incompleteDirtyHashPrefix = "incomplete:"
 )
 
 var (
@@ -206,6 +207,7 @@ func (w WorktreeResult) Rollback(ctx context.Context) error {
 type SnapshotInfo struct {
 	HeadSHA        string
 	DirtyHash      string
+	Incomplete     bool
 	ChangedFiles   []string
 	UntrackedFiles []string
 }
@@ -438,6 +440,9 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 			if st.Mode().IsRegular() {
 				h.Write([]byte(strconv.FormatInt(st.Size(), 10)))
 				rem := min(int64(maxHashFileBytes), maxTotalBytes-hashedBytes)
+				if rem < int64(maxHashFileBytes) && st.Size() > rem {
+					budgetCapped = true
+				}
 				if f, err := os.Open(full); err == nil {
 					n, _ := io.CopyN(h, f, rem)
 					_ = f.Close()
@@ -453,15 +458,21 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 		}
 		h.Write([]byte{'\n'})
 	}
+	dirtyHash := hex.EncodeToString(h.Sum(nil))[:16]
 	if budgetCapped {
-		h.Write([]byte("budget_capped\n"))
+		dirtyHash = incompleteDirtyHashPrefix + dirtyHash
 	}
 	return SnapshotInfo{
 		HeadSHA:        head,
-		DirtyHash:      hex.EncodeToString(h.Sum(nil))[:16],
+		DirtyHash:      dirtyHash,
+		Incomplete:     budgetCapped,
 		ChangedFiles:   changed,
 		UntrackedFiles: untracked,
 	}
+}
+
+func isIncompleteDirtyHash(hash string) bool {
+	return strings.HasPrefix(hash, incompleteDirtyHashPrefix)
 }
 
 func gitStatusEntries(ctx context.Context, dir string) ([]statusEntry, error) {
@@ -490,12 +501,18 @@ func ComputeDelta(ctx context.Context, dir, prevHead, prevDirty string) (bool, s
 	if curr.HeadSHA == "" && curr.DirtyHash == "" {
 		return false, ""
 	}
-	if curr.HeadSHA == prevHead && curr.DirtyHash == prevDirty {
+	incomplete := isIncompleteDirtyHash(prevDirty) || curr.Incomplete || isIncompleteDirtyHash(curr.DirtyHash)
+	hashesMatch := curr.HeadSHA == prevHead && curr.DirtyHash == prevDirty
+	if !incomplete && hashesMatch {
 		return false, ""
 	}
 	var b strings.Builder
 	b.WriteString("[Forkeep Workspace Notice]\n")
-	b.WriteString("Files in this workspace changed externally since your previous turn:\n")
+	if incomplete && hashesMatch {
+		b.WriteString("Workspace snapshot exceeded the dirty-file hash budget, so external edits could not be ruled out since your previous turn:\n")
+	} else {
+		b.WriteString("Files in this workspace changed externally since your previous turn:\n")
+	}
 	if prevHead != "" && curr.HeadSHA != prevHead {
 		fmt.Fprintf(&b, "- HEAD moved: %s -> %s\n", shortSHA(prevHead), shortSHA(curr.HeadSHA))
 	}

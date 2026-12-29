@@ -670,6 +670,7 @@ exec %q "$@"
 	fullSnap := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 10, 1024)
 	cappedFiles := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 2, 1024)
 	cappedBytes := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 10, 64)
+	cappedPartialFile := buildSnapshotFromEntries(ctx, repo, baseSHA, entries[:1], 10, 32)
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	canceledSnap := buildSnapshotFromEntries(canceledCtx, repo, baseSHA, entries, 10, 1024)
@@ -677,8 +678,50 @@ exec %q "$@"
 		t.Fatalf("bounded snapshot lost file entries: files=%d bytes=%d canceled=%d",
 			len(cappedFiles.ChangedFiles), len(cappedBytes.ChangedFiles), len(canceledSnap.ChangedFiles))
 	}
-	if fullSnap.DirtyHash == cappedFiles.DirtyHash || fullSnap.DirtyHash == cappedBytes.DirtyHash || fullSnap.DirtyHash == canceledSnap.DirtyHash {
-		t.Fatalf("expected capped/canceled snapshots to differ from full hash: full=%s files=%s bytes=%s canceled=%s",
-			fullSnap.DirtyHash, cappedFiles.DirtyHash, cappedBytes.DirtyHash, canceledSnap.DirtyHash)
+	if fullSnap.Incomplete || isIncompleteDirtyHash(fullSnap.DirtyHash) {
+		t.Fatalf("expected full snapshot to be complete, got %+v", fullSnap)
+	}
+	for name, s := range map[string]SnapshotInfo{
+		"cappedFiles":       cappedFiles,
+		"cappedBytes":       cappedBytes,
+		"cappedPartialFile": cappedPartialFile,
+		"canceledSnap":      canceledSnap,
+	} {
+		if !s.Incomplete || !isIncompleteDirtyHash(s.DirtyHash) || fullSnap.DirtyHash == s.DirtyHash {
+			t.Fatalf("%s: expected incomplete dirty hash distinct from full=%s, got %+v", name, fullSnap.DirtyHash, s)
+		}
+	}
+
+	// 5. Capped snapshots (e.g. >200 dirty files) must invalidate conservatively in ComputeDelta
+	// even when editing a file past the hashed prefix produces an equal capped hash.
+	bigRepo := initTempGitRepo(t)
+	for i := 0; i < maxHashFiles+1; i++ {
+		name := fmt.Sprintf("u_%03d.txt", i)
+		if err := os.WriteFile(filepath.Join(bigRepo, name), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap1 := Snapshot(ctx, bigRepo)
+	if !snap1.Incomplete || !isIncompleteDirtyHash(snap1.DirtyHash) {
+		t.Fatalf("expected >%d dirty files snapshot to be marked incomplete, got %+v", maxHashFiles, snap1)
+	}
+	lastFile := filepath.Join(bigRepo, fmt.Sprintf("u_%03d.txt", maxHashFiles))
+	if err := os.WriteFile(lastFile, []byte("v2-longer-content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, notice := ComputeDelta(ctx, bigRepo, snap1.HeadSHA, snap1.DirtyHash)
+	if !changed || !strings.Contains(notice, "Re-read affected files") {
+		t.Fatalf("expected capped snapshot ComputeDelta to invalidate conservatively, got changed=%v notice=%q", changed, notice)
+	}
+	// Clean up below the file cap and verify complete snapshots still return changed=false when unmodified.
+	for i := 5; i < maxHashFiles+1; i++ {
+		_ = os.Remove(filepath.Join(bigRepo, fmt.Sprintf("u_%03d.txt", i)))
+	}
+	snapClean := Snapshot(ctx, bigRepo)
+	if snapClean.Incomplete || isIncompleteDirtyHash(snapClean.DirtyHash) {
+		t.Fatalf("expected small dirty set snapshot to be complete, got %+v", snapClean)
+	}
+	if changed, notice := ComputeDelta(ctx, bigRepo, snapClean.HeadSHA, snapClean.DirtyHash); changed {
+		t.Fatalf("expected unmodified complete snapshot to report no delta, got %q", notice)
 	}
 }
