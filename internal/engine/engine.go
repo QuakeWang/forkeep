@@ -1014,8 +1014,10 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		if err != nil {
 			return protocol.SpawnResponse{}, err
 		}
-		interrupted = true
-		interruptedDispatchID = stopRes.DispatchID
+		if stopRes.ExecStatus == protocol.ExecStopped {
+			interrupted = true
+			interruptedDispatchID = stopRes.DispatchID
+		}
 	}
 
 	task.Mode = targetMode
@@ -1229,15 +1231,16 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		}
 
 		wsCtx, wsCancel := context.WithTimeout(context.Background(), cmp.Or(e.settleWorkspaceTimeout, 10*time.Second))
-		// Readonly workers cannot mutate the repo; skipping workspace diff avoids
-		// attaching unrelated pre-existing dirty files to their report.
-		wsRes := workspace.SettleWorkspace(wsCtx, task.WorktreePath, task.BaseCommit, task.Mode != protocol.ModeReadonly)
+		// Readonly workers (and dispatches that never started) cannot mutate the repo;
+		// skipping workspace diff avoids attaching unrelated pre-existing dirty files.
+		includeDiff := task.Mode != protocol.ModeReadonly && res.HasStarted
+		wsRes := workspace.SettleWorkspace(wsCtx, task.WorktreePath, task.BaseCommit, includeDiff)
 		wsCancel()
 		snap := wsRes.Snapshot
 		changedFiles, changedTotal, diffStat := capReportDiff(wsRes.Diff, task.ID)
 
 		var diffScope, diffState string
-		if task.Mode == protocol.ModeReadonly {
+		if !includeDiff {
 			diffState = protocol.DiffStateSkipped
 		} else if wsRes.IsGit {
 			switch {
@@ -1257,9 +1260,10 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		toolEditedFiles, toolEditedTotal := capStringSlice(res.ToolEditedFiles, maxReportChangedFiles)
 		var editEvidence string
 		if task.Mode != protocol.ModeReadonly {
-			incompleteStream := res.OutputIncomplete || res.SkippedOversizedStdout
+			incompleteEvidence := res.OutputIncomplete || res.SkippedOversizedStdout ||
+				(res.HasFailedFileChange && (diffState != protocol.DiffStateOK || len(wsRes.Diff.ChangedFiles) > 0))
 			switch {
-			case (len(res.ToolEditedFiles) > 0 || driver.ReportsFileChanges(drv)) && incompleteStream:
+			case (len(res.ToolEditedFiles) > 0 || driver.ReportsFileChanges(drv)) && incompleteEvidence:
 				editEvidence = protocol.EditEvidencePartial
 			case len(res.ToolEditedFiles) > 0 || (driver.ReportsFileChanges(drv) && diffState == protocol.DiffStateOK && len(wsRes.Diff.ChangedFiles) == 0):
 				editEvidence = protocol.EditEvidenceProviderEvents
@@ -1288,11 +1292,10 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			awakePtr = &awakeSec
 		}
 		archiveMsg := cmp.Or(res.LastMessage, res.PartialMessage)
-		hasDiagnostics := res.HasStarted || diffState == protocol.DiffStatePartial || diffState == protocol.DiffStateUnavailable
 
 		var report *protocol.WorkerReport
 		summaryReplaced := false
-		if res.ExecStatus == protocol.ExecCompleted || len(changedFiles) > 0 || len(toolEditedFiles) > 0 || archiveMsg != "" || usage != nil || usageTotal != nil || hasDiagnostics {
+		if res.ExecStatus == protocol.ExecCompleted || len(changedFiles) > 0 || len(toolEditedFiles) > 0 || archiveMsg != "" || usage != nil || usageTotal != nil || res.HasStarted {
 			outcome, summary := protocol.OutcomeUnreported, archiveMsg
 			var outcomeSource protocol.OutcomeSource
 			var question string

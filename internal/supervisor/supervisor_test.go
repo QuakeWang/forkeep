@@ -1036,6 +1036,27 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execut
 			wantPartial: "Running tests...",
 			wantArchive: "Running tests...",
 		},
+		{
+			name: "untagged_followed_by_file_change_started_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Applying patch now..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
+			wantPartial: "Applying patch now...",
+			wantArchive: "Applying patch now...",
+		},
+		{
+			name: "final_answer_followed_by_file_change_started_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updating file now..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"fc1","type":"file_change","status":"in_progress","changes":[{"path":"a.go"}]}}'`,
+			wantPartial: "Updating file now...",
+			wantArchive: "Updating file now...",
+		},
+		{
+			name: "untagged_followed_by_failed_file_change_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Editing example.txt..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}'`,
+			wantPartial: "Editing example.txt...",
+			wantArchive: "Editing example.txt...",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			art := t.TempDir()
@@ -1102,8 +1123,47 @@ printf '%%s\n' '{"type":"turn.completed"}'`,
 		Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
 	})
 	want := []string{"pkg/a.go", "sub/b.go"}
-	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, want) {
-		t.Fatalf("ToolEditedFiles = %v, want %v (res=%+v)", res.ToolEditedFiles, want, res)
+	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, want) || res.HasFailedFileChange {
+		t.Fatalf("ToolEditedFiles = %v, HasFailedFileChange=%v, want %v (res=%+v)", res.ToolEditedFiles, res.HasFailedFileChange, want, res)
+	}
+
+	// Failed file_change is excluded from ToolEditedFiles and sets HasFailedFileChange;
+	// a subsequent succeeded retry on the same path clears HasFailedFileChange.
+	resFail := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/fail.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed patch"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if len(resFail.ToolEditedFiles) != 0 || !resFail.HasFailedFileChange {
+		t.Fatalf("failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resFail.ToolEditedFiles, resFail.HasFailedFileChange)
+	}
+
+	resRetry := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[{"path":"pkg/retry.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"f2","type":"file_change","status":"completed","changes":[{"path":"pkg/retry.go"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Retried OK"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if !slices.Equal(resRetry.ToolEditedFiles, []string{"pkg/retry.go"}) || resRetry.HasFailedFileChange {
+		t.Fatalf("retried file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resRetry.ToolEditedFiles, resRetry.HasFailedFileChange)
+	}
+
+	resEmptyFail := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","status":"failed","changes":[]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Failed empty patch"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if len(resEmptyFail.ToolEditedFiles) != 0 || !resEmptyFail.HasFailedFileChange {
+		t.Fatalf("empty failed file_change: ToolEditedFiles=%v HasFailedFileChange=%v", resEmptyFail.ToolEditedFiles, resEmptyFail.HasFailedFileChange)
 	}
 }
 

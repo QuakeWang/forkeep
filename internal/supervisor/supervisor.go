@@ -71,6 +71,7 @@ type RunResult struct {
 	ErrorMessage           string
 	Usage                  *protocol.TokenUsage
 	ToolEditedFiles        []string
+	HasFailedFileChange    bool
 	SkippedOversizedStdout bool
 	AwakeDurationSec       int64
 	StderrLines            int
@@ -308,25 +309,27 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	}
 
 	var (
-		seq                    int64
-		finalAnswerMsg         string
-		untaggedMsg            string
-		partialMsg             string
-		lastErr                string
-		fallbackErr            string
-		terminalErr            bool
-		hardTerminalErr        bool
-		skippedOversizedStdout bool
-		boundSession           string
-		totalUsage             protocol.TokenUsage
-		hasUsage               bool
-		editedFilesSet         = make(map[string]struct{})
-		editedFiles            []string
-		lastActivityAwakeNs    atomic.Int64
-		activeToolCount        atomic.Int32
-		turnCompleted          atomic.Bool
-		teardownKilled         atomic.Bool
-		timedOutKind           string
+		seq                       int64
+		finalAnswerMsg            string
+		untaggedMsg               string
+		partialMsg                string
+		lastErr                   string
+		fallbackErr               string
+		terminalErr               bool
+		hardTerminalErr           bool
+		skippedOversizedStdout    bool
+		boundSession              string
+		totalUsage                protocol.TokenUsage
+		hasUsage                  bool
+		editedFilesSet            = make(map[string]struct{})
+		editedFiles               []string
+		failedEditedSet           = make(map[string]struct{})
+		anonymousFailedFileChange bool
+		lastActivityAwakeNs       atomic.Int64
+		activeToolCount           atomic.Int32
+		turnCompleted             atomic.Bool
+		teardownKilled            atomic.Bool
+		timedOutKind              string
 	)
 	recordActivity := func() { storeMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
 	recordActivity()
@@ -385,11 +388,20 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				untaggedMsg = ""
 				for _, rawPath := range ev.EditedPaths {
 					if norm := normalizeEditedPath(workRoot, rawPath); norm != "" {
+						delete(failedEditedSet, norm)
 						if _, seen := editedFilesSet[norm]; !seen {
 							editedFilesSet[norm] = struct{}{}
 							editedFiles = append(editedFiles, norm)
 						}
 					}
+				}
+				for _, rawPath := range ev.FailedEditedPaths {
+					if norm := normalizeEditedPath(workRoot, rawPath); norm != "" {
+						failedEditedSet[norm] = struct{}{}
+					}
+				}
+				if ev.FileChangeFailed {
+					anonymousFailedFileChange = true
 				}
 			}
 			if ev.ToolID == "" || isChild {
@@ -671,6 +683,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		TurnCompleted:          turnCompleted.Load(),
 		ErrorMessage:           TruncateSummary(lastErr),
 		ToolEditedFiles:        editedFiles,
+		HasFailedFileChange:    len(failedEditedSet) > 0 || anonymousFailedFileChange,
 		SkippedOversizedStdout: skippedOversizedStdout,
 		AwakeDurationSec:       awakeSec,
 		StderrLines:            int(stderrLineCount.Load()),

@@ -814,6 +814,8 @@ func (c *command) printEvent(ev protocol.NormalizedEvent) {
 			}
 		} else if text == "" {
 			text = ev.ToolPhase
+		} else if ev.ToolPhase == protocol.ToolPhaseCompleted {
+			text = ev.ToolPhase + " " + text
 		}
 		if ev.ToolPhase == protocol.ToolPhaseCompleted && ev.ExitCode != nil {
 			text = fmt.Sprintf("%s exit=%d", text, *ev.ExitCode)

@@ -258,16 +258,33 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			}
 			return []protocol.NormalizedEvent{ev}
 		case "file_change":
-			if evType == "item.completed" {
-				paths := extractCodexFileChangePaths(item)
+			paths := extractCodexFileChangePaths(item)
+			if evType == "item.started" {
 				return []protocol.NormalizedEvent{{
 					Timestamp:    now,
 					Kind:         protocol.EventToolCall,
 					MessageScope: protocol.MessageScopeRoot,
-					Text:         formatCodexFileChanges(paths),
-					EditedPaths:  paths,
+					ToolPhase:    protocol.ToolPhaseStarted,
+					Text:         formatCodexFileChanges(paths, ""),
 				}}
 			}
+			rawStatus, _ := item["status"].(string)
+			status := strings.ToLower(strings.TrimSpace(rawStatus))
+			ev := protocol.NormalizedEvent{
+				Timestamp:    now,
+				Kind:         protocol.EventToolCall,
+				MessageScope: protocol.MessageScopeRoot,
+				ToolPhase:    protocol.ToolPhaseCompleted,
+				Text:         formatCodexFileChanges(paths, status),
+			}
+			if status == "" || status == "completed" {
+				ev.EditedPaths = paths
+			} else if len(paths) > 0 {
+				ev.FailedEditedPaths = paths
+			} else {
+				ev.FileChangeFailed = true
+			}
+			return []protocol.NormalizedEvent{ev}
 		case "tool_call", "mcp_tool_call", "collab_tool_call", "web_search":
 			phase := protocol.ToolPhaseStarted
 			if evType == "item.completed" {
@@ -377,9 +394,13 @@ func extractCodexFileChangePaths(item map[string]any) []string {
 	return paths
 }
 
-func formatCodexFileChanges(paths []string) string {
+func formatCodexFileChanges(paths []string, status string) string {
+	prefix := "file_change"
+	if status != "" && status != "completed" {
+		prefix = fmt.Sprintf("file_change (%s)", status)
+	}
 	if len(paths) == 0 {
-		return "file_change"
+		return prefix
 	}
 	names := make([]string, 0, len(paths))
 	for _, p := range paths {
@@ -387,9 +408,9 @@ func formatCodexFileChanges(paths []string) string {
 	}
 	const maxShown = 3
 	if len(names) > maxShown {
-		return fmt.Sprintf("file_change: %s (+%d more)", strings.Join(names[:maxShown], ", "), len(names)-maxShown)
+		return fmt.Sprintf("%s: %s (+%d more)", prefix, strings.Join(names[:maxShown], ", "), len(names)-maxShown)
 	}
-	return "file_change: " + strings.Join(names, ", ")
+	return prefix + ": " + strings.Join(names, ", ")
 }
 
 func parseCodexUsage(v any) *protocol.TokenUsage {

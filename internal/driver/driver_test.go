@@ -475,16 +475,25 @@ func TestCodexCommandAndParsing(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{`{"type":"item.started","item":{"type":"command_execution"}}`, ""},
 		{`{"type":"item.completed","item":{"type":"command_execution","command":"pwd"}}`, ""},
-		{`{"type":"item.started","item":{"id":"f","type":"file_change"}}`, ""},
 		{`{"type":"item.completed","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"},{"path":"/repo/b.go"}]}}`, "file_change: a.go, b.go"},
 		{`{"type":"item.completed","item":{"id":"f3","type":"file_change","changes":[{"path":"/r/1.go"},{"path":"/r/2.go"},{"path":"/r/3.go"},{"path":"/r/4.go"}]}}`, "file_change: 1.go, 2.go, 3.go (+1 more)"},
 	} {
 		evs := d.ParseLine([]byte(tc.line))
 		if tc.want == "" && len(evs) != 0 {
 			t.Errorf("expected no events for %s, got %+v", tc.line, evs)
-		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != "" || evs[0].Text != tc.want) {
+		} else if tc.want != "" && (len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseCompleted || evs[0].Text != tc.want) {
 			t.Errorf("expected %q for %s, got %+v", tc.want, tc.line, evs)
 		}
+	}
+	if evs := d.ParseLine([]byte(`{"type":"item.started","item":{"id":"f","type":"file_change"}}`)); len(evs) != 1 ||
+		evs[0].Kind != protocol.EventToolCall || evs[0].MessageScope != protocol.MessageScopeRoot ||
+		evs[0].ToolPhase != protocol.ToolPhaseStarted || evs[0].ToolID != "" || evs[0].Text != "file_change" || len(evs[0].EditedPaths) != 0 {
+		t.Errorf("unexpected file_change item.started event: %+v", evs)
+	}
+	if evs := d.ParseLine([]byte(`{"type":"item.started","item":{"id":"f","type":"file_change","changes":[{"path":"/repo/a.go"}]}}`)); len(evs) != 1 ||
+		evs[0].Kind != protocol.EventToolCall || evs[0].ToolPhase != protocol.ToolPhaseStarted || evs[0].ToolID != "" ||
+		evs[0].Text != "file_change: a.go" || len(evs[0].EditedPaths) != 0 {
+		t.Errorf("unexpected file_change item.started with paths event: %+v", evs)
 	}
 
 	uEvs := d.ParseLine([]byte(`{"type":"turn.completed","usage":{"input_tokens":1500,"cached_input_tokens":1200,"output_tokens":80,"reasoning_output_tokens":35}}`))
@@ -975,10 +984,49 @@ func TestCodexPhaseAndFileChangePaths(t *testing.T) {
 		}
 	}
 
-	fc := d.ParseLine([]byte(`{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"/repo/pkg/a.go"},{"path":"cmd/b.go"},{"path":"  "}]}}`))
-	if len(fc) != 1 || fc[0].Kind != protocol.EventToolCall || fc[0].ToolPhase != "" || fc[0].Text != "file_change: a.go, b.go" ||
-		!slices.Equal(fc[0].EditedPaths, []string{"/repo/pkg/a.go", "cmd/b.go"}) {
-		t.Fatalf("unexpected file_change event: %+v", fc)
+	for _, tc := range []struct {
+		name, line, wantText string
+		wantEdited           []string
+		wantFailed           []string
+		wantFailedEmpty      bool
+	}{
+		{
+			name:       "missing_status_legacy",
+			line:       `{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"/repo/pkg/a.go"},{"path":"cmd/b.go"},{"path":"  "}]}}`,
+			wantText:   "file_change: a.go, b.go",
+			wantEdited: []string{"/repo/pkg/a.go", "cmd/b.go"},
+		},
+		{
+			name:       "completed_status",
+			line:       `{"type":"item.completed","item":{"id":"fc2","type":"file_change","status":"completed","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change: example.txt",
+			wantEdited: []string{"example.txt"},
+		},
+		{
+			name:       "failed_status",
+			line:       `{"type":"item.completed","item":{"id":"fc3","type":"file_change","status":"failed","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change (failed): example.txt",
+			wantFailed: []string{"example.txt"},
+		},
+		{
+			name:       "declined_status",
+			line:       `{"type":"item.completed","item":{"id":"fc4","type":"file_change","status":"declined","changes":[{"path":"example.txt"}]}}`,
+			wantText:   "file_change (declined): example.txt",
+			wantFailed: []string{"example.txt"},
+		},
+		{
+			name:            "failed_empty_changes",
+			line:            `{"type":"item.completed","item":{"id":"fc5","type":"file_change","status":"failed","changes":[]}}`,
+			wantText:        "file_change (failed)",
+			wantFailedEmpty: true,
+		},
+	} {
+		fc := d.ParseLine([]byte(tc.line))
+		if len(fc) != 1 || fc[0].Kind != protocol.EventToolCall || fc[0].ToolPhase != protocol.ToolPhaseCompleted || fc[0].Text != tc.wantText ||
+			!slices.Equal(fc[0].EditedPaths, tc.wantEdited) || !slices.Equal(fc[0].FailedEditedPaths, tc.wantFailed) ||
+			fc[0].FileChangeFailed != tc.wantFailedEmpty {
+			t.Fatalf("%s: unexpected file_change event: %+v", tc.name, fc)
+		}
 	}
 
 	for _, tc := range []struct {

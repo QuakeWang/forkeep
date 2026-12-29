@@ -243,6 +243,16 @@ func TestPrintToolEvents(t *testing.T) {
 			want: "] completed exit=1\n",
 		},
 		{
+			name: "completed without id with text prefixes phase",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, Text: "tool_call: read_file"},
+			want: "] completed tool_call: read_file\n",
+		},
+		{
+			name: "completed file_change without id prefixes phase",
+			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolPhase: protocol.ToolPhaseCompleted, Text: "file_change (failed): a.go"},
+			want: "] completed file_change (failed): a.go\n",
+		},
+		{
 			name: "unphased tool event unchanged",
 			ev:   protocol.NormalizedEvent{Kind: protocol.EventToolCall, Text: "file_change: a.go"},
 			want: "] file_change: a.go\n",

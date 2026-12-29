@@ -297,7 +297,9 @@ type NormalizedEvent struct {
 	MessageScope      MessageScope    `json:"message_scope,omitempty"`
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
-	EditedPaths       []string        `json:"-"` // Raw paths from provider file_change events; normalized in supervisor.
+	EditedPaths       []string        `json:"-"` // Raw paths from succeeded provider file_change events; normalized in supervisor.
+	FailedEditedPaths []string        `json:"-"` // Raw paths from failed/declined provider file_change events; tracked for partial evidence.
+	FileChangeFailed  bool            `json:"-"` // True for failed/declined provider file_change events that report no paths.
 	ErrorFallback     bool            `json:"-"` // Use only if no earlier error supplied a message.
 	TerminalError     bool            `json:"-"`
 	Usage             *TokenUsage     `json:"usage,omitempty"`
