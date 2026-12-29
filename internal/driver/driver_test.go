@@ -501,7 +501,7 @@ func TestCodexParseLine(t *testing.T) {
 
 func TestDriverCapabilities(t *testing.T) {
 	want := map[Driver]Capabilities{
-		CodexDriver{}:  {WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true},
+		CodexDriver{}:  {WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true, ServiceTier: true},
 		AgyDriver{}:    {WritableDirs: true},
 		ClaudeDriver{}: {},
 		CursorDriver{}: {WritableDirs: true},

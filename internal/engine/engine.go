@@ -393,7 +393,7 @@ func (e *Engine) prepareDispatch(ctx context.Context, agent, model, effort, serv
 	if err != nil {
 		return nil, protocol.Dispatch{}, err
 	}
-	tier, err := catalog.ResolveServiceTier(drv.ID(), serviceTier, resolved.SupportedServiceTiers)
+	tier, err := catalog.ResolveServiceTier(drv.ID(), drv.Capabilities().ServiceTier, serviceTier, resolved.SupportedServiceTiers)
 	if err != nil {
 		return nil, protocol.Dispatch{}, err
 	}
@@ -665,11 +665,13 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	return resp, err
 }
 
-func resolveReuseDispatch(task protocol.Task, sandbox protocol.SandboxPolicy, req protocol.SpawnRequest) (protocol.DispatchKind, error) {
+func (e *Engine) resolveReuseDispatch(task protocol.Task, sandbox protocol.SandboxPolicy, req protocol.SpawnRequest) (protocol.DispatchKind, error) {
 	kind := protocol.DispatchRetry
 	if task.ProviderSessionID != "" {
 		kind = protocol.DispatchFollowup
-		if err := catalog.ValidateFollowupServiceTier(task.SessionAgentID, req.ServiceTier); err != nil {
+		drv, ok := e.registry.Get(task.SessionAgentID)
+		supportsTier := ok && drv.Capabilities().ServiceTier
+		if err := catalog.ValidateFollowupServiceTier(task.SessionAgentID, supportsTier, req.ServiceTier); err != nil {
 			return "", err
 		}
 	}
@@ -681,7 +683,7 @@ func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req prot
 	if prev, perr := e.store.LatestDispatch(ctx, existing.ID); perr == nil {
 		existingSandbox = prev.SandboxPolicy
 	}
-	kind, err := resolveReuseDispatch(existing, existingSandbox, req)
+	kind, err := e.resolveReuseDispatch(existing, existingSandbox, req)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -872,7 +874,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		return protocol.SpawnResponse{}, err
 	}
 	if reuseReq != nil {
-		kind, err = resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
+		kind, err = e.resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
 		if err != nil {
 			return protocol.SpawnResponse{}, err
 		}

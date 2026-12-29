@@ -35,14 +35,15 @@ func isErrorCode(err error, code string) bool {
 type fakeDriver struct {
 	id         string
 	script     string
+	caps       driver.Capabilities
 	models     []protocol.ModelInfo
 	listHook   func()
 	resumeHook func()
 }
 
-func (f fakeDriver) ID() string                      { return f.id }
-func (f fakeDriver) BinaryName() string              { return "sh" }
-func (fakeDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
+func (f fakeDriver) ID() string                        { return f.id }
+func (f fakeDriver) BinaryName() string                { return "sh" }
+func (f fakeDriver) Capabilities() driver.Capabilities { return f.caps }
 func (f fakeDriver) ProbeHealth(context.Context) protocol.HealthReport {
 	return protocol.HealthReport{AgentID: f.id, Installed: true, Binary: "/bin/sh"}
 }
@@ -162,8 +163,10 @@ func (d preparingDriver) ID() string {
 	}
 	return d.fakeDriver.ID()
 }
-func (preparingDriver) Capabilities() driver.Capabilities {
-	return driver.Capabilities{WritableDirs: true}
+func (d preparingDriver) Capabilities() driver.Capabilities {
+	caps := d.fakeDriver.Capabilities()
+	caps.WritableDirs = true
+	return caps
 }
 func (d preparingDriver) PrepareLaunch(_ context.Context, spec driver.LaunchSpec) (driver.LaunchSpec, error) {
 	spec.MCPPolicy = &driver.MCPPolicy{DisabledServers: []string{"test-server"}}
@@ -640,7 +643,7 @@ func TestWaitFailureHints(t *testing.T) {
 func TestServiceTierLifecycle(t *testing.T) {
 	ctx := context.Background()
 	codex := preparingDriver{
-		fakeDriver: fakeDriver{id: "codex", script: `cat >/dev/null; echo "$FAKE_CODEX_SESSION_EVENT"`},
+		fakeDriver: fakeDriver{id: "codex", caps: driver.Capabilities{ServiceTier: true}, script: `cat >/dev/null; echo "$FAKE_CODEX_SESSION_EVENT"`},
 		prepare:    func(driver.LaunchSpec) error { return nil },
 		built:      make(chan driver.LaunchSpec, 1),
 	}
@@ -719,7 +722,7 @@ func TestServiceTierLifecycle(t *testing.T) {
 	_, err = eng.Spawn(ctx, reuseClaude)
 	var eb *protocol.ErrorBody
 	if !errors.As(err, &eb) || eb.Code != "unsupported_service_tier" ||
-		!strings.Contains(strings.Join(eb.NextSteps, "\n"), "--agent codex") ||
+		!strings.Contains(eb.Message, "does not support --service-tier") ||
 		strings.Contains(strings.Join(eb.NextSteps, "\n"), "forkeep retry") {
 		t.Fatalf("bound non-Codex valid tier: %+v", err)
 	}
@@ -727,7 +730,7 @@ func TestServiceTierLifecycle(t *testing.T) {
 
 func TestServiceTierRejectedBeforeWorktreeCreation(t *testing.T) {
 	ctx := context.Background()
-	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "claude"}, fakeDriver{id: "codex"})
+	eng, repo, brief := setupEngineTest(t, fakeDriver{id: "claude"}, fakeDriver{id: "codex", caps: driver.Capabilities{ServiceTier: true}})
 	req := protocol.SpawnRequest{Agent: "claude", ServiceTier: "fast", Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief, SetupCmd: "exit 1"}
 	if _, err := eng.Spawn(ctx, req); !isErrorCode(err, "unsupported_service_tier") {
 		t.Fatalf("non-Codex tier: %v", err)

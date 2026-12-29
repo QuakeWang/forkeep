@@ -35,27 +35,50 @@ func TestResolveServiceTier(t *testing.T) {
 	for raw, want := range map[string]string{
 		"": "", "default": "default", "FAST": "fast", " PrIoRiTy ": "priority", "flex": "flex", " UltraFAST ": "UltraFast",
 	} {
-		if got, err := ResolveServiceTier(" Codex ", raw, []string{"UltraFast"}); err != nil || got != want {
+		if got, err := ResolveServiceTier(" Codex ", true, raw, []string{"UltraFast"}); err != nil || got != want {
 			t.Errorf("tier %q: got %q, %v, want %q", raw, got, err, want)
 		}
 	}
-	for _, tc := range []struct{ agent, tier, code string }{
-		{"codex", "two words", "invalid_service_tier"},
-		{"codex", "a\x00b", "invalid_service_tier"},
-		{"claude", "fast", "unsupported_service_tier"},
-		{"agy", "default", "unsupported_service_tier"},
-		{"cursor", "ultrafast", "unsupported_service_tier"},
+	for _, tc := range []struct {
+		agent        string
+		supportsTier bool
+		tier, code   string
+	}{
+		{"codex", true, "two words", "invalid_service_tier"},
+		{"codex", true, "a\x00b", "invalid_service_tier"},
+		{"claude", false, "fast", "unsupported_service_tier"},
+		{"agy", false, "default", "unsupported_service_tier"},
+		{"cursor", false, "ultrafast", "unsupported_service_tier"},
 	} {
-		_, err := ResolveServiceTier(tc.agent, tc.tier, []string{tc.tier})
+		_, err := ResolveServiceTier(tc.agent, tc.supportsTier, tc.tier, []string{tc.tier})
 		var body *protocol.ErrorBody
 		if !errors.As(err, &body) || body.Code != tc.code {
 			t.Errorf("%s tier %q: got %v, want %s", tc.agent, tc.tier, err, tc.code)
 		}
 	}
-	_, err := ResolveServiceTier("codex", "unknown", nil)
+	_, err := ResolveServiceTier("codex", true, "unknown", nil)
 	var body *protocol.ErrorBody
 	if !errors.As(err, &body) || body.Code != "invalid_service_tier" || !strings.Contains(strings.Join(body.NextSteps, " "), "--model") {
 		t.Errorf("expected invalid_service_tier with --model hint, got %+v", body)
+	}
+	if err := ValidateFollowupServiceTier("codex", true, "  "); err != nil {
+		t.Errorf("empty followup tier: %v", err)
+	}
+	for _, tc := range []struct {
+		agent        string
+		supportsTier bool
+		tier, code   string
+		wantRetry    bool
+	}{
+		{"codex", true, "fast", "unsupported_service_tier", true},
+		{"claude", false, "two words", "invalid_service_tier", false},
+		{"claude", false, "fast", "unsupported_service_tier", false},
+	} {
+		err := ValidateFollowupServiceTier(tc.agent, tc.supportsTier, tc.tier)
+		var eb *protocol.ErrorBody
+		if !errors.As(err, &eb) || eb.Code != tc.code || strings.Contains(strings.Join(eb.NextSteps, "\n"), "forkeep retry") != tc.wantRetry {
+			t.Errorf("followup %s/%t %q: got %+v, want %s (retry=%t)", tc.agent, tc.supportsTier, tc.tier, err, tc.code, tc.wantRetry)
+		}
 	}
 }
 

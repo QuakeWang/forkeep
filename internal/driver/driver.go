@@ -25,6 +25,7 @@ type Capabilities struct {
 	WritableDirs          bool
 	CumulativeUsage       bool
 	StructuredFileChanges bool
+	ServiceTier           bool
 }
 
 type LaunchSpec struct {

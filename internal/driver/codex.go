@@ -28,7 +28,7 @@ type CodexDriver struct {
 func (CodexDriver) ID() string           { return "codex" }
 func (d CodexDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
 func (CodexDriver) Capabilities() Capabilities {
-	return Capabilities{WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true}
+	return Capabilities{WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true, ServiceTier: true}
 }
 
 func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
