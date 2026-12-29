@@ -405,6 +405,7 @@ type WaitRequest struct {
 }
 
 type WaitDispatchItem struct {
+	CleanupPending      bool          `json:"cleanup_pending,omitempty"`
 	DispatchID          string        `json:"dispatch_id"`
 	TaskID              string        `json:"task_id"`
 	TaskName            string        `json:"task_name,omitempty"`
@@ -541,6 +542,7 @@ type PSResponse struct {
 }
 
 type PSTaskSummary struct {
+	CleanupPending bool      `json:"cleanup_pending,omitempty"`
 	Task           Task      `json:"task"`
 	LatestDispatch *Dispatch `json:"latest_dispatch,omitempty"`
 	RecentActions  []string  `json:"recent_actions,omitempty"`

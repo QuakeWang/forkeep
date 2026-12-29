@@ -48,6 +48,7 @@ type RunParams struct {
 	TeardownGrace      time.Duration
 	pipeGraceTimeout   time.Duration
 	pipeDrainTimeout   time.Duration
+	CleanupGroup       func(int) bool
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
@@ -60,6 +61,7 @@ type RunParams struct {
 }
 
 type RunResult struct {
+	ProcessExitConfirmed   bool
 	ExecStatus             protocol.ExecStatus
 	ExitCode               int
 	HasExitCode            bool
@@ -625,16 +627,16 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	// Allow pipes to drain normally; if a stray child inherited stdio or outlived the leader, reap the PGID.
 	pipeGrace := cmp.Or(p.pipeGraceTimeout, 200*time.Millisecond)
 	pipeDrain := cmp.Or(p.pipeDrainTimeout, time.Second)
-	var pipesForceClosed bool
+	var pipesForceClosed, confirmed bool
+	cleanup := p.CleanupGroup
+	if cleanup == nil {
+		cleanup = func(group int) bool { return ProcessGroupGone(group) || KillProcessGroup(group) }
+	}
 	select {
 	case <-pipesDone:
-		if !ProcessGroupGone(pgid) {
-			KillProcessGroup(pgid)
-		}
+		confirmed = cleanup(pgid)
 	case <-time.After(pipeGrace):
-		if !ProcessGroupGone(pgid) {
-			KillProcessGroup(pgid)
-		}
+		confirmed = cleanup(pgid)
 		select {
 		case <-pipesDone:
 		case <-time.After(pipeDrain):
@@ -675,6 +677,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	}
 
 	result = RunResult{
+		ProcessExitConfirmed:   confirmed,
 		ExecStatus:             protocol.ExecCompleted,
 		HasExitCode:            true,
 		HasStarted:             true,

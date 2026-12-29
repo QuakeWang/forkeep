@@ -30,7 +30,8 @@ type activeProcess struct {
 	stderrLines       atomic.Int64
 	stallWarningCount atomic.Int64
 	done              chan struct{}
-	pgid              int // Read only after done closes.
+	pid, pgid         int  // Read only after done closes.
+	exitPending       bool // Also published by closing done.
 	recentActions     []string
 	mu                sync.Mutex
 }
@@ -52,7 +53,11 @@ type Engine struct {
 	startedAt              time.Time
 	settleWorkspaceTimeout time.Duration
 
-	artifactGCMu sync.Mutex
+	artifactGCMu  sync.Mutex
+	cleanupGroup  func(int) bool
+	processGone   func(int, int) bool
+	beforePersist func()
+	reservations  map[string]string
 
 	lifecycle    sync.Mutex // Serialize workspace admission, stopping, and cleanup.
 	mu           sync.Mutex
@@ -191,6 +196,10 @@ func (e *Engine) ReconcileOnStartup(ctx context.Context) error {
 }
 
 func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
+	e.watchProcess(ctx, d, nil)
+}
+
+func (e *Engine) watchProcess(ctx context.Context, d protocol.Dispatch, ap *activeProcess) {
 	e.mu.Lock()
 	if _, exists := e.orphans[d.ID]; exists {
 		e.mu.Unlock()
@@ -206,6 +215,20 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 			e.mu.Unlock()
 			e.notifyWaiters(d.ID)
 		}()
+		if ap != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ap.done:
+			}
+			if ap.pid > 0 {
+				d.PID, d.PGID = ap.pid, ap.pgid
+			}
+		}
+		gone := e.processGone
+		if gone == nil {
+			gone = supervisor.ProcessGone
+		}
 		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -213,7 +236,7 @@ func (e *Engine) watchOrphanDispatch(ctx context.Context, d protocol.Dispatch) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if !supervisor.ProcessGone(d.PID, d.PGID) {
+				if !gone(d.PID, d.PGID) {
 					continue
 				}
 				// Re-read authoritative status so a concurrent Stop that flipped
@@ -344,6 +367,7 @@ func (e *Engine) stopAllActiveLocked(ctx context.Context, running []protocol.Dis
 
 	for i, tgt := range targets {
 		if !confirmed[i] {
+			e.watchProcess(e.lifetimeCtx(), tgt.dispatch, tgt.ap)
 			errs = append(errs, fmt.Errorf("terminate dispatch %s: process exit unconfirmed", tgt.dispatch.ID))
 		} else if rerr := e.releaseTaskDispatch(tgt.dispatch.TaskID, tgt.dispatch.ID); rerr != nil {
 			errs = append(errs, fmt.Errorf("release task %s dispatch %s: %w", tgt.dispatch.TaskID, tgt.dispatch.ID, rerr))
@@ -561,6 +585,9 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		}
 	}
 
+	if req.BaseRef != "" && placement != protocol.PlacementNewWorktree {
+		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "invalid_argument", Message: "--base-ref requires a new isolated edit worktree"}
+	}
 	if strings.TrimSpace(req.SetupCmd) != "" && (mode != protocol.ModeEdit || placement != protocol.PlacementNewWorktree) {
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{
 			Code:    "invalid_argument",
@@ -602,10 +629,16 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	}
 	var branchName, baseCommit string
 	var warnings []string
-	rollback := func(lifecycleLocked bool) {}
+	rollback := func() {}
 
 	if placement == protocol.PlacementNewWorktree && mode == protocol.ModeEdit {
-		wt, werr := workspace.CreateWorktree(ctx, repoInfo.RepoRoot, e.paths.WorktreesDir, taskID, req.BaseRef, req.SetupCmd)
+		target := workspace.WorktreePath(e.paths.WorktreesDir, repoInfo.RepoRoot, taskID)
+		release, err := e.reservePath(target, taskID)
+		if err != nil {
+			return protocol.SpawnResponse{}, err
+		}
+		defer release()
+		wt, werr := workspace.CreateWorktree(ctx, repoInfo.RepoRoot, e.paths.WorktreesDir, taskID, req.BaseRef, req.SetupCmd, e.verifyRollback)
 		if werr != nil {
 			return protocol.SpawnResponse{}, &protocol.ErrorBody{
 				Code:    "worktree_create_failed",
@@ -616,22 +649,17 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 		branchName = wt.BranchName
 		baseCommit = wt.BaseCommit
 		warnings = append(warnings, wt.Warnings...)
-		rollback = func(lifecycleLocked bool) {
-			if !lifecycleLocked {
-				e.lifecycle.Lock()
-				defer e.lifecycle.Unlock()
-			}
-			cleanupCtx := context.Background()
-			if active, err := e.findRunningTaskInPath(cleanupCtx, taskID, wt.WorktreePath); err != nil {
-				fmt.Fprintf(os.Stderr, "skipping rollback of %s: cannot verify running tasks: %v\n", wt.WorktreePath, err)
-			} else if active != nil {
-				fmt.Fprintf(os.Stderr, "skipping rollback of %s: in use by running task %s\n", wt.WorktreePath, active.ID)
-			} else if err := wt.Rollback(cleanupCtx); err != nil {
+		rollback = func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := e.verifyRollback(cleanup, wt.WorktreePath); err != nil {
+				fmt.Fprintf(os.Stderr, "preserved %s: %v\n", wt.WorktreePath, err)
+			} else if err := wt.Rollback(cleanup); err != nil {
 				fmt.Fprintf(os.Stderr, "rollback worktree %s: %v\n", wt.WorktreePath, err)
 			}
 		}
 		if ctx.Err() != nil {
-			rollback(false)
+			rollback()
 			return protocol.SpawnResponse{}, ctx.Err()
 		}
 	} else if repoInfo.IsGit {
@@ -643,7 +671,7 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 
 	launchSpec, err := e.prepareLaunchSpec(ctx, drv, worktreePath, sandbox, "", disp.ResolvedServiceTier)
 	if err != nil {
-		rollback(false)
+		rollback()
 		return protocol.SpawnResponse{}, err
 	}
 
@@ -666,18 +694,17 @@ func (e *Engine) Spawn(ctx context.Context, req protocol.SpawnRequest) (protocol
 	disp.Kind, disp.SeqNo, disp.Depth, disp.SandboxPolicy = protocol.DispatchInitial, 1, depth, sandbox
 	e.lifecycle.Lock()
 	resp, err := e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(briefBytes), initialNotice, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, false, req.AllowSharedEdit)
+	e.lifecycle.Unlock()
 	if err != nil {
-		rollback(true)
+		rollback()
 	}
 	if req.Reuse && isErrorCode(err, "task_name_exists") {
 		existing, ferr := e.store.FindOpenTaskByName(ctx, repoInfo.RepoRoot, name)
-		e.lifecycle.Unlock()
 		if ferr == nil {
 			return e.reuseTask(ctx, existing, req, cwd)
 		}
 		return protocol.SpawnResponse{}, err
 	}
-	e.lifecycle.Unlock()
 	return resp, err
 }
 
@@ -888,6 +915,9 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	defer e.lifecycle.Unlock()
 
 	task, err = e.store.GetTask(ctx, task.ID)
+	if err == nil && e.reservedLocked(task.WorktreePath, "") {
+		return protocol.SpawnResponse{}, workspaceBusyError(task.WorktreePath, nil)
+	}
 	if err != nil {
 		return protocol.SpawnResponse{}, notFoundErr("task", task.ID)
 	}
@@ -1058,6 +1088,16 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 }
 
 func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec int, idleSec *int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
+	creator := ""
+	if disp.Kind == protocol.DispatchInitial {
+		creator = task.ID
+	}
+	if e.reservedLocked(task.WorktreePath, creator) {
+		return protocol.SpawnResponse{}, workspaceBusyError(task.WorktreePath, nil)
+	}
+	if err := checkTaskWorkspace(task.WorktreePath); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
 	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
 	if err != nil {
@@ -1193,8 +1233,12 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			IdleTimeout:        idleTimeout,
 			IdleWarnAfter:      idleWarnAfter,
 			DisableIdleTimeout: disableIdleTimeout,
+			CleanupGroup:       e.cleanupGroup,
 			OnStarted: func(pid, pgid int) {
-				ap.pgid = pgid
+				ap.pid, ap.pgid = pid, pgid
+				if e.beforePersist != nil {
+					e.beforePersist()
+				}
 				if err := e.store.UpdateDispatchProcess(context.Background(), disp.ID, pid, pgid); err != nil {
 					fmt.Fprintf(os.Stderr, "%s [engine] warning: update_dispatch_process dispatch=%s pid=%d pgid=%d error=%q\n",
 						time.Now().UTC().Format(time.RFC3339), disp.ID, pid, pgid, err)
@@ -1225,6 +1269,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			},
 		})
 
+		ap.exitPending = res.HasStarted && !res.ProcessExitConfirmed
 		close(ap.done)
 		if runCtx.Err() != nil {
 			return
@@ -1357,7 +1402,8 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		if res.HasExitCode {
 			exitCodePtr = &res.ExitCode
 		}
-		_, err := e.store.SettleDispatch(
+		confirmed := !ap.exitPending
+		_, err := e.store.SettleDispatchWithExit(
 			context.Background(),
 			disp.ID,
 			res.ExecStatus,
@@ -1366,8 +1412,12 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			res.ErrorMessage,
 			snap.HeadSHA,
 			snap.DirtyHash,
-			ap.lastActivityAt.Load(),
+			ap.lastActivityAt.Load(), confirmed,
 		)
+		if !confirmed {
+			disp.PID, disp.PGID = ap.pid, ap.pgid
+			e.watchOrphanDispatch(e.lifetimeCtx(), disp)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "settle dispatch %s: %v\n", disp.ID, err)
 		}
@@ -1394,13 +1444,16 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 		return protocol.StopResponse{}, err
 	}
 	if !stopped {
-		confirmed := supervisor.ProcessGone(d.PID, d.PGID)
+		e.mu.Lock()
+		_, watching := e.orphans[d.ID]
+		e.mu.Unlock()
+		confirmed := ap == nil && !watching && supervisor.ProcessGone(d.PID, d.PGID)
 		if confirmed {
 			if rerr := e.releaseTaskDispatch(d.TaskID, d.ID); rerr != nil {
 				return protocol.StopResponse{}, rerr
 			}
 		} else {
-			e.watchOrphanDispatch(e.lifetimeCtx(), d)
+			e.watchProcess(e.lifetimeCtx(), d, ap)
 		}
 		return protocol.StopResponse{DispatchID: d.ID, TaskID: d.TaskID, ExecStatus: d.ExecStatus, Confirmed: confirmed}, nil
 	}
@@ -1412,7 +1465,7 @@ func (e *Engine) stopLocked(ctx context.Context, dispatchID, reason string) (pro
 			return protocol.StopResponse{}, rerr
 		}
 	} else {
-		e.watchOrphanDispatch(e.lifetimeCtx(), d)
+		e.watchProcess(e.lifetimeCtx(), d, ap)
 	}
 	e.notifyWaiters(d.ID)
 	return protocol.StopResponse{
@@ -1437,6 +1490,9 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 			NextSteps: []string{fmt.Sprintf("Stop or wait for %s before closing.", task.ActiveDispatchID)},
 		}
 	}
+	if e.reservedLocked(task.WorktreePath, "") {
+		return protocol.CloseResponse{}, workspaceBusyError(task.WorktreePath, nil)
+	}
 	removed := false
 	note := ""
 	if req.CleanupWorktree && task.Placement == protocol.PlacementNewWorktree {
@@ -1449,8 +1505,8 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 				NextSteps: []string{fmt.Sprintf("Wait for or stop %s before cleaning up %s.", active.ActiveDispatchID, task.ID)},
 			}
 		}
-		safe, reason := workspace.CanSafeRemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, task.BaseCommit)
-		if !safe && reason != "uncommitted_changes" && !strings.HasPrefix(reason, "unmerged_commits(") {
+		plan, safe, reason := workspace.PlanRemoval(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, task.BaseCommit, req.DiscardChanges)
+		if !safe && reason != "uncommitted_changes" && !strings.HasPrefix(reason, "ignored_") && !strings.HasPrefix(reason, "unmerged_commits(") {
 			return protocol.CloseResponse{}, &protocol.ErrorBody{
 				Code:      "worktree_cleanup_blocked",
 				Message:   fmt.Sprintf("Refusing to remove worktree %s: %s.", task.WorktreePath, reason),
@@ -1464,7 +1520,10 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 				NextSteps: []string{"Merge or inspect changes with `forkeep diff --task " + task.ID + "`, or pass --discard-changes to force removal."},
 			}
 		}
-		if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, req.DiscardChanges); err != nil {
+		if err := plan.Remove(ctx, req.DiscardChanges); err != nil {
+			if errors.Is(err, workspace.ErrBranchDeleteFailed) {
+				return protocol.CloseResponse{}, &protocol.ErrorBody{Code: "partial_cleanup", Message: err.Error()}
+			}
 			return protocol.CloseResponse{}, &protocol.ErrorBody{Code: "worktree_remove_failed", Message: err.Error()}
 		}
 		removed = true
@@ -1492,7 +1551,7 @@ func terminateDispatch(ap *activeProcess, pid, pgid int) bool {
 		ap.cancel()
 		select {
 		case <-ap.done:
-			return supervisor.ProcessGone(pid, ap.pgid)
+			return !ap.exitPending && supervisor.ProcessGone(cmp.Or(ap.pid, pid), ap.pgid)
 		case <-time.After(6 * time.Second):
 			return false
 		}

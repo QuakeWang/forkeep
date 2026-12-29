@@ -725,3 +725,86 @@ exec %q "$@"
 		t.Fatalf("expected unmodified complete snapshot to report no delta, got %q", notice)
 	}
 }
+
+func TestRemovalPlanRevalidation(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	wt := mustWorktree(t, repo, t.TempDir(), "parent")
+	plan, ok, why := PlanRemoval(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit, false)
+	if !ok {
+		t.Fatal(why)
+	}
+	mustGit(t, wt.WorktreePath, "commit", "--allow-empty", "-m", "moved")
+	if err := plan.Remove(ctx, true); err == nil {
+		t.Fatal("removed changed HEAD")
+	}
+	nested := filepath.Join(wt.WorktreePath, "nested")
+	mustGit(t, repo, "worktree", "add", "--detach", nested, "HEAD")
+	if err := RemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, true); err == nil || !strings.Contains(err.Error(), "nested_worktree") {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nested); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSetupEnvironmentAndDiagnosticTail(t *testing.T) {
+	repo, base := initTempGitRepo(t), t.TempDir()
+	for _, key := range []string{"SOURCE_ROOT", "WORKTREE_PATH", "TASK_ID", "BASE_COMMIT"} {
+		t.Setenv("FORKEEP_"+key, "wrong")
+	}
+	t.Setenv("SOURCE", repo)
+	_, err := CreateWorktree(context.Background(), repo, base, "envtest", "", `
+ test "$FORKEEP_SOURCE_ROOT" -ef "$SOURCE" &&
+ test "$FORKEEP_WORKTREE_PATH" -ef . &&
+ test "$FORKEEP_TASK_ID" = envtest &&
+ test "$FORKEEP_BASE_COMMIT" = "$(git rev-parse HEAD)" || exit 2
+ yes noisy | head -c 2000000
+ echo tail-marker >&2
+ exit 7`)
+	if err == nil || !strings.Contains(err.Error(), "tail-marker") || len(err.Error()) > 650 {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestInspectRepoDistinguishesUnborn(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	empty := t.TempDir()
+	mustGit(t, empty, "init")
+	if info, err := InspectRepo(ctx, empty); err != nil || !info.IsGit || info.HeadSHA != "" {
+		t.Fatalf("%+v %v", info, err)
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nif [ \"$2\" = --verify ];then exit 2;fi\nexec \""+real+"\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if _, err := InspectRepo(ctx, repo); err == nil {
+		t.Fatal("masked HEAD failure")
+	}
+}
+
+func TestIgnoredLocalPatterns(t *testing.T) {
+	repo := initTempGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".env*\nnode_modules/\ntarget/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"node_modules/a", "pkg/target/b", "pkg"} {
+		path := filepath.Join(repo, dir)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, ".env"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		why := ignoredLocalFiles(context.Background(), repo)
+		if dir == "pkg" && !strings.Contains(why, "pkg/.env") || dir != "pkg" && why != "" {
+			t.Fatalf("%s: %s", dir, why)
+		}
+	}
+}

@@ -279,6 +279,9 @@ func (e *Engine) closeBulkCandidates(ctx context.Context, req protocol.CloseBulk
 	items := make([]protocol.CloseBulkItem, 0, len(currentDormant))
 	var toClose []store.DormantCloseTarget
 	collect := func(cur store.DormantTask) {
+		if e.reservedLocked(cur.Task.WorktreePath, "") {
+			return
+		}
 		item := closeBulkItem(cur.Task)
 		item.Action, item.Reason = "would_close", reason
 		toClose = append(toClose, store.DormantCloseTarget{
@@ -624,4 +627,39 @@ func newID(prefix string) string {
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])
 	return fmt.Sprintf("%s_%x", prefix, buf)
+}
+
+// Reservations bridge slow filesystem operations without holding lifecycle.
+// Only the initial dispatch creating a worktree may admit itself.
+func (e *Engine) reservedLocked(path, creator string) bool {
+	for reserved, owner := range e.reservations {
+		if (creator == "" || creator != owner) && workspace.PathsOverlap(path, reserved) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) reservePath(path, creator string) (func(), error) {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if e.reservedLocked(path, "") {
+		return nil, workspaceBusyError(path, nil)
+	}
+	if e.reservations == nil {
+		e.reservations = make(map[string]string)
+	}
+	e.reservations[path] = creator
+	return func() { e.lifecycle.Lock(); delete(e.reservations, path); e.lifecycle.Unlock() }, nil
+}
+
+func (e *Engine) verifyRollback(ctx context.Context, path string) error {
+	active, err := e.findRunningTask(ctx, "", func(t protocol.Task) bool { return workspace.PathsOverlap(t.WorktreePath, path) })
+	if err != nil {
+		return err
+	}
+	if active != nil {
+		return fmt.Errorf("in use by task %s", active.ID)
+	}
+	return nil
 }

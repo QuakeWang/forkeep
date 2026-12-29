@@ -783,48 +783,37 @@ func TestLaunchPreparationRollbackAndInterruptSafety(t *testing.T) {
 	}
 }
 
-func TestSpawnRollbackPreservesActiveWorktree(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		code       string
-		prepareErr error
-	}{{"launch_prepare_failed", os.ErrInvalid}, {"workspace_busy", nil}} {
-		t.Run(tc.code, func(t *testing.T) {
-			drv := &preparingDriver{fakeDriver: fakeDriver{id: "creator"}}
-			writer := fakeDriver{id: "writer", script: `cat >/dev/null; echo keep > work.txt; echo '{"type":"session","id":"active"}'; exec sleep 30`}
-			eng, repo, brief := setupEngineTest(t, drv, writer)
-			var file string
-			drv.prepare = func(spec driver.LaunchSpec) error {
-				sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: writer.ID(), Mode: protocol.ModeEdit,
-					Worktree: protocol.PlacementCurrent, Cwd: spec.WorkDir, SpecFile: brief})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _, _ = eng.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID}) })
-				waitBound(t, eng, sp.TaskID)
-				file = filepath.Join(spec.WorkDir, "work.txt")
-				return tc.prepareErr
-			}
-			_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Mode: protocol.ModeEdit, Cwd: repo, SpecFile: brief})
-			if !isErrorCode(err, tc.code) {
-				t.Fatalf("creator: %v", err)
-			}
-			if data, err := os.ReadFile(file); err != nil || string(data) != "keep\n" {
-				t.Fatalf("active writer's file: %q, %v", data, err)
-			}
-		})
+func TestReservationThroughLaunchPreparation(t *testing.T) {
+	drv := &preparingDriver{fakeDriver: fakeDriver{id: "creator"}}
+	eng, repo, brief := setupEngineTest(t, drv, fakeDriver{id: "writer"})
+	var path string
+	drv.prepare = func(spec driver.LaunchSpec) error {
+		path = spec.WorkDir
+		_, err := eng.Spawn(context.Background(), protocol.SpawnRequest{Agent: "writer", Cwd: path, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent})
+		if !isErrorCode(err, "workspace_busy") {
+			t.Fatalf("writer: %v", err)
+		}
+		return os.ErrInvalid
+	}
+	_, err := eng.Spawn(context.Background(), protocol.SpawnRequest{Agent: "creator", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit})
+	if !isErrorCode(err, "launch_prepare_failed") {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); path == "" || !os.IsNotExist(err) {
+		t.Fatalf("rollback: %s %v", path, err)
 	}
 }
 
 func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	ready := make(chan struct{})
+	proceed := make(chan struct{})
 	done := make(chan error, 1)
 	var worktree string
 	drv := preparingDriver{fakeDriver: fakeDriver{id: "fake"}, built: make(chan driver.LaunchSpec, 1)}
 	drv.prepare = func(spec driver.LaunchSpec) error {
 		worktree = spec.WorkDir
 		// Spawn reads the agent ID when assembling the task after the first directory check.
-		drv.idHook = sync.OnceFunc(func() { close(ready) })
+		drv.idHook = sync.OnceFunc(func() { close(ready); <-proceed })
 		return nil
 	}
 	eng, repo, brief := setupEngineTest(t, &drv)
@@ -832,18 +821,17 @@ func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	eng.cfg.WritableDirs = []string{cache}
 	req := protocol.SpawnRequest{Agent: drv.ID(), Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit,
 		Worktree: protocol.PlacementNewWorktree, SetupCmd: "git switch --detach"}
-	eng.lifecycle.Lock()
 	go func() {
 		_, err := eng.Spawn(context.Background(), req)
 		done <- err
 	}()
 	select {
 	case <-ready:
+		eng.lifecycle.Lock()
+		close(proceed)
 	case err := <-done:
-		eng.lifecycle.Unlock()
 		t.Fatalf("spawn returned before admission: %v", err)
 	case <-time.After(10 * time.Second):
-		eng.lifecycle.Unlock()
 		t.Fatal("timed out waiting for launch preparation")
 	}
 	err := os.Remove(cache)
@@ -2969,5 +2957,269 @@ func TestModelsQueryCatalogUnavailable(t *testing.T) {
 	_, err := eng.Models(context.Background(), protocol.ModelsRequest{Agent: "codex", Query: "gpt-5"})
 	if !isErrorCode(err, "model_catalog_unavailable") {
 		t.Fatalf("expected model_catalog_unavailable, got %v", err)
+	}
+}
+
+func awaitCondition(t *testing.T, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPendingExitLease(t *testing.T) {
+	ctx := context.Background()
+	e, repo, brief := setupEngineTest(t, fakeDriver{id: "quick", script: `cat >/dev/null; echo '{"type":"msg","text":"ok\nOUTCOME: done"}'`})
+	e.cleanupGroup = func(int) bool { return false }
+	gone := make(chan struct{})
+	e.processGone = func(pid, group int) bool {
+		select {
+		case <-gone:
+			return pid > 0 && group > 0
+		default:
+			return false
+		}
+	}
+	req := protocol.SpawnRequest{Agent: "quick", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent}
+	sp, err := e.Spawn(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := e.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+	if err != nil || len(w.Dispatches) != 1 || !w.Dispatches[0].CleanupPending || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].Report == nil || !strings.Contains(strings.Join(w.NextSteps, " "), "pending") {
+		t.Fatalf("%+v %v", w, err)
+	}
+	ps, err := e.PS(ctx, "", true, false, 10)
+	if err != nil || len(ps.Tasks) != 1 || !ps.Tasks[0].CleanupPending {
+		t.Fatalf("%+v %v", ps, err)
+	}
+	if _, err := e.Spawn(ctx, req); !isErrorCode(err, "workspace_busy") {
+		t.Fatalf("overlap: %v", err)
+	}
+	req.AllowSharedEdit = true
+	if _, err := e.Spawn(ctx, req); !isErrorCode(err, "workspace_busy") {
+		t.Fatalf("shared overlap: %v", err)
+	}
+	close(gone)
+	awaitCondition(t, func() bool {
+		task, _ := e.store.GetTask(ctx, sp.TaskID)
+		return task.Status == protocol.TaskDormant && task.ActiveDispatchID == ""
+	})
+}
+
+func TestStopBeforeProcessPersistence(t *testing.T) {
+	ctx := context.Background()
+	e, repo, brief := setupEngineTest(t, fakeDriver{id: "slow", script: "exec sleep 30"})
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.beforePersist = func() { close(entered); <-release }
+	e.cleanupGroup = func(int) bool { return false }
+	seen := make(chan [2]int, 1)
+	e.processGone = func(pid, pgid int) bool { seen <- [2]int{pid, pgid}; return true }
+	sp, err := e.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("start timeout")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := e.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID}); done <- err }()
+	awaitCondition(t, func() bool {
+		d, _ := e.store.GetDispatch(ctx, sp.DispatchID)
+		return d.ExecStatus == protocol.ExecStopped && d.PID == 0
+	})
+	task, _ := e.store.GetTask(ctx, sp.TaskID)
+	if task.ActiveDispatchID != sp.DispatchID {
+		t.Error("early release")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	d, err := e.store.GetDispatch(ctx, sp.DispatchID)
+	if err != nil || d.PID <= 0 || d.PGID <= 0 || !supervisor.ProcessGone(d.PID, d.PGID) {
+		t.Fatalf("%+v %v", d, err)
+	}
+	select {
+	case ids := <-seen:
+		if ids != [2]int{d.PID, d.PGID} {
+			t.Fatalf("watcher checked %v", ids)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing orphan check")
+	}
+	awaitCondition(t, func() bool { task, _ := e.store.GetTask(ctx, sp.TaskID); return task.Status == protocol.TaskDormant })
+}
+
+func TestSetupReservationAndRollback(t *testing.T) {
+	ctx := context.Background()
+	e, repo, brief := setupEngineTest(t, fakeDriver{id: "fake"})
+	gate := filepath.Join(t.TempDir(), "gate")
+	t.Setenv("GATE", gate)
+	done := make(chan error, 1)
+	req := protocol.SpawnRequest{Agent: "fake", Cwd: repo, SpecFile: brief, Mode: protocol.ModeEdit, SetupCmd: `ln -s "$PWD" "$GATE"; while [ ! -f "$GATE.go" ];do sleep .02; done; exit 1`}
+	go func() { _, err := e.Spawn(ctx, req); done <- err }()
+	awaitCondition(t, func() bool { _, err := os.Readlink(gate); return err == nil })
+	path, _ := os.Readlink(gate)
+	for _, dir := range []string{gate, path} {
+		for _, mode := range []protocol.TaskMode{protocol.ModeReadonly, protocol.ModeEdit} {
+			other := protocol.SpawnRequest{Agent: "fake", Cwd: dir, SpecFile: brief, Mode: mode, Worktree: protocol.PlacementCurrent}
+			if _, err := e.Spawn(ctx, other); !isErrorCode(err, "workspace_busy") {
+				t.Errorf("%s %s: %v", mode, dir, err)
+			}
+			other.BaseRef = "HEAD"
+			if _, err := e.Spawn(ctx, other); !isErrorCode(err, "invalid_argument") {
+				t.Errorf("base ref: %v", err)
+			}
+		}
+	}
+	// Simulate an existing owner discovered during rollback.
+	if err := e.store.CreateTaskAndDispatch(ctx, protocol.Task{ID: "owner", Status: protocol.TaskRunning, ActiveDispatchID: "live", WorktreePath: path}, protocol.Dispatch{ID: "live", TaskID: "owner", ExecStatus: protocol.ExecRunning}, false); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(path, "keep")
+	if err := os.WriteFile(file, []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gate+".go", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("setup: %v", err)
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "mine" {
+		t.Fatalf("lost file: %v", err)
+	}
+}
+
+func gitFixture(t *testing.T, script string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("REAL_GIT", real)
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+script+"\nexec \"$REAL_GIT\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+func TestGCConcurrentStopAndTTL(t *testing.T) {
+	ctx := context.Background()
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	e.registry = driver.NewRegistry(fakeDriver{id: "slow", script: `cat >/dev/null; echo '{"type":"session","id":"running"}'; exec sleep 30`})
+	brief := filepath.Join(t.TempDir(), "brief")
+	if err := os.WriteFile(brief, []byte("check"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(t.TempDir(), "gate")
+	t.Setenv("GATE", gate)
+	t.Setenv("BLOCK_DIR", task.WorktreePath)
+	gitFixture(t, `if [ "$PWD" = "$BLOCK_DIR" ] && [ "$1" = status ];then touch "$GATE";while [ ! -f "$GATE.go" ];do sleep .02;done;fi`)
+	sp, err := e.Spawn(ctx, protocol.SpawnRequest{Agent: "slow", Cwd: initTestRepo(t), SpecFile: brief, Mode: protocol.ModeReadonly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitBound(t, e, sp.TaskID)
+	done := make(chan protocol.GCResponse, 1)
+	go func() { res, _ := e.GC(ctx, protocol.GCRequest{}); done <- res }()
+	awaitCondition(t, func() bool { _, err := os.Stat(gate); return err == nil })
+	stopped := make(chan error, 1)
+	go func() { _, err := e.Stop(ctx, protocol.StopRequest{DispatchID: sp.DispatchID}); stopped <- err }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("GC blocked stop")
+	}
+	seedDormantTask(t, e, protocol.Task{ID: "recent", WorktreePath: task.WorktreePath, Placement: protocol.PlacementCurrent, UpdatedAt: time.Now().Unix()})
+	if err := os.WriteFile(gate+".go", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-done; len(res.Items) != 1 || res.Items[0].Action != "retained_active" {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestGCBranchTipChanged(t *testing.T) {
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	cmd := exec.Command("git", "-C", task.RepoRoot, "commit", "--allow-empty", "-m", "next")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	gitFixture(t, `if [ "$1" = update-ref ] && [ "$3" = -d ];then "$REAL_GIT" update-ref "$4" HEAD || exit 2;fi`)
+	res, err := e.GC(context.Background(), protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "partial_cleanup" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if err := exec.Command("git", "-C", task.RepoRoot, "rev-parse", "--verify", task.BranchName).Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGCIgnoredLocal(t *testing.T) {
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	for path, data := range map[string]string{filepath.Join(task.RepoRoot, ".git/info/exclude"): ".env*\n", filepath.Join(task.WorktreePath, ".env.local"): "secret-value"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := e.GC(context.Background(), protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || !strings.Contains(res.Items[0].Reason, "ignored_local_files") || strings.Contains(res.Items[0].Reason, "secret-value") {
+		t.Fatalf("%+v %v", res, err)
+	}
+	req := protocol.CloseRequest{TaskID: task.ID, CleanupWorktree: true}
+	if _, err := e.CloseTask(context.Background(), req); err == nil {
+		t.Fatal("removed ignored file")
+	}
+	req.DiscardChanges = true
+	if _, err := e.CloseTask(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGCIgnoredFilesUnverifiable(t *testing.T) {
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	if err := os.WriteFile(filepath.Join(task.RepoRoot, ".git/info/exclude"), []byte(".env\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(task.WorktreePath, ".env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, `if [ "$1" = ls-files ]; then exit 2; fi`)
+	res, err := e.GC(context.Background(), protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Reason != "ignored_files_unverifiable" || res.Items[0].Action != "retained_dirty" {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestGCReplacementDuringLookup(t *testing.T) {
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	t.Setenv("WT", task.WorktreePath)
+	t.Setenv("FIRST", filepath.Join(t.TempDir(), "first"))
+	gitFixture(t, `if [ "$1 $2" = "worktree list" ];then
+ if [ -f "$FIRST" ]; then
+ "$REAL_GIT" "$@" || exit 1
+ mv "$WT" "$WT.old" && mkdir "$WT" && cp "$WT.old/.git" "$WT/.git" && touch "$WT/keep"
+ exit $?
+ fi
+ touch "$FIRST"
+ fi`)
+	res, err := e.GC(context.Background(), protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || !strings.Contains(res.Items[0].Reason, "replaced") {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(task.WorktreePath, "keep")); err != nil {
+		t.Fatal(err)
 	}
 }
