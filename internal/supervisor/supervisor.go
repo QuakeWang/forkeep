@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,9 +45,13 @@ type RunParams struct {
 	IdleWarnAfter      time.Duration
 	DisableIdleTimeout bool
 	TeardownGrace      time.Duration
+	PipeGraceTimeout   time.Duration
+	PipeDrainTimeout   time.Duration
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
+	OnStderrLine       func(total int)
+	OnStallWarning     func(total int)
 
 	// LogWriter receives supervisor lifecycle logs, including the exit summary, and defaults to os.Stderr.
 	// Callers sharing a writer across concurrent Run calls must ensure it is safe for concurrent use.
@@ -57,10 +62,21 @@ type RunResult struct {
 	ExecStatus             protocol.ExecStatus
 	ExitCode               int
 	HasExitCode            bool
+	ExitSignal             string
+	HasStarted             bool
 	LastMessage            string
+	PartialMessage         string
+	HasFinalAnswer         bool
+	TurnCompleted          bool
 	ErrorMessage           string
 	Usage                  *protocol.TokenUsage
+	ToolEditedFiles        []string
 	SkippedOversizedStdout bool
+	AwakeDurationSec       int64
+	StderrLines            int
+	StallWarningCount      int
+	OutputIncomplete       bool
+	StdinTruncated         bool
 }
 
 // BuildWorkerPrompt wraps the user brief with a compact, unambiguous preamble so workers know their identity and report contract.
@@ -103,16 +119,41 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	if logW == nil {
 		logW = os.Stderr
 	}
+	var logMu sync.Mutex
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		_, _ = fmt.Fprintf(logW, format, args...)
+	}
+	var artifactWarnMu sync.Mutex
+	warnedArtifacts := make(map[string]struct{})
+	warnArtifactWrite := func(name string, err error) {
+		if err == nil {
+			return
+		}
+		artifactWarnMu.Lock()
+		_, seen := warnedArtifacts[name]
+		if !seen {
+			warnedArtifacts[name] = struct{}{}
+		}
+		artifactWarnMu.Unlock()
+		if !seen {
+			logf("%s [supervisor] warning: artifact_write_failed dispatch=%s file=%s error=%q\n",
+				time.Now().UTC().Format(time.RFC3339), p.DispatchID, name, err)
+		}
+	}
+
 	agentID := p.Driver.ID()
-	var stderrLineCount int
+	var stderrLineCount atomic.Int64
+	var stallWarningCount atomic.Int64
 	logExit := func() {
 		exitCode := "none"
 		if result.HasExitCode {
 			exitCode = strconv.Itoa(result.ExitCode)
 		}
 		exitedAt := time.Now()
-		fmt.Fprintf(logW, "%s [supervisor] exit dispatch=%s agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d\n",
-			exitedAt.UTC().Format(time.RFC3339), p.DispatchID, agentID, result.ExecStatus, exitCode, max(0, exitedAt.Sub(startedAt).Milliseconds()), stderrLineCount)
+		logf("%s [supervisor] exit dispatch=%s agent=%s status=%s exit_code=%s duration_ms=%d stderr_lines=%d\n",
+			exitedAt.UTC().Format(time.RFC3339), p.DispatchID, agentID, result.ExecStatus, exitCode, max(0, exitedAt.Sub(startedAt).Milliseconds()), stderrLineCount.Load())
 	}
 	defer logExit()
 
@@ -128,63 +169,105 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("binary %q not found: %v", cmdSpec.Binary, err)}
 	}
 
-	_ = os.WriteFile(filepath.Join(p.ArtifactDir, "prompt.txt"), []byte(p.LaunchSpec.Prompt), 0o600)
+	if err := os.WriteFile(filepath.Join(p.ArtifactDir, "prompt.txt"), []byte(p.LaunchSpec.Prompt), 0o600); err != nil {
+		warnArtifactWrite("prompt.txt", err)
+	}
 
 	cmd := exec.Command(binPath, cmdSpec.Args...)
 	cmd.Dir = p.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = buildWorkerEnv(p, cmdSpec)
 
-	var stdinPipe io.WriteCloser
+	const stdinPrefillBytes = 4096
+	var stdinR, stdinW *os.File
+	var prefillTruncated bool
+	var prefillErr error
 	if cmdSpec.Stdin != "" {
-		stdinPipe, err = cmd.StdinPipe()
+		stdinR, stdinW, err = os.Pipe()
 		if err != nil {
 			return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
+		}
+		cmd.Stdin = stdinR
+		if len(cmdSpec.Stdin) <= stdinPrefillBytes {
+			// Prefill small prompts within POSIX PIPE_BUF before starting the child so a fast-exiting
+			// process cannot race ahead of an async writer goroutine and trigger spurious EPIPE.
+			n, werr := io.WriteString(stdinW, cmdSpec.Stdin)
+			cerr := stdinW.Close()
+			if werr == nil && cerr != nil {
+				werr = cerr
+			}
+			stdinW = nil
+			if werr != nil || n < len(cmdSpec.Stdin) {
+				prefillTruncated = true
+				prefillErr = werr
+				if prefillErr == nil {
+					prefillErr = fmt.Errorf("short stdin write (%d/%d bytes)", n, len(cmdSpec.Stdin))
+				}
+			}
+		}
+	}
+	closeStdinPipes := func() {
+		if stdinR != nil {
+			_ = stdinR.Close()
+		}
+		if stdinW != nil {
+			_ = stdinW.Close()
 		}
 	}
 	// Use explicit OS pipes so cmd.Wait() can return as soon as the worker leader exits
 	// without closing read ends prematurely or deadlocking on stray children inheriting stdio.
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
+		closeStdinPipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer stdoutR.Close()
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		closeStdinPipes()
 		_ = stdoutW.Close()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer stderrR.Close()
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
-	closeWritePipes := func() {
+	closeChildPipes := func() {
 		_ = stdoutW.Close()
 		_ = stderrW.Close()
+		if stdinR != nil {
+			_ = stdinR.Close()
+		}
+	}
+	closeAllPreStartPipes := func() {
+		closeChildPipes()
+		if stdinW != nil {
+			_ = stdinW.Close()
+		}
 	}
 
 	rawStdoutFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		closeWritePipes()
+		closeAllPreStartPipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer rawStdoutFile.Close()
 
 	rawStderrFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "raw.stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		closeWritePipes()
+		closeAllPreStartPipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer rawStderrFile.Close()
 
 	eventsFile, err := os.OpenFile(filepath.Join(p.ArtifactDir, "events.ndjson"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		closeWritePipes()
+		closeAllPreStartPipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: err.Error()}
 	}
 	defer eventsFile.Close()
 
 	if ctx.Err() != nil {
-		closeWritePipes()
+		closeAllPreStartPipes()
 		return RunResult{ExecStatus: protocol.ExecStopped, ErrorMessage: "stopped"}
 	}
 	disableMCP := p.LaunchSpec.MCPPolicy != nil
@@ -201,13 +284,13 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	} else if idle <= 0 {
 		idle = 5 * time.Minute
 	}
-	fmt.Fprintf(logW, "%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d wall_timeout_sec=%d idle_timeout_sec=%d\n",
+	logf("%s [supervisor] launch dispatch=%s agent=%s binary=%s sandbox=%s writable_dirs=%d disable_mcp=%t disabled_mcp_count=%d wall_timeout_sec=%d idle_timeout_sec=%d\n",
 		time.Now().UTC().Format(time.RFC3339), p.DispatchID, agentID, binPath, p.LaunchSpec.Sandbox, len(p.LaunchSpec.WritableDirs), disableMCP, disabledMCPCount, wall/time.Second, idle/time.Second)
 	if err := cmd.Start(); err != nil {
-		closeWritePipes()
+		closeAllPreStartPipes()
 		return RunResult{ExecStatus: protocol.ExecStartFailed, ErrorMessage: fmt.Sprintf("start %s: %v", binPath, err)}
 	}
-	closeWritePipes()
+	closeChildPipes()
 
 	pid := cmd.Process.Pid
 	pgid := pid
@@ -218,25 +301,53 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		p.OnStarted(pid, pgid)
 	}
 
-	if stdinPipe != nil {
+	type stdinWriteResult struct {
+		written int
+		total   int
+		err     error
+	}
+	var stdinDone chan stdinWriteResult
+	if stdinW != nil {
+		stdinDone = make(chan stdinWriteResult, 1)
 		go func() {
-			_, _ = io.WriteString(stdinPipe, cmdSpec.Stdin)
-			_ = stdinPipe.Close()
+			n, werr := io.WriteString(stdinW, cmdSpec.Stdin)
+			cerr := stdinW.Close()
+			if werr == nil && cerr != nil {
+				werr = cerr
+			}
+			stdinDone <- stdinWriteResult{written: n, total: len(cmdSpec.Stdin), err: werr}
 		}()
+	}
+
+	workRoot := ""
+	if p.WorkDir != "" {
+		if c, cerr := workspace.CanonicalPath(p.WorkDir); cerr == nil {
+			workRoot = c
+		} else if abs, aerr := filepath.Abs(p.WorkDir); aerr == nil {
+			workRoot = filepath.Clean(abs)
+		}
 	}
 
 	var (
 		seq                    int64
-		lastMsg                string
+		finalAnswerMsg         string
+		hasFinalAnswer         bool
+		untaggedMsg            string
+		hasUntaggedMsg         bool
+		partialMsg             string
 		lastErr                string
 		fallbackErr            string
 		terminalErr            bool
 		hardTerminalErr        bool
 		skippedOversizedStdout bool
-		oversizedAfterLastMsg  bool
+		oversizedAfterFinal    bool
+		oversizedAfterUntagged bool
+		oversizedAfterPartial  bool
 		boundSession           string
 		totalUsage             protocol.TokenUsage
 		hasUsage               bool
+		editedFilesSet         = make(map[string]struct{})
+		editedFiles            []string
 		lastActivityAwakeNs    atomic.Int64
 		activeToolCount        atomic.Int32
 		turnCompleted          atomic.Bool
@@ -272,13 +383,14 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		if ev.Timestamp == 0 {
 			ev.Timestamp = time.Now().Unix()
 		}
-		if ev.ProviderSessionID != "" && boundSession == "" {
+		isChild := ev.MessageScope == protocol.MessageScopeChild
+		if ev.ProviderSessionID != "" && boundSession == "" && !isChild {
 			boundSession = ev.ProviderSessionID
 			if p.OnSessionBound != nil {
 				p.OnSessionBound(boundSession)
 			}
 		}
-		if ev.Usage != nil {
+		if ev.Usage != nil && !isChild {
 			if cumulativeUsage {
 				totalUsage = *ev.Usage
 			} else {
@@ -291,7 +403,21 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		}
 		switch ev.Kind {
 		case protocol.EventToolCall:
-			if ev.ToolID == "" {
+			if !isChild {
+				// A substantive tool call after an untagged message demotes that earlier message
+				// from being treated as a confirmed final answer.
+				hasUntaggedMsg = false
+				untaggedMsg = ""
+				for _, rawPath := range ev.EditedPaths {
+					if norm := normalizeEditedPath(workRoot, rawPath); norm != "" {
+						if _, seen := editedFilesSet[norm]; !seen {
+							editedFilesSet[norm] = struct{}{}
+							editedFiles = append(editedFiles, norm)
+						}
+					}
+				}
+			}
+			if ev.ToolID == "" || isChild {
 				break
 			}
 			switch ev.ToolPhase {
@@ -305,16 +431,36 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				}
 			}
 		case protocol.EventMessage:
-			if strings.TrimSpace(ev.Text) != "" {
-				lastMsg = ev.Text
-				oversizedAfterLastMsg = false
-				if !hardTerminalErr {
-					terminalErr = false
-					lastErr = ""
-					fallbackErr = ""
+			if !isChild && strings.TrimSpace(ev.Text) != "" {
+				partialMsg = ev.Text
+				oversizedAfterPartial = false
+				switch ev.MessagePhase {
+				case protocol.MessagePhaseFinalAnswer:
+					finalAnswerMsg = ev.Text
+					hasFinalAnswer = true
+					oversizedAfterFinal = false
+					if !hardTerminalErr {
+						terminalErr = false
+						lastErr = ""
+						fallbackErr = ""
+					}
+				case protocol.MessagePhaseCommentary:
+					// Keep commentary separate from final answer candidates.
+				default:
+					untaggedMsg = ev.Text
+					hasUntaggedMsg = true
+					oversizedAfterUntagged = false
+					if !hardTerminalErr {
+						terminalErr = false
+						lastErr = ""
+						fallbackErr = ""
+					}
 				}
 			}
 		case protocol.EventError:
+			if isChild {
+				break
+			}
 			terminalErr = true
 			if ev.TerminalError {
 				hardTerminalErr = true
@@ -335,7 +481,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				}
 			}
 		}
-		if ev.TurnCompleted && !terminalErr {
+		if ev.TurnCompleted && !isChild && !terminalErr {
 			turnCompleted.Store(true)
 			turnDoneOnce.Do(func() { close(turnDoneCh) })
 		}
@@ -346,8 +492,10 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		var evBuf bytes.Buffer
 		evEnc := json.NewEncoder(&evBuf)
 		evEnc.SetEscapeHTML(false)
-		if err := evEnc.Encode(ev); err == nil {
-			_, _ = eventsFile.Write(evBuf.Bytes())
+		if err := evEnc.Encode(ev); err != nil {
+			warnArtifactWrite("events.ndjson", err)
+		} else if _, err := eventsFile.Write(evBuf.Bytes()); err != nil {
+			warnArtifactWrite("events.ndjson", err)
 		}
 		if p.OnEvent != nil {
 			p.OnEvent(ev)
@@ -399,7 +547,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 					return
 				case <-graceTimer.C:
 					teardownKilled.Store(true)
-					fmt.Fprintf(logW, "%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
+					logf("%s [supervisor] teardown_grace_exceeded dispatch=%s pgid=%d grace=%s\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, grace)
 					KillProcessGroup(pgid)
 					return
@@ -411,7 +559,7 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				timedOutKind = "wall"
 				awakeIdle, _ := idleAge()
 				ageSec := int64(awakeIdle / time.Second)
-				fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
+				logf("%s [supervisor] timeout dispatch=%s kind=wall pgid=%d turn_completed=false last_activity_age=%ds\n",
 					time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 				KillProcessGroup(pgid)
 				return
@@ -421,14 +569,18 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 				}
 				awakeIdle, curActivityNs := idleAge()
 				if p.IdleWarnAfter > 0 && p.IdleWarnAfter < idle && awakeIdle >= p.IdleWarnAfter && warnedAtAwakeNs != curActivityNs {
-					fmt.Fprintf(logW, "%s [supervisor] stall_warning dispatch=%s pgid=%d idle_age=%ds idle_timeout=%ds\n",
+					n := int(stallWarningCount.Add(1))
+					logf("%s [supervisor] stall_warning dispatch=%s pgid=%d idle_age=%ds idle_timeout=%ds\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, awakeIdle/time.Second, idle/time.Second)
+					if p.OnStallWarning != nil {
+						p.OnStallWarning(n)
+					}
 					warnedAtAwakeNs = curActivityNs
 				}
 				if awakeIdle >= idle {
 					timedOutKind = "idle"
 					ageSec := int64(awakeIdle / time.Second)
-					fmt.Fprintf(logW, "%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
+					logf("%s [supervisor] timeout dispatch=%s kind=idle pgid=%d turn_completed=false last_activity_age=%ds\n",
 						time.Now().UTC().Format(time.RFC3339), p.DispatchID, pgid, ageSec)
 					KillProcessGroup(pgid)
 					return
@@ -443,11 +595,15 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	go func() {
 		defer wg.Done()
 		streamLines(&activityReader{r: stdoutR, recordActivity: recordActivity}, 16*1024*1024, func(chunk []byte) {
-			_, _ = rawStdoutFile.Write(chunk)
+			if _, err := rawStdoutFile.Write(chunk); err != nil {
+				warnArtifactWrite("raw.stdout.log", err)
+			}
 		}, func(line []byte, oversized bool) {
 			if oversized {
 				skippedOversizedStdout = true
-				oversizedAfterLastMsg = true
+				oversizedAfterFinal = true
+				oversizedAfterUntagged = true
+				oversizedAfterPartial = true
 				return
 			}
 			if len(line) == 0 {
@@ -463,13 +619,18 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	go func() {
 		defer wg.Done()
 		streamLines(&activityReader{r: stderrR, recordActivity: recordActivity}, 1024*1024, func(chunk []byte) {
-			_, _ = rawStderrFile.Write(chunk)
+			if _, err := rawStderrFile.Write(chunk); err != nil {
+				warnArtifactWrite("raw.stderr.log", err)
+			}
 		}, func(line []byte, oversized bool) {
 			text := string(line)
 			if oversized {
 				text += " ... [truncated oversized stderr line]"
 			}
-			stderrLineCount++
+			n := int(stderrLineCount.Add(1))
+			if p.OnStderrLine != nil {
+				p.OnStderrLine(n)
+			}
 			stderrTail = append(stderrTail, text)
 			if len(stderrTail) > 10 {
 				stderrTail = stderrTail[len(stderrTail)-10:]
@@ -487,52 +648,119 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	close(doneCh)
 	<-watchdogDone
 	// Allow pipes to drain normally; if a stray child inherited stdio or outlived the leader, reap the PGID.
+	pipeGrace := p.PipeGraceTimeout
+	if pipeGrace <= 0 {
+		pipeGrace = 200 * time.Millisecond
+	}
+	pipeDrain := p.PipeDrainTimeout
+	if pipeDrain <= 0 {
+		pipeDrain = time.Second
+	}
+	var pipesForceClosed bool
 	select {
 	case <-pipesDone:
 		if !ProcessGroupGone(pgid) {
 			KillProcessGroup(pgid)
 		}
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(pipeGrace):
 		if !ProcessGroupGone(pgid) {
 			KillProcessGroup(pgid)
 		}
 		select {
 		case <-pipesDone:
-		case <-time.After(time.Second):
+		case <-time.After(pipeDrain):
+			pipesForceClosed = true
 			_ = stdoutR.Close()
 			_ = stderrR.Close()
 			<-pipesDone
 		}
 	}
 
-	finalMsg := strings.TrimSpace(lastMsg)
-	if oversizedAfterLastMsg {
-		// An oversized (>16 MiB) stdout line arrived after the last parsed message, so lastMsg may be stale.
-		finalMsg = ""
+	stdinTruncated := prefillTruncated
+	stdinErr := prefillErr
+	if stdinDone != nil {
+		select {
+		case sr := <-stdinDone:
+			if sr.err != nil || sr.written < sr.total {
+				stdinTruncated = true
+				stdinErr = sr.err
+				if stdinErr == nil {
+					stdinErr = fmt.Errorf("short stdin write (%d/%d bytes)", sr.written, sr.total)
+				}
+			}
+		case <-time.After(200 * time.Millisecond):
+			_ = stdinW.Close()
+			<-stdinDone
+			stdinTruncated = true
+			stdinErr = errors.New("stdin write did not finish after process exit")
+		}
 	}
+
+	var finalMsg string
+	var hasConfirmedFinal bool
+	switch {
+	case hasFinalAnswer && !oversizedAfterFinal:
+		finalMsg = strings.TrimSpace(finalAnswerMsg)
+		hasConfirmedFinal = finalMsg != ""
+	case hasUntaggedMsg && !oversizedAfterUntagged:
+		finalMsg = strings.TrimSpace(untaggedMsg)
+		hasConfirmedFinal = finalMsg != ""
+	}
+	var partialOut string
+	if !hasConfirmedFinal && !oversizedAfterPartial {
+		partialOut = strings.TrimSpace(partialMsg)
+	}
+
+	cleanCompletion := turnCompleted.Load() && hasConfirmedFinal && !terminalErr && !pipesForceClosed
+	stdinIncomplete := stdinTruncated && !cleanCompletion
+	outputIncomplete := pipesForceClosed || stdinIncomplete
+	awakeSec := max(int64(0), int64(awakeSince()/time.Second))
+	if len(editedFiles) > 1 {
+		sort.Strings(editedFiles)
+	}
+
 	result = RunResult{
 		ExecStatus:             protocol.ExecCompleted,
 		HasExitCode:            true,
+		HasStarted:             true,
 		LastMessage:            finalMsg,
+		PartialMessage:         partialOut,
+		HasFinalAnswer:         hasConfirmedFinal,
+		TurnCompleted:          turnCompleted.Load(),
 		ErrorMessage:           TruncateSummary(lastErr),
+		ToolEditedFiles:        editedFiles,
 		SkippedOversizedStdout: skippedOversizedStdout,
+		AwakeDurationSec:       awakeSec,
+		StderrLines:            int(stderrLineCount.Load()),
+		StallWarningCount:      int(stallWarningCount.Load()),
+		OutputIncomplete:       outputIncomplete,
+		StdinTruncated:         stdinIncomplete,
 	}
 	if hasUsage {
 		u := totalUsage
 		result.Usage = &u
 	}
-	if result.LastMessage != "" {
-		_ = os.WriteFile(filepath.Join(p.ArtifactDir, "final_message.md"), []byte(result.LastMessage), 0o600)
+	archiveMsg := finalMsg
+	if archiveMsg == "" {
+		archiveMsg = partialOut
+	}
+	if archiveMsg != "" {
+		if err := os.WriteFile(filepath.Join(p.ArtifactDir, "final_message.md"), []byte(archiveMsg), 0o600); err != nil {
+			warnArtifactWrite("final_message.md", err)
+		}
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		result.HasExitCode = errors.As(waitErr, &exitErr)
 		if result.HasExitCode {
 			result.ExitCode = exitErr.ExitCode()
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				result.ExitSignal = formatSignal(ws.Signal())
+			}
 		}
 	}
 	stderrJoined := strings.Join(stderrTail, "\n")
-	settledClean := turnCompleted.Load() && result.LastMessage != "" && !terminalErr
+	settledClean := cleanCompletion && !stdinIncomplete
 	switch {
 	case ctx.Err() != nil:
 		result.ExecStatus = protocol.ExecStopped
@@ -584,6 +812,9 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 	default:
 		if result.LastMessage == "" && result.ErrorMessage == "" && len(stderrTail) > 0 {
 			result.ErrorMessage = truncateStderr(stderrJoined)
+		}
+		if stdinIncomplete && result.ErrorMessage == "" && stdinErr != nil {
+			result.ErrorMessage = TruncateSummary(fmt.Sprintf("prompt stdin delivery incomplete: %v", stdinErr))
 		}
 	}
 	rawErr := strings.TrimSpace(lastErr)
@@ -788,9 +1019,65 @@ func truncateAtLimit(s, notice string, limit int) string {
 	return s[:cut] + notice
 }
 
-// ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
-func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
+func normalizeEditedPath(workRoot, raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		target := filepath.Clean(p)
+		if c, err := workspace.CanonicalPath(p); err == nil {
+			target = c
+		}
+		if workRoot != "" {
+			if rel, err := filepath.Rel(workRoot, target); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return filepath.ToSlash(rel)
+			}
+		}
+		return filepath.ToSlash(target)
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." {
+		return ""
+	}
+	return filepath.ToSlash(cleaned)
+}
+
+func formatSignal(sig syscall.Signal) string {
+	switch sig {
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	case syscall.SIGKILL:
+		return "SIGKILL"
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGQUIT:
+		return "SIGQUIT"
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	case syscall.SIGABRT:
+		return "SIGABRT"
+	case syscall.SIGSEGV:
+		return "SIGSEGV"
+	case syscall.SIGPIPE:
+		return "SIGPIPE"
+	case syscall.SIGBUS:
+		return "SIGBUS"
+	case syscall.SIGALRM:
+		return "SIGALRM"
+	default:
+		if name := sig.String(); name != "" {
+			return name
+		}
+		return fmt.Sprintf("SIG(%d)", int(sig))
+	}
+}
+
+// ParseWorkerFooterWithSource extracts optional trailing OUTCOME / QUESTION lines,
+// reports whether the outcome was explicitly specified or inferred, and returns the untruncated summary.
+func ParseWorkerFooterWithSource(msg string) (protocol.WorkOutcome, protocol.OutcomeSource, string, string) {
 	var outcome protocol.WorkOutcome
+	var source protocol.OutcomeSource
 	var question string
 	lines := strings.Split(strings.TrimSpace(msg), "\n")
 	end := len(lines)
@@ -803,6 +1090,7 @@ func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
 			case protocol.OutcomeDone, protocol.OutcomeFindingsReported, protocol.OutcomeNeedsClarification, protocol.OutcomeBlocked:
 				if outcome == "" {
 					outcome = protocol.WorkOutcome(val)
+					source = protocol.OutcomeSourceExplicit
 				}
 				continue
 			}
@@ -820,10 +1108,17 @@ func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
 	}
 	if outcome == "" {
 		outcome = protocol.OutcomeDone
+		source = protocol.OutcomeSourceInferred
 	}
 	summary := strings.TrimSpace(strings.Join(lines[:end], "\n"))
 	if summary == "" && question != "" {
 		summary = question
 	}
+	return outcome, source, question, summary
+}
+
+// ParseWorkerFooter extracts optional OUTCOME / QUESTION lines and returns the untruncated summary.
+func ParseWorkerFooter(msg string) (protocol.WorkOutcome, string, string) {
+	outcome, _, question, summary := ParseWorkerFooterWithSource(msg)
 	return outcome, question, summary
 }

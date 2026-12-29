@@ -177,6 +177,8 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventMessage,
+				MessagePhase:  protocol.MessagePhaseFinalAnswer,
+				MessageScope:  protocol.MessageScopeRoot,
 				Text:          respText,
 				TurnCompleted: true,
 				Raw:           append([]byte(nil), line...),
@@ -193,6 +195,7 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			events = append(events, protocol.NormalizedEvent{
 				Timestamp:     now,
 				Kind:          protocol.EventTurnCompleted,
+				MessageScope:  protocol.MessageScopeRoot,
 				TurnCompleted: true,
 			})
 		}
@@ -254,6 +257,12 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 			DisplayName:      label,
 			SupportedEfforts: inferAgyEfforts(id),
 		})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read %s models output: %w", d.BinaryName(), err)
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("%s models returned no models", d.BinaryName())
 	}
 	return models, nil
 }

@@ -128,11 +128,14 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			ev.Text = cmp.Or(strings.TrimSpace(raw.Result), strings.TrimSpace(detail), raw.Message, string(line))
 		case strings.TrimSpace(raw.Result) != "":
 			ev.Kind = protocol.EventMessage
+			ev.MessagePhase = protocol.MessagePhaseFinalAnswer
+			ev.MessageScope = protocol.MessageScopeRoot
 			ev.Text = raw.Result
 			ev.Raw = bytes.Clone(line)
 			ev.TurnCompleted = true
 		default:
 			ev.Kind = protocol.EventTurnCompleted
+			ev.MessageScope = protocol.MessageScopeRoot
 			ev.TurnCompleted = true
 		}
 		events = append(events, ev)

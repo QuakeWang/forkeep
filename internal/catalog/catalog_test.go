@@ -338,3 +338,89 @@ func TestCursorEffortWithoutDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func TestIncompleteProbePreservesCacheAndReturnsCatalogUnavailable(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Repeated cursor / truncated pagination on refresh must NOT overwrite previously cached complete catalog.
+	modeFile := filepath.Join(t.TempDir(), "mode")
+	bin := filepath.Join(t.TempDir(), "fake-codex")
+	script := "#!/bin/sh\n" +
+		`mode=$(cat "` + modeFile + `" 2>/dev/null || echo ok)` + "\n" +
+		`read -r init; echo '{"id":1,"result":{}}'` + "\n" +
+		`read -r ready; read -r req1` + "\n" +
+		`case "$mode" in` + "\n" +
+		`  ok)` + "\n" +
+		`    echo '{"id":2,"result":{"data":[{"id":"good-a"}],"nextCursor":"p2"}}'` + "\n" +
+		`    read -r req2` + "\n" +
+		`    echo '{"id":3,"result":{"data":[{"id":"good-b"}]}}'` + "\n" +
+		`    ;;` + "\n" +
+		`  repeat)` + "\n" +
+		`    echo '{"id":2,"result":{"data":[{"id":"partial-only"}],"nextCursor":"loop"}}'` + "\n" +
+		`    read -r req2` + "\n" +
+		`    echo '{"id":3,"result":{"data":[{"id":"partial-2"}],"nextCursor":"loop"}}'` + "\n" +
+		`    ;;` + "\n" +
+		`  scanerr)` + "\n" +
+		`    echo '{"id":2,"result":{"data":[{"id":"partial-only"}],"nextCursor":"p2"}}'` + "\n" +
+		`    read -r req2` + "\n" +
+		`    head -c 4500000 /dev/zero | tr '\0' 'x'; echo` + "\n" +
+		`    ;;` + "\n" +
+		`esac` + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
+	models, warnings, err := res.ListModels(ctx, "codex", false)
+	if err != nil || len(warnings) != 0 || len(models) != 2 {
+		t.Fatalf("initial complete probe: models=%+v warnings=%v err=%v", models, warnings, err)
+	}
+
+	for _, badMode := range []string{"repeat", "scanerr"} {
+		if err := os.WriteFile(modeFile, []byte(badMode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, warns, lerr := res.ListModels(ctx, "codex", true)
+		if lerr != nil || len(got) != 2 || len(warns) == 0 {
+			t.Fatalf("mode=%s: expected cached complete catalog with warning, got models=%+v warnings=%v err=%v", badMode, got, warns, lerr)
+		}
+		if resolved, rerr := res.Resolve(ctx, "codex", "good-b", "", false); rerr != nil || resolved.ModelID != "good-b" {
+			t.Fatalf("mode=%s: cached catalog was poisoned: %+v err=%v", badMode, resolved, rerr)
+		}
+		// Unknown model against a cached complete catalog still returns model_not_found.
+		_, rerr := res.Resolve(ctx, "codex", "does-not-exist", "", false)
+		var eb *protocol.ErrorBody
+		if !errors.As(rerr, &eb) || eb.Code != "model_not_found" {
+			t.Fatalf("mode=%s: expected model_not_found against healthy cache, got %v", badMode, rerr)
+		}
+	}
+
+	// 2. Fresh resolver with no cache returns model_catalog_unavailable (not model_not_found) on failed/truncated probe.
+	for _, badMode := range []string{"repeat", "scanerr"} {
+		if err := os.WriteFile(modeFile, []byte(badMode), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cold := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
+		_, rerr := cold.Resolve(ctx, "codex", "good-a", "", false)
+		var eb *protocol.ErrorBody
+		if !errors.As(rerr, &eb) || eb.Code != "model_catalog_unavailable" {
+			t.Fatalf("cold mode=%s: expected model_catalog_unavailable, got %v", badMode, rerr)
+		}
+	}
+
+	// 3. Empty-result driver (without error) must also not overwrite a good cache and must yield model_catalog_unavailable when cold.
+	emptyDrv := &stubDriver{id: "agy", models: []protocol.ModelInfo{{AgentID: "agy", ID: "agy-1"}}}
+	agyRes := NewResolver(driver.NewRegistry(emptyDrv), config.DefaultConfig())
+	if _, _, err := agyRes.ListModels(ctx, "agy", false); err != nil {
+		t.Fatal(err)
+	}
+	emptyDrv.models = nil
+	if got, warns, err := agyRes.ListModels(ctx, "agy", true); err != nil || len(got) != 1 || got[0].ID != "agy-1" || len(warns) == 0 {
+		t.Fatalf("expected empty refresh to preserve agy cache: models=%+v warnings=%v err=%v", got, warns, err)
+	}
+	coldAgy := NewResolver(driver.NewRegistry(&stubDriver{id: "agy"}), config.DefaultConfig())
+	_, rerr := coldAgy.Resolve(ctx, "agy", "agy-1", "", false)
+	var eb *protocol.ErrorBody
+	if !errors.As(rerr, &eb) || eb.Code != "model_catalog_unavailable" {
+		t.Fatalf("cold empty agy: expected model_catalog_unavailable, got %v", rerr)
+	}
+}

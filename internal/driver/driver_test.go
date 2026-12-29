@@ -953,3 +953,130 @@ func TestCursorParseLine(t *testing.T) {
 		t.Fatalf("success: %+v", got)
 	}
 }
+
+func TestCodexPhaseAndFileChangePaths(t *testing.T) {
+	d := CodexDriver{}
+	if !ReportsFileChanges(d) || ReportsFileChanges(ClaudeDriver{}) || ReportsFileChanges(AgyDriver{}) || ReportsFileChanges(CursorDriver{}) {
+		t.Fatal("expected only CodexDriver to report structured file changes")
+	}
+
+	for _, tc := range []struct {
+		line  string
+		phase protocol.MessagePhase
+	}{
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"checking"}}`, protocol.MessagePhaseCommentary},
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"done"}}`, protocol.MessagePhaseFinalAnswer},
+		{`{"type":"item.completed","item":{"type":"agent_message","text":"legacy"}}`, protocol.MessagePhaseUnknown},
+		{`{"type":"item.completed","item":{"type":"agent_message","phase":"other","text":"other"}}`, protocol.MessagePhaseUnknown},
+	} {
+		evs := d.ParseLine([]byte(tc.line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventMessage || evs[0].MessagePhase != tc.phase || evs[0].MessageScope != protocol.MessageScopeRoot {
+			t.Errorf("%s: got %+v, want phase=%s scope=root", tc.line, evs, tc.phase)
+		}
+	}
+
+	fc := d.ParseLine([]byte(`{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"/repo/pkg/a.go"},{"path":"cmd/b.go"},{"path":"  "}]}}`))
+	if len(fc) != 1 || fc[0].Kind != protocol.EventToolCall || fc[0].ToolPhase != "" || fc[0].Text != "file_change: a.go, b.go" ||
+		!slices.Equal(fc[0].EditedPaths, []string{"/repo/pkg/a.go", "cmd/b.go"}) {
+		t.Fatalf("unexpected file_change event: %+v", fc)
+	}
+}
+
+func TestClaudeParentToolUseIDScope(t *testing.T) {
+	d := ClaudeDriver{}
+
+	// Child events with parent_tool_use_id must never bind root session or emit TurnCompleted.
+	childSystem := d.ParseLine([]byte(`{"type":"system","session_id":"child-sess","parent_tool_use_id":"tu_1"}`))
+	if len(childSystem) != 0 {
+		t.Fatalf("child system event must not bind root session: %+v", childSystem)
+	}
+	childAsst := d.ParseLine([]byte(`{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"text","text":"subagent working"},{"type":"tool_use","name":"Read"}]}}`))
+	if len(childAsst) != 2 || childAsst[0].MessageScope != protocol.MessageScopeChild || childAsst[0].MessagePhase != protocol.MessagePhaseCommentary ||
+		childAsst[1].Kind != protocol.EventToolCall || childAsst[1].MessageScope != protocol.MessageScopeChild {
+		t.Fatalf("unexpected child assistant events: %+v", childAsst)
+	}
+	childRes := d.ParseLine([]byte(`{"type":"result","session_id":"child-sess","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent summary"}`))
+	if len(childRes) != 1 || childRes[0].Kind != protocol.EventMessage || childRes[0].MessageScope != protocol.MessageScopeChild ||
+		childRes[0].MessagePhase != protocol.MessagePhaseCommentary || childRes[0].TurnCompleted || childRes[0].ProviderSessionID != "" {
+		t.Fatalf("child result must not bind session or complete root turn: %+v", childRes)
+	}
+	childErr := d.ParseLine([]byte(`{"type":"result","session_id":"child-sess","parent_tool_use_id":"tu_1","is_error":true,"result":"subagent failed"}`))
+	if len(childErr) != 1 || childErr[0].Kind != protocol.EventError || childErr[0].MessageScope != protocol.MessageScopeChild || childErr[0].TurnCompleted {
+		t.Fatalf("unexpected child error result: %+v", childErr)
+	}
+
+	// Root assistant text alongside tool_use is commentary; text alone is unknown (candidate unless later demoted).
+	rootToolAsst := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"running tool"},{"type":"tool_use","name":"Bash"}]}}`))
+	if len(rootToolAsst) != 2 || rootToolAsst[0].MessageScope != protocol.MessageScopeRoot || rootToolAsst[0].MessagePhase != protocol.MessagePhaseCommentary {
+		t.Fatalf("expected root text+tool_use marked commentary: %+v", rootToolAsst)
+	}
+	rootTextOnly := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}`))
+	if len(rootTextOnly) != 1 || rootTextOnly[0].MessageScope != protocol.MessageScopeRoot || rootTextOnly[0].MessagePhase != protocol.MessagePhaseUnknown {
+		t.Fatalf("expected root text-only marked unknown: %+v", rootTextOnly)
+	}
+
+	// Root result binds session and completes root turn with final_answer phase.
+	rootRes := d.ParseLine([]byte(`{"type":"result","session_id":"root-sess","is_error":false,"result":"Final root answer"}`))
+	if len(rootRes) != 2 || rootRes[0].Kind != protocol.EventSessionBound || rootRes[0].ProviderSessionID != "root-sess" || rootRes[0].MessageScope != protocol.MessageScopeRoot ||
+		rootRes[1].Kind != protocol.EventMessage || rootRes[1].MessageScope != protocol.MessageScopeRoot || rootRes[1].MessagePhase != protocol.MessagePhaseFinalAnswer || !rootRes[1].TurnCompleted {
+		t.Fatalf("unexpected root result: %+v", rootRes)
+	}
+}
+
+func TestModelDiscoveryPaginationAndScannerSafety(t *testing.T) {
+	ctx := context.Background()
+
+	// Codex repeated pagination cursor must fail as incomplete.
+	dRepeat := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready
+read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"loop"}}'
+read -r req2; echo '{"id":3,"result":{"data":[{"id":"m2"}],"nextCursor":"loop"}}'`)}
+	if models, err := dRepeat.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "repeated pagination cursor") || len(models) != 0 {
+		t.Fatalf("expected repeated cursor failure, got models=%+v err=%v", models, err)
+	}
+
+	// Codex exceeding page limit while nextCursor remains non-empty must fail.
+	dPageLimit := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready
+i=1
+while read -r req; do
+  id=$((i + 1))
+  printf '{"id":%d,"result":{"data":[{"id":"m%d"}],"nextCursor":"c%d"}}\n' "$id" "$i" "$i"
+  i=$((i + 1))
+done`)}
+	if models, err := dPageLimit.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "page limit") || len(models) != 0 {
+		t.Fatalf("expected page limit failure, got models=%+v err=%v", models, err)
+	}
+
+	// Codex premature EOF mid-pagination must fail.
+	dEOF := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready
+read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"page2"}}'
+read -r req2`)}
+	if models, err := dEOF.ListModels(ctx); err == nil || !strings.Contains(err.Error(), "before completing") || len(models) != 0 {
+		t.Fatalf("expected premature EOF failure, got models=%+v err=%v", models, err)
+	}
+
+	// Codex scanner error (line exceeding 4 MiB buffer) must fail rather than return partial models.
+	dScanErr := CodexDriver{Binary: fakeBinary(t, `
+read -r init; echo '{"id":1,"result":{}}'
+read -r ready
+read -r req1; echo '{"id":2,"result":{"data":[{"id":"m1"}],"nextCursor":"p2"}}'
+read -r req2; head -c 4500000 /dev/zero | tr '\0' 'a'; echo`)}
+	if models, err := dScanErr.ListModels(ctx); err == nil || len(models) != 0 {
+		t.Fatalf("expected codex scanner error, got models=%+v err=%v", models, err)
+	}
+
+	// Agy scanner error (line exceeding 1 MiB buffer) and empty exit-0 must fail.
+	agyScanErr := AgyDriver{Binary: fakeBinary(t, `printf 'm1\tModel 1\n'; head -c 1200000 /dev/zero | tr '\0' 'a'; echo`)}
+	if models, err := agyScanErr.ListModels(ctx); err == nil || len(models) != 0 {
+		t.Fatalf("expected agy scanner error, got models=%+v err=%v", models, err)
+	}
+	agyEmpty := AgyDriver{Binary: fakeBinary(t, `exit 0`)}
+	if models, err := agyEmpty.ListModels(ctx); err == nil || len(models) != 0 {
+		t.Fatalf("expected agy empty catalog error, got models=%+v err=%v", models, err)
+	}
+}

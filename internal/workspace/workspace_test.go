@@ -3,9 +3,11 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -585,5 +587,98 @@ func TestGitEnvSanitizationAndPathOverlap(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("full Diff blocked on symlink to FIFO")
 		}
+	}
+}
+
+func TestSettleWorkspaceSingleStatusScanAndBoundedHashing(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepo(t)
+	baseSHA, err := resolveCommit(ctx, repo, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main // edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := t.TempDir()
+	logFile := filepath.Join(shimDir, "git.log")
+	failStatFlag := filepath.Join(shimDir, "fail-stat")
+	shim := fmt.Sprintf(`#!/bin/sh
+echo "$*" >> %q
+if [ -f %q ]; then
+  case "$*" in
+    *"--stat"*) echo "simulated stat error" >&2; exit 2 ;;
+  esac
+fi
+exec %q "$@"
+`, logFile, failStatFlag, realGit)
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1. Edit settlement performs exactly ONE `git status` invocation.
+	res := SettleWorkspace(ctx, repo, baseSHA, true)
+	if !res.IsGit || res.DiffErr != nil || res.DiffPartial || !slices.Equal(res.Diff.ChangedFiles, []string{"main.go", "new.txt"}) || res.Snapshot.DirtyHash == "" {
+		t.Fatalf("unexpected SettleWorkspace result: %+v", res)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusCalls := 0
+	for _, line := range strings.Split(string(rawLog), "\n") {
+		if strings.HasPrefix(line, "status ") {
+			statusCalls++
+		}
+	}
+	if statusCalls != 1 {
+		t.Fatalf("expected exactly 1 git status call during edit settlement, got %d:\n%s", statusCalls, rawLog)
+	}
+
+	// 2. Failing `git diff --stat` after `--name-only` marks DiffPartial=true and preserves ChangedFiles.
+	if err := os.WriteFile(failStatFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := SettleWorkspace(ctx, repo, baseSHA, true)
+	if !partial.IsGit || partial.DiffErr == nil || !partial.DiffPartial || !slices.Equal(partial.Diff.ChangedFiles, []string{"main.go", "new.txt"}) {
+		t.Fatalf("expected partial diff on stat failure, got %+v", partial)
+	}
+	_ = os.Remove(failStatFlag)
+
+	// 3. Invalid base commit marks DiffErr != nil and DiffPartial == false (unavailable).
+	unavail := SettleWorkspace(ctx, repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", true)
+	if !unavail.IsGit || unavail.DiffErr == nil || unavail.DiffPartial {
+		t.Fatalf("expected unavailable diff on invalid base commit, got %+v", unavail)
+	}
+
+	// 4. Bounded dirty-hash scanning respects file/byte caps and context cancellation without failing.
+	entries := make([]statusEntry, 0, 5)
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		_ = os.WriteFile(filepath.Join(repo, name), []byte(strings.Repeat("x", 64)), 0o644)
+		entries = append(entries, statusEntry{code: "??", path: name})
+	}
+	fullSnap := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 10, 1024)
+	cappedFiles := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 2, 1024)
+	cappedBytes := buildSnapshotFromEntries(ctx, repo, baseSHA, entries, 10, 64)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceledSnap := buildSnapshotFromEntries(canceledCtx, repo, baseSHA, entries, 10, 1024)
+	if len(cappedFiles.ChangedFiles) != 5 || len(cappedBytes.ChangedFiles) != 5 || len(canceledSnap.ChangedFiles) != 5 {
+		t.Fatalf("bounded snapshot lost file entries: files=%d bytes=%d canceled=%d",
+			len(cappedFiles.ChangedFiles), len(cappedBytes.ChangedFiles), len(canceledSnap.ChangedFiles))
+	}
+	if fullSnap.DirtyHash == cappedFiles.DirtyHash || fullSnap.DirtyHash == cappedBytes.DirtyHash || fullSnap.DirtyHash == canceledSnap.DirtyHash {
+		t.Fatalf("expected capped/canceled snapshots to differ from full hash: full=%s files=%s bytes=%s canceled=%s",
+			fullSnap.DirtyHash, cappedFiles.DirtyHash, cappedBytes.DirtyHash, canceledSnap.DirtyHash)
 	}
 }

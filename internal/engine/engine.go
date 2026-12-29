@@ -23,13 +23,24 @@ import (
 )
 
 type activeProcess struct {
-	taskID         string
-	cancel         context.CancelFunc
-	lastActivityAt atomic.Int64
-	done           chan struct{}
-	pgid           int // Read only after done closes.
-	recentActions  []string
-	mu             sync.Mutex
+	taskID            string
+	startedAt         time.Time
+	cancel            context.CancelFunc
+	lastActivityAt    atomic.Int64
+	stderrLines       atomic.Int64
+	stallWarningCount atomic.Int64
+	done              chan struct{}
+	pgid              int // Read only after done closes.
+	recentActions     []string
+	mu                sync.Mutex
+}
+
+type activeDispatchSnapshot struct {
+	lastActivityAt    int64
+	awakeDurationSec  int64
+	stderrLines       int
+	stallWarningCount int
+	recentActions     []string
 }
 
 type Engine struct {
@@ -709,7 +720,7 @@ func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req prot
 		TaskID: existing.ID, SpecFile: req.SpecFile, Cwd: cwd,
 		Agent: existing.SessionAgentID, Model: req.Model, Effort: req.Effort, ServiceTier: req.ServiceTier,
 		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
-	}, false, false, req.AllowSharedEdit, &req)
+	}, false, "", false, req.AllowSharedEdit, &req)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
 	}
@@ -717,21 +728,21 @@ func (e *Engine) reuseTask(ctx context.Context, existing protocol.Task, req prot
 	return resp, nil
 }
 
-func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.SpawnResponse, error) {
+func (e *Engine) Send(ctx context.Context, req protocol.SendRequest) (protocol.SendResponse, error) {
 	if err := validateTimeoutOverrides(req.WallTimeoutSec, req.IdleTimeoutSec); err != nil {
-		return protocol.SpawnResponse{}, err
+		return protocol.SendResponse{}, err
 	}
 	return e.continueTask(ctx, protocol.DispatchFollowup, protocol.RetryRequest{
 		TaskID: req.TaskID, SpecFile: req.BodyFile, Cwd: req.Cwd, Model: req.Model, Effort: req.Effort,
 		WallTimeoutSec: req.WallTimeoutSec, IdleTimeoutSec: req.IdleTimeoutSec,
-	}, req.Interrupt, req.PromoteEdit, req.AllowSharedEdit, nil)
+	}, req.Interrupt, strings.TrimSpace(req.IfDispatchID), req.PromoteEdit, req.AllowSharedEdit, nil)
 }
 
 func (e *Engine) Retry(ctx context.Context, req protocol.RetryRequest) (protocol.SpawnResponse, error) {
 	if err := validateTimeoutOverrides(req.WallTimeoutSec, req.IdleTimeoutSec); err != nil {
 		return protocol.SpawnResponse{}, err
 	}
-	return e.continueTask(ctx, protocol.DispatchRetry, req, false, false, false, nil)
+	return e.continueTask(ctx, protocol.DispatchRetry, req, false, "", false, false, nil)
 }
 
 const retryBreakerThreshold = 3
@@ -754,7 +765,30 @@ func (e *Engine) continuationPolicy(mode protocol.TaskMode, sandbox protocol.San
 	return mode, resolved, err
 }
 
-func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
+func activeDispatchChangedErr(task protocol.Task, expectedID, currentID string) *protocol.ErrorBody {
+	next := fmt.Sprintf("Inspect current state with `forkeep ps --json` before retrying `forkeep send --task %s`.", task.ID)
+	if currentID != "" {
+		next = fmt.Sprintf("Inspect current dispatch %s with `forkeep wait %s --json` or `forkeep ps --json` before retrying `forkeep send --task %s`.", currentID, currentID, task.ID)
+	}
+	msg := fmt.Sprintf("Task %s active dispatch changed concurrently (current: %q).", task.ID, currentID)
+	if expectedID != "" {
+		msg = fmt.Sprintf("Task %s current dispatch is %q, expected %q.", task.ID, currentID, expectedID)
+	}
+	return &protocol.ErrorBody{
+		Code:    "active_dispatch_changed",
+		Message: msg,
+		Data: map[string]any{
+			"task_id":              task.ID,
+			"expected_dispatch_id": expectedID,
+			"current_dispatch_id":  currentID,
+			"active_dispatch_id":   task.ActiveDispatchID,
+			"task_status":          task.Status,
+		},
+		NextSteps: []string{next},
+	}
+}
+
+func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, req protocol.RetryRequest, interrupt bool, ifDispatchID string, promoteEdit, allowSharedEdit bool, reuseReq *protocol.SpawnRequest) (protocol.SpawnResponse, error) {
 	flagName := "--spec-file"
 	if kind == protocol.DispatchFollowup && reuseReq == nil {
 		flagName = "--body-file"
@@ -769,6 +803,16 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	}
 	if task.Status == protocol.TaskClosed {
 		return protocol.SpawnResponse{}, validateTaskRunnable(task)
+	}
+	prev, err := e.store.LatestDispatch(ctx, task.ID)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	if ifDispatchID != "" {
+		currentID := cmp.Or(task.ActiveDispatchID, prev.ID)
+		if currentID != ifDispatchID {
+			return protocol.SpawnResponse{}, activeDispatchChangedErr(task, ifDispatchID, currentID)
+		}
 	}
 	if task.Status == protocol.TaskRunning && !interrupt {
 		return protocol.SpawnResponse{}, validateTaskRunnable(task)
@@ -787,10 +831,6 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		agent = task.SessionAgentID
 	}
 	model, effort := req.Model, req.Effort
-	prev, err := e.store.LatestDispatch(ctx, task.ID)
-	if err != nil {
-		return protocol.SpawnResponse{}, err
-	}
 	agent = strings.TrimSpace(agent)
 	sameAgent := strings.EqualFold(agent, prev.AgentID)
 	if sameAgent && model == "" {
@@ -852,6 +892,12 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	previous, err := e.store.LatestDispatch(ctx, task.ID)
 	if err != nil {
 		return protocol.SpawnResponse{}, err
+	}
+	if ifDispatchID != "" {
+		currentID := cmp.Or(task.ActiveDispatchID, previous.ID)
+		if currentID != ifDispatchID {
+			return protocol.SpawnResponse{}, activeDispatchChangedErr(task, ifDispatchID, currentID)
+		}
 	}
 	if reuseReq != nil {
 		kind, err = resolveReuseDispatch(task, previous.SandboxPolicy, *reuseReq)
@@ -940,16 +986,13 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 	}
 
 	interrupted := false
+	interruptedDispatchID := ""
 	if task.Status == protocol.TaskRunning {
 		if !interrupt {
 			return protocol.SpawnResponse{}, validateTaskRunnable(task)
 		}
 		if task.ActiveDispatchID != expectedActiveID {
-			return protocol.SpawnResponse{}, &protocol.ErrorBody{
-				Code:      "active_dispatch_changed",
-				Message:   fmt.Sprintf("Task %s active dispatch changed from %q to %q before interrupt.", task.ID, expectedActiveID, task.ActiveDispatchID),
-				NextSteps: []string{fmt.Sprintf("Inspect current state with `forkeep ps --json` before retrying interrupt on %s.", task.ID)},
-			}
+			return protocol.SpawnResponse{}, activeDispatchChangedErr(task, expectedActiveID, task.ActiveDispatchID)
 		}
 		stopRes, serr := e.stopLocked(ctx, task.ActiveDispatchID, "interrupted_by_send")
 		if serr != nil {
@@ -969,6 +1012,7 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 			return protocol.SpawnResponse{}, err
 		}
 		interrupted = true
+		interruptedDispatchID = stopRes.DispatchID
 	}
 
 	task.Mode = targetMode
@@ -1000,7 +1044,12 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 		delta = sharedWorkspaceNotice + "\n" + delta
 		warnings = append(warnings, sharedWorkspaceWarning)
 	}
-	return e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
+	resp, err := e.startDispatchLocked(ctx, drv, task, disp, launchSpec, string(body), delta, warnings, req.WallTimeoutSec, req.IdleTimeoutSec, promoted, allowSharedEdit)
+	if err != nil {
+		return protocol.SpawnResponse{}, err
+	}
+	resp.InterruptedDispatchID = interruptedDispatchID
+	return resp, nil
 }
 
 func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec int, idleSec *int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
@@ -1110,7 +1159,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 	launchSpec.ResumeSessionID = disp.ProviderSessionID
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	ap := &activeProcess{taskID: task.ID, cancel: cancel, done: make(chan struct{})}
+	ap := &activeProcess{taskID: task.ID, startedAt: time.Now(), cancel: cancel, done: make(chan struct{})}
 	ap.lastActivityAt.Store(disp.StartedAt)
 	e.mu.Lock()
 	e.active[disp.ID] = ap
@@ -1163,6 +1212,12 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				}
 				e.publishLogEvent(disp.ID, ev)
 			},
+			OnStderrLine: func(total int) {
+				storeMaxInt64(&ap.stderrLines, int64(total))
+			},
+			OnStallWarning: func(total int) {
+				storeMaxInt64(&ap.stallWarningCount, int64(total))
+			},
 		})
 
 		close(ap.done)
@@ -1171,15 +1226,49 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 		}
 
 		wsCtx, wsCancel := context.WithTimeout(context.Background(), cmp.Or(e.settleWorkspaceTimeout, 10*time.Second))
-		snap := workspace.Snapshot(wsCtx, task.WorktreePath)
-		var diffRes workspace.DiffResult
-		// Readonly workers cannot mutate the repo; skipping workspace.Diff avoids
+		// Readonly workers cannot mutate the repo; skipping workspace diff avoids
 		// attaching unrelated pre-existing dirty files to their report.
-		if task.Mode != protocol.ModeReadonly {
-			diffRes, _ = workspace.Diff(wsCtx, task.WorktreePath, task.BaseCommit, true)
-		}
+		wsRes := workspace.SettleWorkspace(wsCtx, task.WorktreePath, task.BaseCommit, task.Mode != protocol.ModeReadonly)
 		wsCancel()
-		changedFiles, changedTotal, diffStat := capReportDiff(diffRes, task.ID)
+		snap := wsRes.Snapshot
+		changedFiles, changedTotal, diffStat := capReportDiff(wsRes.Diff, task.ID)
+
+		var diffScope, diffState string
+		if task.Mode == protocol.ModeReadonly {
+			diffState = protocol.DiffStateSkipped
+		} else if wsRes.IsGit {
+			switch {
+			case wsRes.DiffErr == nil:
+				diffScope = protocol.DiffScopeWorkspaceSinceTaskBase
+				diffState = protocol.DiffStateOK
+			case wsRes.DiffPartial:
+				diffScope = protocol.DiffScopeWorkspaceSinceTaskBase
+				diffState = protocol.DiffStatePartial
+			default:
+				diffState = protocol.DiffStateUnavailable
+			}
+		} else {
+			diffState = protocol.DiffStateUnavailable
+		}
+
+		toolEditedFiles, toolEditedTotal := capStringSlice(res.ToolEditedFiles, maxReportChangedFiles)
+		var editEvidence string
+		if task.Mode != protocol.ModeReadonly {
+			switch {
+			case len(res.ToolEditedFiles) > 0:
+				if res.OutputIncomplete || res.SkippedOversizedStdout {
+					editEvidence = protocol.EditEvidencePartial
+				} else {
+					editEvidence = protocol.EditEvidenceProviderEvents
+				}
+			case driver.ReportsFileChanges(drv) && (res.OutputIncomplete || res.SkippedOversizedStdout):
+				editEvidence = protocol.EditEvidencePartial
+			case driver.ReportsFileChanges(drv) && diffState == protocol.DiffStateOK && len(wsRes.Diff.ChangedFiles) == 0:
+				editEvidence = protocol.EditEvidenceProviderEvents
+			default:
+				editEvidence = protocol.EditEvidenceUnavailable
+			}
+		}
 
 		usage, usageTotal := res.Usage, (*protocol.TokenUsage)(nil)
 		if res.Usage != nil && driver.ReportsCumulativeUsage(drv) {
@@ -1195,46 +1284,88 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			}
 		}
 
+		awakeSec := res.AwakeDurationSec
+		var awakePtr *int64
+		if res.HasStarted {
+			awakePtr = &awakeSec
+		}
+		archiveMsg := cmp.Or(res.LastMessage, res.PartialMessage)
+		hasDiagnostics := res.HasStarted || res.StderrLines > 0 || res.StallWarningCount > 0 || res.ExitSignal != "" || res.OutputIncomplete ||
+			diffState == protocol.DiffStatePartial || diffState == protocol.DiffStateUnavailable
+
 		var report *protocol.WorkerReport
 		if res.ExecStatus == protocol.ExecCompleted {
-			outcome, question, summary := supervisor.ParseWorkerFooter(res.LastMessage)
-			if res.LastMessage == "" {
+			var outcome protocol.WorkOutcome
+			var outcomeSource protocol.OutcomeSource
+			var question, summary string
+			switch {
+			case res.StdinTruncated && !res.TurnCompleted:
 				outcome = protocol.OutcomeUnreported
-				if res.SkippedOversizedStdout {
+				summary = "(completed without confirmed turn completion after incomplete stdin delivery; inspect final_message_path or `forkeep logs`)"
+			case res.LastMessage == "":
+				outcome = protocol.OutcomeUnreported
+				switch {
+				case res.SkippedOversizedStdout:
 					summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
-				} else {
+				case res.PartialMessage != "":
+					summary = "(completed without a confirmed final answer; only progress/commentary text was observed — inspect final_message_path or `forkeep logs`)"
+				default:
 					summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
 				}
-			} else if summary == "" {
-				summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+			default:
+				outcome, outcomeSource, question, summary = supervisor.ParseWorkerFooterWithSource(res.LastMessage)
+				if summary == "" {
+					summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
+				}
 			}
 			report = &protocol.WorkerReport{
-				Outcome:           outcome,
-				Summary:           summary,
-				Question:          question,
-				ChangedFiles:      changedFiles,
-				ChangedFilesTotal: changedTotal,
-				DiffStat:          diffStat,
-				Usage:             usage,
-				UsageTotal:        usageTotal,
+				Outcome:              outcome,
+				OutcomeSource:        outcomeSource,
+				Summary:              summary,
+				Question:             question,
+				ChangedFiles:         changedFiles,
+				ChangedFilesTotal:    changedTotal,
+				DiffStat:             diffStat,
+				DiffScope:            diffScope,
+				DiffState:            diffState,
+				ToolEditedFiles:      toolEditedFiles,
+				ToolEditedFilesTotal: toolEditedTotal,
+				EditEvidence:         editEvidence,
+				Usage:                usage,
+				UsageTotal:           usageTotal,
+				AwakeDurationSec:     awakePtr,
+				StderrLines:          res.StderrLines,
+				StallWarningCount:    res.StallWarningCount,
+				ExitSignal:           res.ExitSignal,
+				OutputIncomplete:     res.OutputIncomplete,
 			}
-		} else if len(changedFiles) > 0 || res.LastMessage != "" || usage != nil || usageTotal != nil {
+		} else if len(changedFiles) > 0 || len(toolEditedFiles) > 0 || archiveMsg != "" || usage != nil || usageTotal != nil || hasDiagnostics {
 			report = &protocol.WorkerReport{
-				Outcome:           protocol.OutcomeUnreported,
-				Summary:           res.LastMessage,
-				ChangedFiles:      changedFiles,
-				ChangedFilesTotal: changedTotal,
-				DiffStat:          diffStat,
-				Usage:             usage,
-				UsageTotal:        usageTotal,
+				Outcome:              protocol.OutcomeUnreported,
+				Summary:              archiveMsg,
+				ChangedFiles:         changedFiles,
+				ChangedFilesTotal:    changedTotal,
+				DiffStat:             diffStat,
+				DiffScope:            diffScope,
+				DiffState:            diffState,
+				ToolEditedFiles:      toolEditedFiles,
+				ToolEditedFilesTotal: toolEditedTotal,
+				EditEvidence:         editEvidence,
+				Usage:                usage,
+				UsageTotal:           usageTotal,
+				AwakeDurationSec:     awakePtr,
+				StderrLines:          res.StderrLines,
+				StallWarningCount:    res.StallWarningCount,
+				ExitSignal:           res.ExitSignal,
+				OutputIncomplete:     res.OutputIncomplete,
 			}
 		}
 		if report != nil && len(report.Summary) > supervisor.MaxSummaryBytes {
 			report.Summary = supervisor.TruncateSummary(report.Summary)
 		}
-		if report != nil && len(res.LastMessage) > supervisor.MaxSummaryBytes {
+		if report != nil && archiveMsg != "" && (len(archiveMsg) > supervisor.MaxSummaryBytes || (res.ExecStatus == protocol.ExecCompleted && (res.LastMessage == "" || (res.StdinTruncated && !res.TurnCompleted)))) {
 			path := filepath.Join(disp.ArtifactDir, "final_message.md")
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(res.LastMessage)) {
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(archiveMsg)) {
 				report.FinalMessagePath = path
 			}
 		}
@@ -1386,17 +1517,27 @@ func terminateDispatch(ap *activeProcess, pid, pgid int) bool {
 	return supervisor.KillProcess(pid, pgid)
 }
 
-func (e *Engine) activeSnapshot(dispatchID string) (int64, []string, bool) {
+func (e *Engine) activeSnapshot(dispatchID string) (activeDispatchSnapshot, bool) {
 	e.mu.Lock()
 	ap := e.active[dispatchID]
 	e.mu.Unlock()
 	if ap == nil {
-		return 0, nil, false
+		return activeDispatchSnapshot{}, false
 	}
 	ap.mu.Lock()
 	recent := append([]string(nil), ap.recentActions...)
 	ap.mu.Unlock()
-	return ap.lastActivityAt.Load(), recent, true
+	var awakeSec int64
+	if !ap.startedAt.IsZero() {
+		awakeSec = max(int64(0), int64(time.Since(ap.startedAt)/time.Second))
+	}
+	return activeDispatchSnapshot{
+		lastActivityAt:    ap.lastActivityAt.Load(),
+		awakeDurationSec:  awakeSec,
+		stderrLines:       int(ap.stderrLines.Load()),
+		stallWarningCount: int(ap.stallWarningCount.Load()),
+		recentActions:     recent,
+	}, true
 }
 
 func removeSub[T comparable](m map[string][]T, key string, target T) {

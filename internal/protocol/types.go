@@ -126,6 +126,46 @@ const (
 	OutcomeUnreported         WorkOutcome = "unreported"
 )
 
+type OutcomeSource string
+
+const (
+	OutcomeSourceExplicit OutcomeSource = "explicit"
+	OutcomeSourceInferred OutcomeSource = "inferred"
+)
+
+type MessagePhase string
+
+const (
+	MessagePhaseCommentary  MessagePhase = "commentary"
+	MessagePhaseFinalAnswer MessagePhase = "final_answer"
+	MessagePhaseUnknown     MessagePhase = "unknown"
+)
+
+type MessageScope string
+
+const (
+	MessageScopeRoot    MessageScope = "root"
+	MessageScopeChild   MessageScope = "child"
+	MessageScopeUnknown MessageScope = "unknown"
+)
+
+const (
+	DiffScopeWorkspaceSinceTaskBase = "workspace_since_task_base"
+)
+
+const (
+	DiffStateOK          = "ok"
+	DiffStatePartial     = "partial"
+	DiffStateUnavailable = "unavailable"
+	DiffStateSkipped     = "skipped"
+)
+
+const (
+	EditEvidenceProviderEvents = "provider_events"
+	EditEvidencePartial        = "partial"
+	EditEvidenceUnavailable    = "unavailable"
+)
+
 type EventKind string
 
 const (
@@ -188,19 +228,30 @@ type TokenUsage struct {
 }
 
 type WorkerReport struct {
-	Outcome           WorkOutcome `json:"outcome"`
-	Summary           string      `json:"summary"`
-	FinalMessagePath  string      `json:"final_message_path,omitempty"`
-	Question          string      `json:"question,omitempty"`
-	ChangedFiles      []string    `json:"changed_files,omitempty"`
-	ChangedFilesTotal int         `json:"changed_files_total,omitempty"`
-	DiffStat          string      `json:"diff_stat,omitempty"`
+	Outcome              WorkOutcome   `json:"outcome"`
+	OutcomeSource        OutcomeSource `json:"outcome_source,omitempty"`
+	Summary              string        `json:"summary"`
+	FinalMessagePath     string        `json:"final_message_path,omitempty"`
+	Question             string        `json:"question,omitempty"`
+	ChangedFiles         []string      `json:"changed_files,omitempty"`
+	ChangedFilesTotal    int           `json:"changed_files_total,omitempty"`
+	DiffStat             string        `json:"diff_stat,omitempty"`
+	DiffScope            string        `json:"diff_scope,omitempty"`
+	DiffState            string        `json:"diff_state,omitempty"`
+	ToolEditedFiles      []string      `json:"tool_edited_files,omitempty"`
+	ToolEditedFilesTotal int           `json:"tool_edited_files_total,omitempty"`
+	EditEvidence         string        `json:"edit_evidence,omitempty"`
 	// Usage is the token increment since the previous usage snapshot in the same
 	// session (which may include uncounted work from an interrupted or crashed turn);
 	// nil when a cumulative provider's delta cannot be confirmed.
 	Usage *TokenUsage `json:"usage,omitempty"`
 	// UsageTotal is the raw cumulative session snapshot for cumulative-reporting providers.
-	UsageTotal *TokenUsage `json:"usage_total,omitempty"`
+	UsageTotal        *TokenUsage `json:"usage_total,omitempty"`
+	AwakeDurationSec  *int64      `json:"awake_duration_sec,omitempty"`
+	StderrLines       int         `json:"stderr_lines,omitempty"`
+	StallWarningCount int         `json:"stall_warning_count,omitempty"`
+	ExitSignal        string      `json:"exit_signal,omitempty"`
+	OutputIncomplete  bool        `json:"output_incomplete,omitempty"`
 }
 
 type Dispatch struct {
@@ -242,8 +293,11 @@ type NormalizedEvent struct {
 	ToolID            string          `json:"tool_id,omitempty"`
 	ToolPhase         string          `json:"tool_phase,omitempty"`
 	ExitCode          *int            `json:"exit_code,omitempty"` // Command exit code from a tool completion, distinct from Dispatch.ExitCode.
+	MessagePhase      MessagePhase    `json:"message_phase,omitempty"`
+	MessageScope      MessageScope    `json:"message_scope,omitempty"`
 	ProviderSessionID string          `json:"provider_session_id,omitempty"`
 	Text              string          `json:"text,omitempty"`
+	EditedPaths       []string        `json:"-"` // Raw paths from provider file_change events; normalized in supervisor.
 	ErrorFallback     bool            `json:"-"` // Use only if no earlier error supplied a message.
 	TerminalError     bool            `json:"-"`
 	Usage             *TokenUsage     `json:"usage,omitempty"`
@@ -295,27 +349,31 @@ type SpawnRequest struct {
 }
 
 type SpawnResponse struct {
-	TaskID              string        `json:"task_id"`
-	TaskName            string        `json:"task_name,omitempty"`
-	Reused              bool          `json:"reused,omitempty"`
-	DispatchID          string        `json:"dispatch_id"`
-	AgentID             string        `json:"agent_id"`
-	ResolvedModel       string        `json:"resolved_model,omitempty"`
-	ResolvedEffort      string        `json:"resolved_effort,omitempty"`
-	ResolvedServiceTier string        `json:"resolved_service_tier,omitempty"`
-	SandboxPolicy       SandboxPolicy `json:"sandbox_policy"`
-	WorktreePath        string        `json:"worktree_path"`
-	BranchName          string        `json:"branch_name,omitempty"`
-	ExecStatus          ExecStatus    `json:"exec_status"`
-	Warnings            []string      `json:"warnings,omitempty"`
-	NextSteps           []string      `json:"next_steps,omitempty"`
+	TaskID                string        `json:"task_id"`
+	TaskName              string        `json:"task_name,omitempty"`
+	Reused                bool          `json:"reused,omitempty"`
+	DispatchID            string        `json:"dispatch_id"`
+	InterruptedDispatchID string        `json:"interrupted_dispatch_id,omitempty"`
+	AgentID               string        `json:"agent_id"`
+	ResolvedModel         string        `json:"resolved_model,omitempty"`
+	ResolvedEffort        string        `json:"resolved_effort,omitempty"`
+	ResolvedServiceTier   string        `json:"resolved_service_tier,omitempty"`
+	SandboxPolicy         SandboxPolicy `json:"sandbox_policy"`
+	WorktreePath          string        `json:"worktree_path"`
+	BranchName            string        `json:"branch_name,omitempty"`
+	ExecStatus            ExecStatus    `json:"exec_status"`
+	Warnings              []string      `json:"warnings,omitempty"`
+	NextSteps             []string      `json:"next_steps,omitempty"`
 }
+
+type SendResponse = SpawnResponse
 
 type SendRequest struct {
 	TaskID          string `json:"task_id"`
 	BodyFile        string `json:"body_file"`
 	Cwd             string `json:"cwd,omitempty"`
 	Interrupt       bool   `json:"interrupt,omitempty"`
+	IfDispatchID    string `json:"if_dispatch_id,omitempty"`
 	PromoteEdit     bool   `json:"promote_edit,omitempty"`
 	AllowSharedEdit bool   `json:"allow_shared_edit,omitempty"`
 	Model           string `json:"model,omitempty"`
@@ -366,6 +424,9 @@ type WaitDispatchItem struct {
 	FailureKind         FailureKind   `json:"failure_kind,omitempty"`
 	Retryable           *bool         `json:"retryable,omitempty"`
 	RecentActions       []string      `json:"recent_actions,omitempty"`
+	AwakeDurationSec    *int64        `json:"awake_duration_sec,omitempty"`
+	StderrLines         int           `json:"stderr_lines,omitempty"`
+	StallWarningCount   int           `json:"stall_warning_count,omitempty"`
 	Report              *WorkerReport `json:"report,omitempty"`
 
 	EffectiveWallTimeoutSec *int `json:"effective_wall_timeout_sec,omitempty"`

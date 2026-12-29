@@ -61,11 +61,11 @@ const CoreGuide = `# Forkeep coordinator guide
    forkeep logs <dispatch_id> [--raw] [--cursor N] [--limit N] --json
    forkeep logs <dispatch_id> -f [--json]
    forkeep diff --task <id|name> [--stat]
-4. Steer or retry existing tasks.
-   forkeep send --task <id|name> [--interrupt] [--promote-edit] --body-file /tmp/answer.md --json
+4. Follow up, interrupt, or retry existing tasks.
+   forkeep send --task <id|name> [--interrupt [--if-dispatch <disp_id>]] [--promote-edit] --body-file /tmp/answer.md --json
    forkeep retry --task <id|name> --spec-file /tmp/brief.md --json
    forkeep stop <dispatch_id>
-   Use send to follow up in the same session (--interrupt stops/steers a running worker; --promote-edit upgrades a readonly task to edit).
+   Use send to follow up in the same session (--interrupt stops an in-flight worker and resumes the session in a new dispatch rather than live in-turn steering; add --if-dispatch <disp_id> to guard against interrupting a newer dispatch; --promote-edit upgrades a readonly task to edit).
    Keep tasks dormant for follow-ups. On errors or retry_circuit_open, inspect logs and follow next_steps instead of creating a duplicate task.
 5. Close and clean up finished tasks.
    forkeep close --task <id|name> --cleanup-worktree

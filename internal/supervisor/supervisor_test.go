@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -957,5 +959,281 @@ printf '%s\n' '{"event":"result","result":{"status":"CANCELLED"}}'`,
 	})
 	if resD.ExecStatus != protocol.ExecCrashed || resD.ErrorMessage != "flush failed" {
 		t.Fatalf("expected error after message to settle as crashed, got %+v", resD)
+	}
+}
+
+type stubClaudeDriver struct {
+	stubTurnDriver
+}
+
+func (stubClaudeDriver) ID() string { return "claude" }
+func (stubClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.ClaudeDriver{}.ParseLine(line)
+}
+
+func TestParseWorkerFooterWithSource(t *testing.T) {
+	out, src, q, sum := ParseWorkerFooterWithSource("Implemented fix.\nOUTCOME: done")
+	if out != protocol.OutcomeDone || src != protocol.OutcomeSourceExplicit || q != "" || sum != "Implemented fix." {
+		t.Fatalf("explicit footer: out=%s src=%s q=%q sum=%q", out, src, q, sum)
+	}
+	out2, src2, q2, sum2 := ParseWorkerFooterWithSource("Implemented fix without footer.")
+	if out2 != protocol.OutcomeDone || src2 != protocol.OutcomeSourceInferred || q2 != "" || sum2 != "Implemented fix without footer." {
+		t.Fatalf("inferred footer: out=%s src=%s q=%q sum=%q", out2, src2, q2, sum2)
+	}
+}
+
+func TestRunMessagePhasesFinalSelectionAndLegacyDemotion(t *testing.T) {
+	// 1. Codex commentary-only exit-0 (no turn.completed) leaves LastMessage empty and archives partial text.
+	art1 := t.TempDir()
+	res1 := Run(context.Background(), RunParams{
+		ArtifactDir: art1, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking repo..."}}'`,
+		}},
+	})
+	if res1.ExecStatus != protocol.ExecCompleted || res1.LastMessage != "" || res1.HasFinalAnswer || res1.PartialMessage != "Checking repo..." {
+		t.Fatalf("commentary-only run: %+v", res1)
+	}
+	if raw, err := os.ReadFile(filepath.Join(art1, "final_message.md")); err != nil || string(raw) != "Checking repo..." {
+		t.Fatalf("commentary final_message.md: %q err=%v", raw, err)
+	}
+
+	// 2. Multiple explicit final_answer messages with tool calls in between: last final_answer wins, even if followed by commentary.
+	res2 := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Draft answer"}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"go test"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Final verified answer\nOUTCOME: done"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Trailing commentary"}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if res2.ExecStatus != protocol.ExecCompleted || !res2.HasFinalAnswer || res2.LastMessage != "Final verified answer\nOUTCOME: done" {
+		t.Fatalf("multiple final_answer run: %+v", res2)
+	}
+
+	// 3. Legacy untagged message before tool call + empty turn.completed is demoted (not confirmed final answer).
+	art3 := t.TempDir()
+	res3 := Run(context.Background(), RunParams{
+		ArtifactDir: art3, WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Let me inspect files first."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
+printf '%s\n' '{"type":"turn.completed"}'`,
+		}},
+	})
+	if res3.ExecStatus != protocol.ExecCompleted || res3.LastMessage != "" || res3.HasFinalAnswer || res3.PartialMessage != "Let me inspect files first." {
+		t.Fatalf("legacy demoted run: %+v", res3)
+	}
+	if raw, err := os.ReadFile(filepath.Join(art3, "final_message.md")); err != nil || string(raw) != "Let me inspect files first." {
+		t.Fatalf("demoted final_message.md: %q err=%v", raw, err)
+	}
+}
+
+func TestRunClaudeChildResultDoesNotCompleteRootTurn(t *testing.T) {
+	var boundSession string
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		WallTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
+		TeardownGrace: 100 * time.Millisecond,
+		OnSessionBound: func(sid string) {
+			boundSession = sid
+		},
+		Driver: stubClaudeDriver{stubTurnDriver: stubTurnDriver{
+			script: `printf '%s\n' '{"type":"system","session_id":"sess-root"}'
+printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent done"}'
+printf '%s\n' '{"type":"result","session_id":"sess-child","parent_tool_use_id":"tu_2","is_error":true,"result":"subagent failed"}'
+sleep 0.3
+printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"result":"Root answer.\nOUTCOME: done"}'`,
+		}},
+	})
+	if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || boundSession != "sess-root" ||
+		res.LastMessage != "Root answer.\nOUTCOME: done" || !res.TurnCompleted {
+		t.Fatalf("child result interfered with root turn: bound=%q res=%+v", boundSession, res)
+	}
+}
+
+func TestRunNormalizedToolEditedFiles(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(t.TempDir(), "link-work")
+	if err := os.Symlink(workDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q}]}}'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`,
+		filepath.Join(workDir, "pkg", "a.go"),
+		filepath.Join(linkDir, "sub", "b.go"),
+	)
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,
+		Driver: usageDriver{stubTurnDriver: stubTurnDriver{script: script}},
+	})
+	want := []string{"pkg/a.go", "sub/b.go"}
+	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(res.ToolEditedFiles, want) {
+		t.Fatalf("ToolEditedFiles = %v, want %v (res=%+v)", res.ToolEditedFiles, want, res)
+	}
+}
+
+func TestDetachedPipeHelper(t *testing.T) {
+	pidFile := os.Getenv("FORKEEP_TEST_DETACHED_PID_FILE")
+	if pidFile == "" {
+		return
+	}
+	if os.Getenv("FORKEEP_TEST_DETACHED_GRANDCHILD") == "1" {
+		time.Sleep(10 * time.Second)
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(2)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestDetachedPipeHelper$")
+	cmd.Env = append(os.Environ(), "FORKEEP_TEST_DETACHED_GRANDCHILD=1")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		os.Exit(3)
+	}
+	_ = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	fmt.Println("MSG")
+	fmt.Println("TURN_DONE")
+	os.Exit(0)
+}
+
+type detachedPipeDriver struct {
+	stubTurnDriver
+	exe     string
+	pidFile string
+}
+
+func (d detachedPipeDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{
+		Binary: d.exe,
+		Args:   []string{"-test.run=^TestDetachedPipeHelper$"},
+		Env:    []string{"FORKEEP_TEST_DETACHED_PID_FILE=" + d.pidFile},
+	}, nil
+}
+
+type stdinPromptDriver struct {
+	stubTurnDriver
+	stdin string
+}
+
+func (d stdinPromptDriver) BuildCommand(driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "sh", Args: []string{"-c", d.script}, Stdin: d.stdin}, nil
+}
+
+func TestRunDiagnosticsStdinForcedPipeCloseAndArtifactWarnings(t *testing.T) {
+	// 1. AwakeDurationSec derives from the monotonic awake clock, not wall time.
+	resAwake := runWithAwakeClock(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		Driver: stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
+	}, func() time.Duration { return 42 * time.Second })
+	if resAwake.ExecStatus != protocol.ExecCompleted || resAwake.AwakeDurationSec != 42 || !resAwake.HasStarted {
+		t.Fatalf("expected AwakeDurationSec=42 from awake clock, got %+v", resAwake)
+	}
+
+	// 2. StderrLines, StallWarningCount, callbacks, and ExitSignal.
+	var maxStderr, maxStall atomic.Int32
+	resStall := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(),
+		IdleWarnAfter: 80 * time.Millisecond, IdleTimeout: 500 * time.Millisecond, WallTimeout: 5 * time.Second,
+		OnStderrLine:   func(n int) { maxStderr.Store(int32(n)) },
+		OnStallWarning: func(n int) { maxStall.Store(int32(n)) },
+		Driver:         stubTurnDriver{script: `printf 'e1\ne2\ne3\n' >&2; sleep 0.22; echo MSG; echo TURN_DONE`},
+	})
+	if resStall.ExecStatus != protocol.ExecCompleted || resStall.StderrLines != 3 || maxStderr.Load() != 3 ||
+		resStall.StallWarningCount < 1 || maxStall.Load() < 1 {
+		t.Fatalf("expected stderr_lines=3 and stall_warning_count>=1, got %+v (cb stderr=%d stall=%d)", resStall, maxStderr.Load(), maxStall.Load())
+	}
+
+	resSig := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stubTurnDriver{script: "kill -KILL $$"},
+	})
+	if resSig.ExecStatus != protocol.ExecCrashed || resSig.ExitSignal != "SIGKILL" {
+		t.Fatalf("expected ExitSignal=SIGKILL, got %+v", resSig)
+	}
+
+	// 3. Stdin short-write / EPIPE: must NOT mask real provider stderr error, and exit-0 without turn.completed marks StdinTruncated + OutputIncomplete.
+	bigStdin := strings.Repeat("prompt-data-", 64*1024) // >768 KiB exceeds kernel pipe buffer
+	resEpipeErr := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stdinPromptDriver{
+			stubTurnDriver: stubTurnDriver{script: `echo "provider auth failed" >&2; exit 1`},
+			stdin:          bigStdin,
+		},
+	})
+	if resEpipeErr.ExecStatus != protocol.ExecCrashed || resEpipeErr.ErrorMessage != "provider auth failed" ||
+		!resEpipeErr.StdinTruncated || !resEpipeErr.OutputIncomplete {
+		t.Fatalf("expected provider stderr preserved over EPIPE with OutputIncomplete, got %+v", resEpipeErr)
+	}
+
+	resEpipeExit0 := Run(context.Background(), RunParams{
+		ArtifactDir: t.TempDir(), WorkDir: t.TempDir(), WallTimeout: 5 * time.Second,
+		Driver: stdinPromptDriver{
+			stubTurnDriver: stubTurnDriver{script: `echo MSG; exit 0`},
+			stdin:          bigStdin,
+		},
+	})
+	if resEpipeExit0.ExecStatus != protocol.ExecCompleted || !resEpipeExit0.StdinTruncated || !resEpipeExit0.OutputIncomplete ||
+		!strings.Contains(resEpipeExit0.ErrorMessage, "stdin delivery incomplete") {
+		t.Fatalf("expected exit-0 stdin short-write without turn.completed to flag StdinTruncated+OutputIncomplete, got %+v", resEpipeExit0)
+	}
+
+	// 4. Forced pipe close when a detached grandchild holds stdout open sets OutputIncomplete=true.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	t.Cleanup(func() {
+		if raw, rerr := os.ReadFile(pidFile); rerr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	resPipe := Run(context.Background(), RunParams{
+		ArtifactDir:      t.TempDir(),
+		WorkDir:          t.TempDir(),
+		WallTimeout:      5 * time.Second,
+		PipeGraceTimeout: 50 * time.Millisecond,
+		PipeDrainTimeout: 100 * time.Millisecond,
+		Driver:           detachedPipeDriver{exe: exe, pidFile: pidFile},
+	})
+	if resPipe.ExecStatus != protocol.ExecCompleted || !resPipe.OutputIncomplete {
+		t.Fatalf("expected forced pipe-close to mark OutputIncomplete=true, got %+v", resPipe)
+	}
+
+	// 5. Artifact write failures log a one-time warning without blocking pipe draining.
+	artWarn := t.TempDir()
+	for _, blocked := range []string{"prompt.txt", "final_message.md"} {
+		if err := os.Mkdir(filepath.Join(artWarn, blocked), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var warnLogs bytes.Buffer
+	resWarn := Run(context.Background(), RunParams{
+		DispatchID:  "disp_art_warn",
+		ArtifactDir: artWarn,
+		WorkDir:     t.TempDir(),
+		WallTimeout: 5 * time.Second,
+		LogWriter:   &warnLogs,
+		Driver:      stubTurnDriver{script: "echo MSG; echo TURN_DONE"},
+	})
+	logText := warnLogs.String()
+	if resWarn.ExecStatus != protocol.ExecCompleted || resWarn.LastMessage == "" ||
+		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=prompt.txt") != 1 ||
+		strings.Count(logText, "artifact_write_failed dispatch=disp_art_warn file=final_message.md") != 1 {
+		t.Fatalf("expected one-time artifact write warnings without blocking completion: res=%+v logs=%q", resWarn, logText)
 	}
 }

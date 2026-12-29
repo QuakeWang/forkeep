@@ -132,13 +132,15 @@ func (e *Engine) resolveWaitTargets(ctx context.Context, rawSelectors []string, 
 
 const maxReportChangedFiles = 30
 
-func capReportDiff(res workspace.DiffResult, ref string) ([]string, int, string) {
-	files := res.ChangedFiles
-	total := 0
-	if len(files) > maxReportChangedFiles {
-		total = len(files)
-		files = append([]string(nil), files[:maxReportChangedFiles]...)
+func capStringSlice(items []string, limit int) ([]string, int) {
+	if len(items) > limit {
+		return append([]string(nil), items[:limit]...), len(items)
 	}
+	return items, 0
+}
+
+func capReportDiff(res workspace.DiffResult, ref string) ([]string, int, string) {
+	files, total := capStringSlice(res.ChangedFiles, maxReportChangedFiles)
 	return files, total, capDiffStat(res.DiffStat, ref, maxReportChangedFiles)
 }
 
@@ -187,11 +189,21 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			asOf = d.EndedAt
 		}
 		var recent []string
+		var awakeDurationSec *int64
+		var stderrLines, stallWarningCount int
 		if d.ExecStatus == protocol.ExecRunning {
-			if lastAct, act, ok := e.activeSnapshot(d.ID); ok {
-				d.LastActivityAt = lastAct
-				recent = act
+			if snap, ok := e.activeSnapshot(d.ID); ok {
+				d.LastActivityAt = snap.lastActivityAt
+				recent = snap.recentActions
+				awake := snap.awakeDurationSec
+				awakeDurationSec = &awake
+				stderrLines = snap.stderrLines
+				stallWarningCount = snap.stallWarningCount
 			}
+		} else if d.Report != nil {
+			awakeDurationSec = d.Report.AwakeDurationSec
+			stderrLines = d.Report.StderrLines
+			stallWarningCount = d.Report.StallWarningCount
 		}
 
 		var resumeCommand string
@@ -226,6 +238,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			FailureKind:         d.FailureKind,
 			Retryable:           d.Retryable,
 			RecentActions:       recent,
+			AwakeDurationSec:    awakeDurationSec,
+			StderrLines:         stderrLines,
+			StallWarningCount:   stallWarningCount,
 			Report:              d.Report,
 
 			EffectiveWallTimeoutSec: d.EffectiveWallTimeoutSec,
@@ -414,10 +429,10 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 		d := tasks[i].LatestDispatch
 		if d != nil {
 			if d.ExecStatus == protocol.ExecRunning {
-				if lastAct, act, ok := e.activeSnapshot(d.ID); ok {
-					d.LastActivityAt = lastAct
-					if len(act) > 0 {
-						tasks[i].RecentActions = act
+				if snap, ok := e.activeSnapshot(d.ID); ok {
+					d.LastActivityAt = snap.lastActivityAt
+					if len(snap.recentActions) > 0 {
+						tasks[i].RecentActions = snap.recentActions
 					}
 				}
 			}
@@ -456,6 +471,9 @@ func (e *Engine) Models(ctx context.Context, req protocol.ModelsRequest) (protoc
 		}
 		if drv, ok := e.registry.Get(agent); ok {
 			agent = drv.ID()
+		}
+		if len(models) == 0 && len(warnings) > 0 && agent != "claude" && agent != "cursor" {
+			return protocol.ModelsResponse{}, catalog.CatalogUnavailableError(agent, req.Query, warnings)
 		}
 		res, err := catalog.ResolveModels(models, agent, req.Query, req.Effort)
 		if err != nil {

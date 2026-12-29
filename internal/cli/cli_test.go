@@ -1328,3 +1328,72 @@ func TestPrintWaitIncludesErrorMessage(t *testing.T) {
 		t.Fatalf("expected both error and summary lines for disp_both, got:\n%s", out)
 	}
 }
+
+func TestSendIfDispatchValidationCapabilityAndOutput(t *testing.T) {
+	paths := cliTestPaths(t)
+	ln, err := net.Listen("unix", paths.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasCap atomic.Bool
+	var gotReq protocol.SendRequest
+	var posts atomic.Int32
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			caps := []string{"service_tier", "effective_timeouts"}
+			if hasCap.Load() {
+				caps = append(caps, "if_dispatch")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.HealthCheckResponse{
+				Status: "ok", Capabilities: caps,
+			}})
+			return
+		}
+		posts.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": protocol.SendResponse{
+			TaskID:                "task_1",
+			TaskName:              "coder",
+			DispatchID:            "disp_2",
+			InterruptedDispatchID: gotReq.IfDispatchID,
+			AgentID:               "codex",
+		}})
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	brief := filepath.Join(t.TempDir(), "body.md")
+	if err := os.WriteFile(brief, []byte("follow-up"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty --if-dispatch is rejected before contacting daemon.
+	for _, val := range []string{"", "   "} {
+		var out, stderr bytes.Buffer
+		code := Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", val, "--body-file", brief, "--json"}, &out, &stderr)
+		if code != 1 || !strings.Contains(out.String(), `"invalid_argument"`) || !strings.Contains(out.String(), "--if-dispatch cannot be empty") {
+			t.Fatalf("empty --if-dispatch %q: exit=%d out=%s err=%s", val, code, &out, &stderr)
+		}
+	}
+	// Old daemon without if_dispatch capability is rejected with daemon_outdated before posting /v1/send.
+	var out, stderr bytes.Buffer
+	code := Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief, "--json"}, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), `"daemon_outdated"`) || !strings.Contains(out.String(), "--if-dispatch") {
+		t.Fatalf("outdated daemon: exit=%d out=%s err=%s", code, &out, &stderr)
+	}
+	if posts.Load() != 0 {
+		t.Fatalf("expected 0 /v1/send calls before capability check passed, got %d", posts.Load())
+	}
+
+	// Upgraded daemon receives if_dispatch_id and text output prints interrupted=<id>.
+	hasCap.Store(true)
+	out.Reset()
+	stderr.Reset()
+	code = Run([]string{"send", "--task", "task_1", "--interrupt", "--if-dispatch", "disp_1", "--body-file", brief}, &out, &stderr)
+	if code != 0 || stderr.Len() != 0 || gotReq.IfDispatchID != "disp_1" || !gotReq.Interrupt {
+		t.Fatalf("upgraded send: exit=%d req=%+v out=%s err=%s", code, gotReq, &out, &stderr)
+	}
+	if !strings.Contains(out.String(), "Resumed task=task_1 name=coder dispatch=disp_2 agent=codex interrupted=disp_1") {
+		t.Fatalf("unexpected text output: %q", out.String())
+	}
+}

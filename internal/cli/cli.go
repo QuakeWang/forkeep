@@ -115,21 +115,29 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return c.spawn()
 	case "send":
 		var req protocol.SendRequest
+		ifDispatchFlag := &singleStringFlag{target: &req.IfDispatchID}
 		c.Var(&singleStringFlag{target: &req.TaskID}, "task", "task id or name")
 		c.StringVar(&req.BodyFile, "body-file", "", "path to follow-up message file")
 		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
 		c.BoolVar(&req.Interrupt, "interrupt", false, "stop active dispatch first and resume session")
+		c.Var(ifDispatchFlag, "if-dispatch", "require active or latest dispatch id to match before sending or interrupting")
 		c.BoolVar(&req.PromoteEdit, "promote-edit", false, "upgrade a readonly task to edit (workspace_write) in the same session")
 		c.BoolVar(&req.AllowSharedEdit, "allow-shared-edit", false, "allow concurrent in-place edits on disjoint modules/files")
 		c.dispatchFlags(&req.Model, &req.Effort, &req.WallTimeoutSec, &req.IdleTimeoutSec)
 		if err := c.parseNoPositional(); err != nil {
 			return c.parseError(err)
 		}
+		if ifDispatchFlag.set && strings.TrimSpace(req.IfDispatchID) == "" {
+			return c.invalid("--if-dispatch cannot be empty")
+		}
 		if err := resolveBriefPath(&req.BodyFile); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
 		}
 		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		if ifDispatchFlag.set {
+			return runRPCWithCapability(c, &req, "if_dispatch", c.printDispatch)
 		}
 		return runRPC(c, &req, c.printDispatch)
 	case "retry":
@@ -837,7 +845,11 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 		}
 		fmt.Fprintf(c.stdout, "%s task=%s%s dispatch=%s agent=%s model=%s effort=%s worktree=%s%s\n", verb, resp.TaskID, namePart, resp.DispatchID, resp.AgentID, resp.ResolvedModel, resp.ResolvedEffort, resp.WorktreePath, tierPart)
 	case "send":
-		fmt.Fprintf(c.stdout, "Resumed task=%s%s dispatch=%s agent=%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID)
+		interruptedPart := ""
+		if resp.InterruptedDispatchID != "" {
+			interruptedPart = " interrupted=" + resp.InterruptedDispatchID
+		}
+		fmt.Fprintf(c.stdout, "Resumed task=%s%s dispatch=%s agent=%s%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID, interruptedPart)
 	case "retry":
 		fmt.Fprintf(c.stdout, "Retried task=%s%s with fresh session dispatch=%s agent=%s%s\n", resp.TaskID, namePart, resp.DispatchID, resp.AgentID, tierPart)
 	}

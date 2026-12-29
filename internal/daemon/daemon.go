@@ -160,7 +160,7 @@ func Serve(ctx context.Context, paths config.Paths) error {
 			Version:      version.Current(),
 			UptimeSec:    eng.UptimeSec(),
 			Active:       eng.ActiveCount(),
-			Capabilities: []string{"service_tier", "effective_timeouts"},
+			Capabilities: []string{"service_tier", "effective_timeouts", "if_dispatch"},
 		})
 	}))
 	mux.HandleFunc("/v1/shutdown", touch(func(w http.ResponseWriter, r *http.Request) {

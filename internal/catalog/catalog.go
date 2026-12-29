@@ -83,14 +83,41 @@ func (r *Resolver) ListModels(ctx context.Context, agentID string, refresh bool)
 			}
 			continue
 		}
-		if len(models) > 0 {
-			r.mu.Lock()
-			r.cache[d.ID()] = cachedCatalog{models: models, fetchedAt: time.Now()}
-			r.mu.Unlock()
-			all = append(all, models...)
+		if len(models) == 0 {
+			if len(cached.models) > 0 {
+				all = append(all, cached.models...)
+				warnings = append(warnings, fmt.Sprintf("%s live model refresh returned no models; using cached catalog", d.ID()))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("%s model discovery unavailable: returned no models", d.ID()))
+			}
+			continue
 		}
+		r.mu.Lock()
+		r.cache[d.ID()] = cachedCatalog{models: models, fetchedAt: time.Now()}
+		r.mu.Unlock()
+		all = append(all, models...)
 	}
 	return all, warnings, nil
+}
+
+func CatalogUnavailableError(agentID, rawModel string, warnings []string) *protocol.ErrorBody {
+	detail := "model discovery failed or returned incomplete results"
+	if len(warnings) > 0 {
+		detail = strings.Join(warnings, "; ")
+	}
+	return &protocol.ErrorBody{
+		Code:    "model_catalog_unavailable",
+		Message: fmt.Sprintf("Model catalog for %s is unavailable (%s); cannot validate model %q.", agentID, detail, rawModel),
+		Data: map[string]any{
+			"agent":    agentID,
+			"query":    rawModel,
+			"warnings": warnings,
+		},
+		NextSteps: []string{
+			fmt.Sprintf("Run `forkeep models --agent %s --refresh --json` or `forkeep doctor --json` to diagnose model discovery.", agentID),
+			"Omit --model to use the provider default once the agent CLI is healthy.",
+		},
+	}
 }
 
 func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort string, refresh bool) (protocol.ResolvedModelInfo, error) {
@@ -98,9 +125,12 @@ func (r *Resolver) Resolve(ctx context.Context, agentID, rawModel, rawEffort str
 	if strings.TrimSpace(rawModel) == "" {
 		return validateEffort(agentID, protocol.ModelInfo{}, normalizeEffort(rawEffort))
 	}
-	models, _, err := r.ListModels(ctx, agentID, refresh)
+	models, warnings, err := r.ListModels(ctx, agentID, refresh)
 	if err != nil {
 		return protocol.ResolvedModelInfo{}, err
+	}
+	if len(models) == 0 && len(warnings) > 0 && agentID != "claude" && agentID != "cursor" {
+		return protocol.ResolvedModelInfo{}, CatalogUnavailableError(agentID, rawModel, warnings)
 	}
 	return ResolveModels(models, agentID, rawModel, rawEffort)
 }

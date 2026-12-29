@@ -39,6 +39,16 @@ func ReportsCumulativeUsage(d Driver) bool {
 	return ok && c.ReportsCumulativeUsage()
 }
 
+// StructuredFileChangeReporter indicates a driver extracts edited paths from file-change events.
+type StructuredFileChangeReporter interface {
+	ReportsFileChanges() bool
+}
+
+func ReportsFileChanges(d Driver) bool {
+	c, ok := d.(StructuredFileChangeReporter)
+	return ok && c.ReportsFileChanges()
+}
+
 type LaunchSpec struct {
 	WorkDir         string
 	Prompt          string
