@@ -1307,7 +1307,7 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 					case res.SkippedOversizedStdout:
 						summary = "(completed with oversized stdout event (>16 MiB) skipped; inspect raw stdout with `forkeep logs --raw`)"
 					case res.PartialMessage != "":
-						summary = "(completed without a confirmed final answer; only progress/commentary text was observed — inspect final_message_path or `forkeep logs`)"
+						summary = "(completed without a confirmed final answer; only pre-tool/commentary text was observed — inspect final_message_path or `forkeep logs`)"
 					default:
 						summary = "(completed with empty final message; inspect logs with `forkeep logs`)"
 					}

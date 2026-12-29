@@ -2461,6 +2461,21 @@ printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_executio
 printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'
 printf '%s\n' '{"type":"turn.completed"}'`,
 		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "collab_early"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Spawning helper..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'`,
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "mid_final_early"},
+			script: `cat >/dev/null
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Will now run verification"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Verifying..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"true"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'`,
+		},
 	)
 
 	for _, tc := range []struct {
@@ -2474,6 +2489,8 @@ printf '%s\n' '{"type":"turn.completed"}'`,
 		{"explicit", protocol.OutcomeFindingsReported, protocol.OutcomeSourceExplicit, "Second answer", ""},
 		{"inferred", protocol.OutcomeDone, protocol.OutcomeSourceInferred, "All edits verified.", ""},
 		{"legacy", protocol.OutcomeUnreported, "", "commentary", "Running checks now..."},
+		{"collab_early", protocol.OutcomeUnreported, "", "commentary", "Spawning helper..."},
+		{"mid_final_early", protocol.OutcomeUnreported, "", "commentary", "Verifying..."},
 	} {
 		sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: tc.agent, Mode: protocol.ModeReadonly, SpecFile: brief, Cwd: repo})
 		if err != nil {
@@ -2497,15 +2514,47 @@ printf '%s\n' '{"type":"turn.completed"}'`,
 
 func TestSharedWorkspaceDiffAttributionAndErrors(t *testing.T) {
 	ctx := context.Background()
+	outsideDir := t.TempDir()
+	var mixedChanges []map[string]string
+	for i := 1; i <= 35; i++ {
+		mixedChanges = append(mixedChanges, map[string]string{"path": fmt.Sprintf("pkg/f_%02d.go", i)})
+	}
+	for i := 1; i <= 10; i++ {
+		mixedChanges = append(mixedChanges,
+			map[string]string{"path": filepath.Join(outsideDir, fmt.Sprintf("ext_%02d.go", i))},
+			map[string]string{"path": fmt.Sprintf("../out_%02d.go", i)},
+		)
+	}
+	mixedEvent, err := json.Marshal(map[string]any{
+		"type": "item.completed",
+		"item": map[string]any{"id": "fc1", "type": "file_change", "changes": mixedChanges},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	eng, repo, brief := setupEngineTest(t,
 		codexScriptDriver{
 			fakeDriver: fakeDriver{id: "codex"},
-			script: `cat >/dev/null
+			script: fmt.Sprintf(`cat >/dev/null
 mkdir -p "$1/pkg"
 echo "edited" > "$1/pkg/worker.go"
-printf '{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"%s/pkg/worker.go"},{"path":"pkg/worker.go"}]}}\n' "$1"
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updated worker.go\nOUTCOME: done"}}'
-printf '%s\n' '{"type":"turn.completed"}'`,
+printf '{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":"%%s/pkg/worker.go"},{"path":"pkg/worker.go"},{"path":%q},{"path":"../escaped.go"}]}}\n' "$1"
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Updated worker.go\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, filepath.Join(outsideDir, "temp.go")),
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "outside_only"},
+			script: fmt.Sprintf(`cat >/dev/null
+printf '{"type":"item.completed","item":{"id":"fc1","type":"file_change","changes":[{"path":%q},{"path":"../outside.txt"}]}}\n'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Verified in temp dir\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, filepath.Join(outsideDir, "scratch.go")),
+		},
+		codexScriptDriver{
+			fakeDriver: fakeDriver{id: "capped_mixed"},
+			script: fmt.Sprintf(`cat >/dev/null
+printf '%%s\n' '%s'
+printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Bulk edited\nOUTCOME: done"}}'
+printf '%%s\n' '{"type":"turn.completed"}'`, string(mixedEvent)),
 		},
 		codexScriptDriver{
 			fakeDriver: fakeDriver{id: "breakgit"},
@@ -2514,6 +2563,33 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"
 printf '%s\n' '{"type":"turn.completed"}'`,
 		},
 	)
+	// Outside-only file_change events must not pollute tool_edited_files on a clean repo.
+	spOut, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "outside_only", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wOut, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spOut.DispatchID}, BudgetSec: 10})
+	if r := wOut.Dispatches[0].Report; r == nil || len(r.ChangedFiles) != 0 || len(r.ToolEditedFiles) != 0 ||
+		r.ToolEditedFilesTotal != 0 || r.DiffState != protocol.DiffStateOK || r.EditEvidence != protocol.EditEvidenceProviderEvents {
+		t.Fatalf("outside-only file_change leaked into report: %+v", r)
+	}
+
+	// Mixed 35 in-repo + 10 outside-repo paths: only in-repo paths count toward the 30-item cap and total.
+	spCap, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "capped_mixed", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCap, _ := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spCap.DispatchID}, BudgetSec: 10})
+	if r := wCap.Dispatches[0].Report; r == nil || len(r.ToolEditedFiles) != maxReportChangedFiles || r.ToolEditedFilesTotal != 35 {
+		t.Fatalf("mixed capped tool_edited_files: len=%d total=%d report=%+v", len(r.ToolEditedFiles), r.ToolEditedFilesTotal, r)
+	} else {
+		for _, f := range r.ToolEditedFiles {
+			if strings.HasPrefix(f, "/") || strings.HasPrefix(f, "..") {
+				t.Fatalf("non-repo-relative path leaked into tool_edited_files: %q", f)
+			}
+		}
+	}
+
 	// Pre-existing dirty file in shared checkout.
 	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)

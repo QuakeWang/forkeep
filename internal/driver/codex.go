@@ -268,6 +268,18 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 					EditedPaths:  paths,
 				}}
 			}
+		case "tool_call", "mcp_tool_call", "collab_tool_call", "web_search":
+			phase := protocol.ToolPhaseStarted
+			if evType == "item.completed" {
+				phase = protocol.ToolPhaseCompleted
+			}
+			return []protocol.NormalizedEvent{{
+				Timestamp:    now,
+				Kind:         protocol.EventToolCall,
+				MessageScope: protocol.MessageScopeRoot,
+				ToolPhase:    phase,
+				Text:         formatCodexToolItem(itemType, item),
+			}}
 		}
 	case "turn.completed":
 		u := parseCodexUsage(raw["usage"])
@@ -315,6 +327,39 @@ func parseCodexMessagePhase(v any) protocol.MessagePhase {
 	default:
 		return protocol.MessagePhaseUnknown
 	}
+}
+
+func formatCodexToolItem(itemType string, item map[string]any) string {
+	switch itemType {
+	case "web_search":
+		if q, _ := item["query"].(string); strings.TrimSpace(q) != "" {
+			return "web_search: " + strings.TrimSpace(q)
+		}
+		if action, _ := item["action"].(map[string]any); action != nil {
+			if q, _ := action["query"].(string); strings.TrimSpace(q) != "" {
+				return "web_search: " + strings.TrimSpace(q)
+			}
+		}
+	case "mcp_tool_call":
+		server, _ := item["server"].(string)
+		tool, _ := item["tool"].(string)
+		server, tool = strings.TrimSpace(server), strings.TrimSpace(tool)
+		if server != "" && tool != "" {
+			return "mcp: " + server + "/" + tool
+		}
+		if tool != "" {
+			return "mcp: " + tool
+		}
+	default:
+		name, _ := item["tool"].(string)
+		if strings.TrimSpace(name) == "" {
+			name, _ = item["name"].(string)
+		}
+		if strings.TrimSpace(name) != "" {
+			return itemType + ": " + strings.TrimSpace(name)
+		}
+	}
+	return itemType
 }
 
 func extractCodexFileChangePaths(item map[string]any) []string {

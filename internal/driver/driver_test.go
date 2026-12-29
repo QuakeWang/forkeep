@@ -980,6 +980,23 @@ func TestCodexPhaseAndFileChangePaths(t *testing.T) {
 		!slices.Equal(fc[0].EditedPaths, []string{"/repo/pkg/a.go", "cmd/b.go"}) {
 		t.Fatalf("unexpected file_change event: %+v", fc)
 	}
+
+	for _, tc := range []struct {
+		line, wantPhase, wantText string
+	}{
+		{`{"type":"item.started","item":{"id":"t1","type":"tool_call","name":"read_file"}}`, protocol.ToolPhaseStarted, "tool_call: read_file"},
+		{`{"type":"item.completed","item":{"id":"t1","type":"tool_call","name":"read_file"}}`, protocol.ToolPhaseCompleted, "tool_call: read_file"},
+		{`{"type":"item.started","item":{"id":"c1","type":"collab_tool_call","tool":"spawn_agent"}}`, protocol.ToolPhaseStarted, "collab_tool_call: spawn_agent"},
+		{`{"type":"item.completed","item":{"id":"c1","type":"collab_tool_call","tool":"spawn_agent"}}`, protocol.ToolPhaseCompleted, "collab_tool_call: spawn_agent"},
+		{`{"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"github","tool":"get_pr"}}`, protocol.ToolPhaseStarted, "mcp: github/get_pr"},
+		{`{"type":"item.completed","item":{"id":"w1","type":"web_search","query":"golang filepath.Rel"}}`, protocol.ToolPhaseCompleted, "web_search: golang filepath.Rel"},
+	} {
+		evs := d.ParseLine([]byte(tc.line))
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].MessageScope != protocol.MessageScopeRoot ||
+			evs[0].ToolPhase != tc.wantPhase || evs[0].ToolID != "" || evs[0].Text != tc.wantText {
+			t.Errorf("%s: got %+v, want phase=%s text=%q tool_id=\"\"", tc.line, evs, tc.wantPhase, tc.wantText)
+		}
+	}
 }
 
 func TestClaudeParentToolUseIDScope(t *testing.T) {

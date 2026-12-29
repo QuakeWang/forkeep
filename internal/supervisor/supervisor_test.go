@@ -1012,6 +1012,30 @@ printf '%s\n' '{"type":"turn.completed"}'`,
 			wantPartial: "Let me inspect files first.",
 			wantArchive: "Let me inspect files first.",
 		},
+		{
+			name: "legacy_collab_tool_call_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Delegating check..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ct1","type":"collab_tool_call","tool":"spawn_agent"}}'`,
+			wantPartial: "Delegating check...",
+			wantArchive: "Delegating check...",
+		},
+		{
+			name: "legacy_tool_call_and_web_search_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Searching docs..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"ws1","type":"web_search","query":"forkeep"}}'`,
+			wantPartial: "Searching docs...",
+			wantArchive: "Searching docs...",
+		},
+		{
+			name: "mid_turn_final_answer_followed_by_tool_early_exit",
+			script: `printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Continuing verification now..."}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Running tests..."}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"go test"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","exit_code":0}}'`,
+			wantPartial: "Running tests...",
+			wantArchive: "Running tests...",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			art := t.TempDir()
@@ -1054,6 +1078,7 @@ printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"resul
 
 func TestRunNormalizedToolEditedFiles(t *testing.T) {
 	workDir := t.TempDir()
+	outsideDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1061,11 +1086,16 @@ func TestRunNormalizedToolEditedFiles(t *testing.T) {
 	if err := os.Symlink(workDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q}]}}'
+	escapeLink := filepath.Join(workDir, "escape-link")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`printf '%%s\n' '{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":%q},{"path":"./pkg/a.go"},{"path":%q},{"path":%q},{"path":"../outside.go"},{"path":"pkg/../../outside2.go"},{"path":"escape-link/secret.txt"},{"path":"escape-link/missing/../secret2.txt"},{"path":"."}]}}'
 printf '%%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Done"}}'
 printf '%%s\n' '{"type":"turn.completed"}'`,
 		filepath.Join(workDir, "pkg", "a.go"),
 		filepath.Join(linkDir, "sub", "b.go"),
+		filepath.Join(outsideDir, "temp.go"),
 	)
 	res := Run(context.Background(), RunParams{
 		ArtifactDir: t.TempDir(), WorkDir: workDir, WallTimeout: 5 * time.Second,

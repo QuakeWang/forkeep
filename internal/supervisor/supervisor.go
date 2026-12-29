@@ -378,8 +378,10 @@ func runWithAwakeClock(ctx context.Context, p RunParams, awakeSince func() time.
 		switch ev.Kind {
 		case protocol.EventToolCall:
 			if !isChild {
-				// A substantive tool call after an untagged message demotes that earlier message
-				// from being treated as a confirmed final answer.
+				// Any substantive root tool call after an earlier message (including an intermediate
+				// final_answer or an untagged message) demotes that earlier message from being treated
+				// as the turn's confirmed final answer.
+				finalAnswerMsg = ""
 				untaggedMsg = ""
 				for _, rawPath := range ev.EditedPaths {
 					if norm := normalizeEditedPath(workRoot, rawPath); norm != "" {
@@ -954,28 +956,58 @@ func truncateAtLimit(s, notice string, limit int) string {
 	return s[:cut] + notice
 }
 
+func stripDotSegments(p string) string {
+	sep := string(filepath.Separator)
+	leadingSlash := strings.HasPrefix(p, sep)
+	parts := strings.Split(p, sep)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		out = append(out, part)
+	}
+	res := strings.Join(out, sep)
+	if leadingSlash {
+		return sep + res
+	}
+	return res
+}
+
 func normalizeEditedPath(workRoot, raw string) string {
-	p := strings.TrimSpace(raw)
+	p := stripDotSegments(strings.TrimSpace(raw))
 	if p == "" {
 		return ""
 	}
-	if filepath.IsAbs(p) {
-		target := filepath.Clean(p)
-		if c, err := workspace.CanonicalPath(p); err == nil {
-			target = c
+	if workRoot == "" {
+		if filepath.IsAbs(p) {
+			return ""
 		}
-		if workRoot != "" {
-			if rel, err := filepath.Rel(workRoot, target); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return filepath.ToSlash(rel)
-			}
+		cleaned := filepath.Clean(p)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return ""
 		}
-		return filepath.ToSlash(target)
+		return filepath.ToSlash(cleaned)
 	}
-	cleaned := filepath.Clean(p)
-	if cleaned == "." {
+	candidate := p
+	if !filepath.IsAbs(candidate) {
+		// Join without lexically collapsing ".." first so symlinks inside workRoot
+		// pointing outside cannot escape via "..".
+		candidate = strings.TrimRight(workRoot, string(filepath.Separator)) + string(filepath.Separator) + p
+	}
+	target, err := workspace.CanonicalPath(candidate)
+	if err != nil {
+		// Fail closed when workRoot exists on disk (e.g. broken symlink or ".." in missing tail).
+		if _, statErr := os.Stat(workRoot); statErr == nil {
+			return ""
+		}
+		target = filepath.Clean(candidate)
+	}
+	rel, err := filepath.Rel(workRoot, target)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return ""
 	}
-	return filepath.ToSlash(cleaned)
+	return filepath.ToSlash(rel)
 }
 
 var signalNames = map[syscall.Signal]string{
