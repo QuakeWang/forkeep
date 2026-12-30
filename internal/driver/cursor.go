@@ -19,9 +19,11 @@ type CursorDriver struct {
 	Binary string
 }
 
-func (CursorDriver) ID() string                 { return "cursor" }
-func (d CursorDriver) BinaryName() string       { return cmp.Or(d.Binary, "agent") }
-func (CursorDriver) SupportsWritableDirs() bool { return true }
+func (CursorDriver) ID() string           { return "cursor" }
+func (d CursorDriver) BinaryName() string { return cmp.Or(d.Binary, "agent") }
+func (CursorDriver) Capabilities() Capabilities {
+	return Capabilities{WritableDirs: true}
+}
 
 func (d CursorDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
@@ -81,11 +83,9 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return nil
 	}
-	now := time.Now().Unix()
 	var events []protocol.NormalizedEvent
 	if raw.SessionID != "" && (raw.Type == "system" || raw.Type == "result") {
 		events = append(events, protocol.NormalizedEvent{
-			Timestamp:         now,
 			Kind:              protocol.EventSessionBound,
 			ProviderSessionID: raw.SessionID,
 		})
@@ -102,13 +102,12 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		}
 		if name != "" {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp: now,
-				Kind:      protocol.EventToolCall,
-				Text:      name,
+				Kind: protocol.EventToolCall,
+				Text: name,
 			})
 		}
 	case "result", "error":
-		ev := protocol.NormalizedEvent{Timestamp: now}
+		var ev protocol.NormalizedEvent
 		if raw.Usage != nil {
 			ev.Usage = &protocol.TokenUsage{
 				InputTokens:       raw.Usage.InputTokens,
@@ -131,7 +130,6 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			ev.MessagePhase = protocol.MessagePhaseFinalAnswer
 			ev.MessageScope = protocol.MessageScopeRoot
 			ev.Text = raw.Result
-			ev.Raw = bytes.Clone(line)
 			ev.TurnCompleted = true
 		default:
 			ev.Kind = protocol.EventTurnCompleted

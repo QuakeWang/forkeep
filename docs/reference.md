@@ -19,7 +19,7 @@
 
 `forkeep version`, `forkeep --version`, and `forkeep -v` print the CLI version without contacting the daemon. Use `forkeep version --json` for `result.version`. A link-time `-X github.com/QuakeWang/forkeep/internal/version.Version=...` override takes precedence over the Go module version. The module version, including Go 1.24+ pseudo-versions and any `+dirty` suffix, takes precedence over the VCS revision. Only when the module version is empty or `(devel)` does Forkeep use `0.1.0-dev+<revision>` (up to 12 revision characters) with a `-dirty` suffix for local changes. Without a revision it falls back to `0.1.0`.
 
-`forkeep daemon status` checks the socket without starting the daemon. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
+`forkeep daemon status` checks the socket without starting the daemon. When the socket is absent or refuses connections it reports `stopped`; on permission, timeout, or protocol/health errors it exits non-zero and reports `unreachable` instead of `stopped`. `forkeep doctor` starts it on demand and checks agent CLIs and writable directories. Both commands compare `cli_version` with the running `daemon_version`. A mismatch sets `version_mismatch` to `true` and adds a restart hint to `next_steps`. Wait for active dispatches to finish, then run `forkeep daemon restart`. A version check never restarts the daemon automatically.
 
 `forkeep doctor --json` includes a read-only `result.storage` summary across repositories. It checks only the log files eligible for the default 24-hour [artifact cleanup](#recovery-and-cleanup), without walking worktrees or dependency directories.
 
@@ -62,11 +62,11 @@ If a natural-language model query contains conflicting effort tokens or a token 
   - `findings_reported`: read-only review or research finished and findings were returned.
   - `needs_clarification`: worker stopped with a `QUESTION:` line; answer it with `forkeep send`.
   - `blocked`: worker could not proceed due to missing prerequisites, permissions, or conflicting requirements.
-  - `unreported`: returned when `exec_status` is `running`, `timed_out`, `stopped`, `crashed`, or `start_failed`. A `completed` dispatch also returns `unreported` if the final message is empty, if the worker exited after emitting only progress/commentary text without a final answer or turn completion (partial text is preserved in `final_message.md`), if stdin delivery was truncated without clean completion, or if `forkeep` skipped a stdout event larger than 16 MiB after the last parsed message.
-- Responses whose summary exceeds 4 KiB are archived in full to `final_message.md` (`final_message_path` is included when the archive is written and verified), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` is included when truncated; use `forkeep diff --task <id|name> --stat --json` for the complete `changed_files` list, while patch output from `forkeep diff` is capped at 64 KiB).
+  - `unreported`: returned when `exec_status` is `running`, `timed_out`, `stopped`, `crashed`, or `start_failed`. A `completed` dispatch also returns `unreported` if the final message is empty, if the worker exited after emitting only progress/commentary text without a final answer or turn completion (partial text is preserved in `final_message.md`), if stdin delivery was truncated without clean completion, or if `forkeep` skipped an [oversized stdout line or normalized event](#inspecting-logs) after the last parsed message.
+- Responses whose summary exceeds 4 KiB (or whose `QUESTION:` exceeds 1 KiB) are archived in full to `final_message.md` (`final_message_path` is included when the archive is written and verified), and `changed_files` in `WorkerReport` is capped at 30 entries (`changed_files_total` is included when truncated; use `forkeep diff --task <id|name> --stat --json` for the complete `changed_files` list, while patch output from `forkeep diff` is capped at 64 KiB).
 - Edit reports include diff attribution and workspace diff status: `diff_scope` (`workspace_since_task_base` when computed against the task base, which includes pre-existing dirty files in a shared workspace), `diff_state` (`ok`, `partial`, `unavailable`, or `skipped`), `tool_edited_files` / `tool_edited_files_total` (repo-relative paths observed from structured provider file-change events, such as Codex `file_change`), and `edit_evidence` (`provider_events`, `partial`, or `unavailable`).
 - Runtime and delivery diagnostics are surfaced on `WorkerReport` (and live on running `wait --json` items where applicable): `awake_duration_sec` (monotonic awake seconds excluding OS sleep), `stderr_lines`, `stall_warning_count`, `exit_signal`, and `output_incomplete`.
-- `ps --json` is compact by default (omitting embedded `report` payloads while including live `recent_actions` for running workers). Pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report.
+- `ps --json` is compact by default (skipping `report` decoding while including bounded live `recent_actions` — up to 5 recent actions, <= 256 bytes each, <= 1 KiB serialized total — for running workers, also surfaced in `wait --json`). Pass `--verbose` to include full latest reports, or call `forkeep wait <name> --json` to inspect one task's latest report.
 - `wait` and `ps --json` include `resume_command` once a task is `dormant` (with no active dispatch), its workspace exists, and a session is bound, so a human can open it in the native interactive CLI. While a task is still running, wait for it to settle or run `forkeep stop <dispatch_id>` (checking `confirmed=true`) before taking over.
 
 ### Steering, promoting, and retrying
@@ -84,10 +84,19 @@ If a natural-language model query contains conflicting effort tokens or a token 
 ```bash
 forkeep logs "$dispatch_id" --cursor 0 --limit 50 --json
 forkeep logs "$dispatch_id" --raw
+forkeep logs "$dispatch_id" --stderr
 forkeep logs "$dispatch_id" -f --json
 ```
 
-A page contains normalized events or, with `--raw`, raw stdout lines. Advance using `result.next_cursor` while `result.has_more` is `true`. Default page size is `50` (maximum `200`). Following with `-f` replays normalized events and streams new ones until the dispatch settles. In follow mode, `--json` emits one event per line; other JSON commands return an `ok` envelope with `result` or `error`.
+A page contains normalized events or, with `--raw` / `--stderr`, raw stdout / stderr lines (`--raw`, `--stderr`, and `-f` are mutually exclusive). Advance using `result.next_cursor` while `result.has_more` is `true`. Default page size is `50` (maximum `200`). Malformed lines in `events.ndjson` count toward the cursor and `malformed_lines`, so a page can advance without returning events.
+
+Structured pages have a serialized event budget of about 64 KiB. If the first event exceeds the budget, the page advances past it and returns a preview with `preview_truncated: true` on the page and `truncated: true` on the event.
+
+Forkeep parses stdout lines up to 16 MiB and allows up to 20 MiB per normalized event to accommodate metadata and JSON escaping. Larger inputs remain in `raw.stdout.log` but are skipped in both live output and `events.ndjson`. Existing archive lines larger than 20 MiB count as malformed.
+
+For `--raw` and `--stderr`, each line and the combined line content per page are limited to 2 MiB after invalid UTF-8 is replaced. Oversized lines include a truncation notice and set `preview_truncated: true` on the page. The full stdout and stderr archives remain intact in `artifact_dir`.
+
+When `incomplete_tail` is `true`, the cursor stops before a partial line. Retry from `next_cursor` even if `has_more` is `false`. Once the dispatch is terminal and its log writer has closed, the final line is consumed once even without a newline. Following with `-f` replays and streams full normalized events until the writer finishes. In follow mode, `--json` emits one event per line. Other JSON commands return an `ok` envelope with `result` or `error`.
 
 ## Recovery and cleanup
 
@@ -103,7 +112,7 @@ forkeep gc --artifacts --older-than 7d --dry-run
 forkeep daemon status
 ```
 
-- `stop` targets a dispatch's POSIX process group and exits non-zero if `confirmed` is `false`. Check `confirmed` before reusing the workspace, and wait for the last dispatch to settle before closing.
+- `stop` targets a dispatch's POSIX process group and exits non-zero if `confirmed` is `false`. When process exit is unconfirmed, text output reports `Stop requested; process exit unconfirmed ...` and both text and JSON include recovery `next_steps`. Check `confirmed` before reusing the workspace, and wait for the last dispatch to settle before closing.
 - Closing is permanent. `--cleanup-worktree` refuses dirty worktrees and unmerged commits by default.
 - By default, bulk `close` permanently closes `dormant` in-place (`--worktree current`) tasks across all repositories (both `readonly` and `edit`). `--cwd .` scopes `--older-than` to the current repository, and combining `--older-than` with `--missing-workspace` requires both conditions to match.
 - Review `forkeep gc --dry-run` before running `gc`. Worktree age starts at the latest update to any task using the same physical worktree path, including `current` tasks and symlink aliases. Close `current` tasks with `close --older-than` and `new_worktree` tasks with `close` or worktree `gc`.
@@ -114,7 +123,7 @@ forkeep daemon status
 
 `FORKEEP_HOME` defaults to `~/.forkeep` and contains `config.json` (optional), `state.db`, `worktrees/`, and `dispatches/<dispatch_id>/` (prompt, stdout, stderr, normalized events, and archived `final_message.md`). Use `FORKEEP_SOCK` to override the Unix socket path. Worker nesting starts at depth `0`, and nested spawns read `FORKEEP_DEPTH` from the environment.
 
-Forkeep upgrades SQLite databases with `user_version = 0` to version 1 on open. It preserves existing service tiers and leaves unknown historical timeout values as SQL `NULL`. A newer database version requires a newer Forkeep binary.
+`state.db` uses SQLite schema version 1 (`v0.1.0+`). Opening a database created by a newer schema version fails closed and requires upgrading the Forkeep binary; pre-`v0.1.0` schema databases are unsupported and require a fresh `FORKEEP_HOME`.
 
 ### Default `config.json`
 

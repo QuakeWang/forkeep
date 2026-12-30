@@ -144,9 +144,8 @@ const (
 type MessageScope string
 
 const (
-	MessageScopeRoot    MessageScope = "root"
-	MessageScopeChild   MessageScope = "child"
-	MessageScopeUnknown MessageScope = "unknown"
+	MessageScopeRoot  MessageScope = "root"
+	MessageScopeChild MessageScope = "child"
 )
 
 const (
@@ -304,6 +303,7 @@ type NormalizedEvent struct {
 	TerminalError     bool            `json:"-"`
 	Usage             *TokenUsage     `json:"usage,omitempty"`
 	TurnCompleted     bool            `json:"turn_completed,omitempty"`
+	Truncated         bool            `json:"truncated,omitempty"`
 	Raw               json.RawMessage `json:"raw,omitempty"`
 }
 
@@ -454,16 +454,20 @@ type LogsRequest struct {
 	Cursor     int64  `json:"cursor"`
 	Limit      int    `json:"limit"`
 	Raw        bool   `json:"raw"`
+	Stderr     bool   `json:"stderr,omitempty"`
 }
 
 type LogsResponse struct {
-	DispatchID string            `json:"dispatch_id"`
-	ExecStatus ExecStatus        `json:"exec_status"`
-	Events     []NormalizedEvent `json:"events,omitempty"`
-	RawLines   []string          `json:"raw_lines,omitempty"`
-	NextCursor int64             `json:"next_cursor"`
-	HasMore    bool              `json:"has_more"`
-	Note       string            `json:"note,omitempty"`
+	DispatchID       string            `json:"dispatch_id"`
+	ExecStatus       ExecStatus        `json:"exec_status"`
+	Events           []NormalizedEvent `json:"events,omitempty"`
+	RawLines         []string          `json:"raw_lines,omitempty"`
+	NextCursor       int64             `json:"next_cursor"`
+	HasMore          bool              `json:"has_more"`
+	Note             string            `json:"note,omitempty"`
+	IncompleteTail   bool              `json:"incomplete_tail,omitempty"`
+	MalformedLines   int               `json:"malformed_lines,omitempty"`
+	PreviewTruncated bool              `json:"preview_truncated,omitempty"`
 }
 
 type DiffRequest struct {
@@ -493,6 +497,7 @@ type StopResponse struct {
 	TaskID     string     `json:"task_id"`
 	ExecStatus ExecStatus `json:"exec_status"`
 	Confirmed  bool       `json:"confirmed"`
+	NextSteps  []string   `json:"next_steps,omitempty"`
 }
 
 type CloseRequest struct {
@@ -588,7 +593,6 @@ type DoctorResponse struct {
 	DaemonVersion   string                `json:"daemon_version,omitempty"`
 	CLIVersion      string                `json:"cli_version,omitempty"`
 	VersionMismatch bool                  `json:"version_mismatch"`
-	DaemonOutdated  bool                  `json:"daemon_outdated,omitempty"`
 	DataDir         string                `json:"data_dir"`
 	DBPath          string                `json:"db_path"`
 	SocketPath      string                `json:"socket_path"`

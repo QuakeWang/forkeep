@@ -253,7 +253,7 @@ func normalizeAgentID(raw string) string {
 }
 
 // ResolveServiceTier preserves explicit tier IDs, including "default". An empty tier leaves the choice to the provider.
-func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (string, error) {
+func ResolveServiceTier(agentID string, supportsTier bool, rawTier string, supportedTiers []string) (string, error) {
 	trimmed := strings.TrimSpace(rawTier)
 	if trimmed == "" {
 		return "", nil
@@ -266,11 +266,11 @@ func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (strin
 		}
 	}
 	agentID = normalizeAgentID(agentID)
-	if agentID != "codex" {
+	if !supportsTier {
 		return "", &protocol.ErrorBody{
 			Code:      "unsupported_service_tier",
 			Message:   fmt.Sprintf("Agent %q does not support --service-tier.", agentID),
-			NextSteps: []string{"Use --agent codex or omit --service-tier."},
+			NextSteps: []string{"Omit --service-tier or use an agent that supports service tiers."},
 		}
 	}
 	builtins := []string{"default", "fast", "priority", "flex"}
@@ -283,15 +283,32 @@ func ResolveServiceTier(agentID, rawTier string, supportedTiers []string) (strin
 	}
 	steps := []string{
 		"Choose a built-in tier (" + strings.Join(builtins, ", ") + ") or omit --service-tier.",
-		"Run `forkeep models --agent codex --refresh --json` to check for additional tiers supported by your model.",
+		fmt.Sprintf("Run `forkeep models --agent %s --refresh --json` to check for additional tiers supported by your model.", agentID),
 	}
 	if len(supportedTiers) == 0 {
 		steps = append(steps, "For model-specific tiers, pass --model with a model that advertises the tier.")
 	}
 	return "", &protocol.ErrorBody{
 		Code:      "invalid_service_tier",
-		Message:   fmt.Sprintf("Unknown Codex service tier %q.", rawTier),
+		Message:   fmt.Sprintf("Unknown %s service tier %q.", agentID, rawTier),
 		NextSteps: steps,
+	}
+}
+
+// ValidateFollowupServiceTier rejects any --service-tier on a resumed session while preserving syntax and agent-support errors.
+func ValidateFollowupServiceTier(agentID string, supportsTier bool, rawTier string) error {
+	trimmed := strings.TrimSpace(rawTier)
+	if trimmed == "" {
+		return nil
+	}
+	if !supportsTier {
+		_, err := ResolveServiceTier(agentID, false, trimmed, nil)
+		return err
+	}
+	return &protocol.ErrorBody{
+		Code:      "unsupported_service_tier",
+		Message:   "Cannot set --service-tier when resuming an existing session.",
+		NextSteps: []string{"Omit --service-tier to resume, or start a fresh session with `forkeep retry` or a new task."},
 	}
 }
 

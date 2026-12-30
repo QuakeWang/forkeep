@@ -11,62 +11,6 @@ import (
 	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
-// Follow even dangling links and retain each link's location before following it.
-func resolvePathWithChain(path string) (resolved string, links []string, err error) {
-	const maxSymlinks = 40
-	abs := path
-	if !filepath.IsAbs(abs) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", links, err
-		}
-		abs = wd + "/" + abs
-	}
-	cur := "/"
-	for rest := strings.Split(abs, "/"); len(rest) > 0; {
-		part := rest[0]
-		rest = rest[1:]
-		switch part {
-		case "", ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
-			continue
-		}
-		next := filepath.Join(cur, part)
-		st, err := os.Lstat(next)
-		if os.IsNotExist(err) {
-			if slices.Contains(rest, "..") {
-				return "", links, fmt.Errorf("missing path component %q cannot be traversed with '..'", next)
-			}
-			return filepath.Join(append([]string{next}, rest...)...), links, nil
-		}
-		if err != nil {
-			return "", links, err
-		}
-		if st.Mode()&os.ModeSymlink == 0 {
-			if !st.IsDir() && len(rest) > 0 {
-				return "", links, fmt.Errorf("%q is not a directory", next)
-			}
-			cur = next
-			continue
-		}
-		if len(links) >= maxSymlinks {
-			return "", links, fmt.Errorf("too many symbolic links resolving %q", path)
-		}
-		links = append(links, next)
-		target, err := os.Readlink(next)
-		if err != nil {
-			return "", links, err
-		}
-		if filepath.IsAbs(target) {
-			cur = "/"
-		}
-		rest = append(strings.Split(target, "/"), rest...)
-	}
-	return cur, links, nil
-}
-
 func containsProtectedPath(dir, path string) bool {
 	// PathWithin follows the final link. Its parent controls replacement of the link itself.
 	return workspace.PathWithin(path, dir) || workspace.PathWithin(filepath.Dir(path), dir)
@@ -83,7 +27,7 @@ func checkWritableDir(dir string, p Paths) error {
 	if err != nil {
 		return err
 	}
-	homeRoot, _, err := resolvePathWithChain(home)
+	homeRoot, _, err := workspace.ResolvePathChain(home, true)
 	if err != nil {
 		return err
 	}
@@ -96,7 +40,7 @@ func checkWritableDir(dir string, p Paths) error {
 		os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CURSOR_CONFIG_DIR"),
 	}
 	if p.ConfigPath != "" {
-		realCfg, cfgLinks, err := resolvePathWithChain(p.ConfigPath)
+		realCfg, cfgLinks, err := workspace.ResolvePathChain(p.ConfigPath, true)
 		if err != nil {
 			return err
 		}
@@ -114,7 +58,7 @@ func checkWritableDir(dir string, p Paths) error {
 		if path == "" {
 			continue
 		}
-		tree, links, err := resolvePathWithChain(path)
+		tree, links, err := workspace.ResolvePathChain(path, true)
 		if err != nil {
 			// An unused agent home may have a symlink loop.
 			tree, err = filepath.Abs(path)
@@ -140,7 +84,7 @@ func ValidateWritableDir(raw string, p Paths) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, _, err := resolvePathWithChain(path)
+	dir, _, err := workspace.ResolvePathChain(path, true)
 	if err != nil {
 		return "", err
 	}

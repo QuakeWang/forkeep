@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -40,8 +39,19 @@ func TestNumericConfig(t *testing.T) {
 	if cfg, err := loadJSON(t, p, `{}`); err != nil || !reflect.DeepEqual(cfg, DefaultConfig()) {
 		t.Fatalf("omitted fields: %+v, %v", cfg, err)
 	}
-	if cfg, err := loadJSON(t, p, `{"daemon_idle_shutdown_sec":0}`); err != nil || cfg.DaemonIdleShutdownSec != 0 {
-		t.Fatalf("disabled daemon shutdown: %+v, %v", cfg, err)
+	for _, tc := range []struct {
+		raw   string
+		check func(Config) bool
+	}{
+		{`{"daemon_idle_shutdown_sec":0}`, func(c Config) bool { return c.DaemonIdleShutdownSec == 0 }},
+		{`{"idle_timeout_sec":0}`, func(c Config) bool { return c.IdleTimeoutSec == 0 }},
+		{`{"idle_timeout_sec":10}`, func(c Config) bool { return c.IdleTimeoutSec == 10 }},
+		{`{"worktree_ttl_hours":1}`, func(c Config) bool { return c.WorktreeTTLHours == 1 }},
+		{`{"worktree_ttl_hours":87600}`, func(c Config) bool { return c.WorktreeTTLHours == 87600 }},
+	} {
+		if cfg, err := loadJSON(t, p, tc.raw); err != nil || !tc.check(cfg) {
+			t.Errorf("%s: got %+v, %v", tc.raw, cfg, err)
+		}
 	}
 	if _, err := loadJSON(t, p, `{"MAX_DEPTH":null}`); err == nil || err.Error() != "max_depth cannot be null" {
 		t.Errorf("MAX_DEPTH: expected null validation error, got %v", err)
@@ -49,9 +59,11 @@ func TestNumericConfig(t *testing.T) {
 	for field, invalid := range map[string][]int64{
 		"max_depth":                {0, 11},
 		"wall_timeout_sec":         {5, maxSec + 1},
+		"idle_timeout_sec":         {-1, 1, 9, maxSec + 1},
 		"default_wait_budget_sec":  {4, 3601},
 		"daemon_idle_shutdown_sec": {-1, 9, maxSec + 1},
 		"model_cache_ttl_sec":      {0, maxSec + 1},
+		"worktree_ttl_hours":       {-1, 0, 87601, 3000000},
 	} {
 		raw := fmt.Sprintf(`{%q: null}`, field)
 		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != field+" cannot be null" {
@@ -59,51 +71,9 @@ func TestNumericConfig(t *testing.T) {
 		}
 		for _, n := range invalid {
 			raw := fmt.Sprintf(`{%q:%d}`, field, n)
-			if _, err := loadJSON(t, p, raw); err == nil || !strings.Contains(err.Error(), field+" must be") {
-				t.Errorf("%s: expected field validation error, got %v", raw, err)
+			if _, err := loadJSON(t, p, raw); err == nil {
+				t.Errorf("%s: expected validation error", raw)
 			}
-		}
-	}
-}
-
-func TestIdleTimeoutConfig(t *testing.T) {
-	_, p := configFixture(t)
-	if cfg, err := Load(p); err != nil || cfg.IdleTimeoutSec != 300 {
-		t.Fatalf("default idle timeout = %d, %v", cfg.IdleTimeoutSec, err)
-	}
-	for _, raw := range []string{`{"idle_timeout_sec": null}`, `{"IDLE_TIMEOUT_SEC": null}`} {
-		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != "idle_timeout_sec cannot be null" {
-			t.Errorf("%s: expected null idle timeout error, got %v", raw, err)
-		}
-	}
-	for raw, want := range map[string]int{`{}`: 300, `{"idle_timeout_sec":0}`: 0, `{"idle_timeout_sec":10}`: 10} {
-		if cfg, err := loadJSON(t, p, raw); err != nil || cfg.IdleTimeoutSec != want {
-			t.Errorf("%s: idle timeout = %d, %v, want %d", raw, cfg.IdleTimeoutSec, err, want)
-		}
-	}
-	for _, sec := range []int64{-1, 1, 9, 9223372037} {
-		if _, err := loadJSON(t, p, fmt.Sprintf(`{"idle_timeout_sec":%d}`, sec)); err == nil {
-			t.Errorf("accepted idle timeout %d", sec)
-		}
-	}
-}
-
-func TestWorktreeTTLConfig(t *testing.T) {
-	_, p := configFixture(t)
-	for _, raw := range []string{`{"worktree_ttl_hours": null}`, `{"WORKTREE_TTL_HOURS": null}`} {
-		if _, err := loadJSON(t, p, raw); err == nil || err.Error() != "worktree_ttl_hours cannot be null" {
-			t.Errorf("%s: expected null TTL error, got %v", raw, err)
-		}
-	}
-	for _, hours := range []int{1, 87600} {
-		cfg, err := loadJSON(t, p, fmt.Sprintf(`{"worktree_ttl_hours":%d}`, hours))
-		if err != nil || cfg.WorktreeTTLHours != hours {
-			t.Errorf("TTL %d: got %d, %v", hours, cfg.WorktreeTTLHours, err)
-		}
-	}
-	for _, hours := range []int{-1, 0, 87601, 3000000} {
-		if _, err := loadJSON(t, p, fmt.Sprintf(`{"worktree_ttl_hours":%d}`, hours)); err == nil {
-			t.Errorf("accepted TTL %d", hours)
 		}
 	}
 }

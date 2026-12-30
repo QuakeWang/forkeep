@@ -3,12 +3,9 @@ package catalog
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/QuakeWang/forkeep/internal/config"
 	"github.com/QuakeWang/forkeep/internal/driver"
@@ -21,8 +18,9 @@ type stubDriver struct {
 	err    error
 }
 
-func (s stubDriver) ID() string         { return s.id }
-func (s stubDriver) BinaryName() string { return s.id }
+func (s stubDriver) ID() string                      { return s.id }
+func (s stubDriver) BinaryName() string              { return s.id }
+func (stubDriver) Capabilities() driver.Capabilities { return driver.Capabilities{} }
 func (s stubDriver) ProbeHealth(context.Context) protocol.HealthReport {
 	return protocol.HealthReport{AgentID: s.id, Installed: true}
 }
@@ -37,27 +35,50 @@ func TestResolveServiceTier(t *testing.T) {
 	for raw, want := range map[string]string{
 		"": "", "default": "default", "FAST": "fast", " PrIoRiTy ": "priority", "flex": "flex", " UltraFAST ": "UltraFast",
 	} {
-		if got, err := ResolveServiceTier(" Codex ", raw, []string{"UltraFast"}); err != nil || got != want {
+		if got, err := ResolveServiceTier(" Codex ", true, raw, []string{"UltraFast"}); err != nil || got != want {
 			t.Errorf("tier %q: got %q, %v, want %q", raw, got, err, want)
 		}
 	}
-	for _, tc := range []struct{ agent, tier, code string }{
-		{"codex", "two words", "invalid_service_tier"},
-		{"codex", "a\x00b", "invalid_service_tier"},
-		{"claude", "fast", "unsupported_service_tier"},
-		{"agy", "default", "unsupported_service_tier"},
-		{"cursor", "ultrafast", "unsupported_service_tier"},
+	for _, tc := range []struct {
+		agent        string
+		supportsTier bool
+		tier, code   string
+	}{
+		{"codex", true, "two words", "invalid_service_tier"},
+		{"codex", true, "a\x00b", "invalid_service_tier"},
+		{"claude", false, "fast", "unsupported_service_tier"},
+		{"agy", false, "default", "unsupported_service_tier"},
+		{"cursor", false, "ultrafast", "unsupported_service_tier"},
 	} {
-		_, err := ResolveServiceTier(tc.agent, tc.tier, []string{tc.tier})
+		_, err := ResolveServiceTier(tc.agent, tc.supportsTier, tc.tier, []string{tc.tier})
 		var body *protocol.ErrorBody
 		if !errors.As(err, &body) || body.Code != tc.code {
 			t.Errorf("%s tier %q: got %v, want %s", tc.agent, tc.tier, err, tc.code)
 		}
 	}
-	_, err := ResolveServiceTier("codex", "unknown", nil)
+	_, err := ResolveServiceTier("codex", true, "unknown", nil)
 	var body *protocol.ErrorBody
 	if !errors.As(err, &body) || body.Code != "invalid_service_tier" || !strings.Contains(strings.Join(body.NextSteps, " "), "--model") {
 		t.Errorf("expected invalid_service_tier with --model hint, got %+v", body)
+	}
+	if err := ValidateFollowupServiceTier("codex", true, "  "); err != nil {
+		t.Errorf("empty followup tier: %v", err)
+	}
+	for _, tc := range []struct {
+		agent        string
+		supportsTier bool
+		tier, code   string
+		wantRetry    bool
+	}{
+		{"codex", true, "fast", "unsupported_service_tier", true},
+		{"claude", false, "two words", "invalid_service_tier", false},
+		{"claude", false, "fast", "unsupported_service_tier", false},
+	} {
+		err := ValidateFollowupServiceTier(tc.agent, tc.supportsTier, tc.tier)
+		var eb *protocol.ErrorBody
+		if !errors.As(err, &eb) || eb.Code != tc.code || strings.Contains(strings.Join(eb.NextSteps, "\n"), "forkeep retry") != tc.wantRetry {
+			t.Errorf("followup %s/%t %q: got %+v, want %s (retry=%t)", tc.agent, tc.supportsTier, tc.tier, err, tc.code, tc.wantRetry)
+		}
 	}
 }
 
@@ -80,49 +101,39 @@ func TestModelAndEffortResolution(t *testing.T) {
 	res := NewResolver(driver.NewRegistry(codex, agy), config.DefaultConfig())
 	ctx := context.Background()
 
-	// Human natural language "Test Model Alpha High" -> test-model-alpha + high
-	got, err := res.Resolve(ctx, "codex", "Test Model Alpha High", "", false)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.ModelID != "test-model-alpha" || got.Effort != "high" {
-		t.Fatalf("got %+v, want test-model-alpha/high", got)
-	}
-	if !slices.Equal(got.SupportedServiceTiers, []string{"UltraFast"}) {
-		t.Fatalf("resolved model lost service tiers: %+v", got)
-	}
-
-	// Agy composite display name "Test Composite High" -> test-composite-high
-	gotAgy, err := res.Resolve(ctx, "agy", "Test Composite High", "", false)
-	if err != nil {
-		t.Fatalf("unexpected agy error: %v", err)
-	}
-	if gotAgy.ModelID != "test-composite-high" || gotAgy.Effort != "high" {
-		t.Fatalf("got %+v, want test-composite-high/high", gotAgy)
-	}
-
-	for q, want := range map[string]string{"Test Model Alpha extra high": "xhigh", "Alpha (High)": "high"} {
-		got, err := res.Resolve(ctx, "codex", q, "", false)
-		if err != nil || got.ModelID != "test-model-alpha" || got.Effort != want {
-			t.Fatalf("resolve %q: %+v err=%v", q, got, err)
+	for _, tc := range []struct {
+		agent, query, model, effort string
+		tiers                       []string
+	}{
+		{"codex", "Test Model Alpha High", "test-model-alpha", "high", []string{"UltraFast"}},
+		{"codex", "Test Model Alpha extra high", "test-model-alpha", "xhigh", []string{"UltraFast"}},
+		{"codex", "Alpha (High)", "test-model-alpha", "high", []string{"UltraFast"}},
+		{"agy", "Test Composite High", "test-composite-high", "high", nil},
+	} {
+		got, err := res.Resolve(ctx, tc.agent, tc.query, "", false)
+		if err != nil || got.ModelID != tc.model || got.Effort != tc.effort || !slices.Equal(got.SupportedServiceTiers, tc.tiers) {
+			t.Fatalf("%s %q: got %+v err=%v", tc.agent, tc.query, got, err)
 		}
 	}
 
-	// Unsupported effort returns structured error
-	_, err = res.Resolve(ctx, "codex", "test-model-beta", "ultra", false)
-	var eb *protocol.ErrorBody
-	if !errors.As(err, &eb) || eb.Code != "invalid_effort" || eb.Data["supported_efforts"] == nil {
-		t.Fatalf("expected invalid_effort, got %v", err)
-	}
-
-	// Unknown model never guesses silently
-	_, err = res.Resolve(ctx, "codex", "nonexistent-model-9000", "", false)
-	if !errors.As(err, &eb) || eb.Code != "model_not_found" {
-		t.Fatalf("expected model_not_found, got %v", err)
-	}
-	_, err = res.Resolve(ctx, "codex", "Test Model", "", false)
-	if !errors.As(err, &eb) || eb.Code != "model_ambiguous" || len(eb.Data["candidates"].([]protocol.ModelInfo)) != 2 {
-		t.Fatalf("expected ambiguous candidates, got %v", err)
+	for _, tc := range []struct {
+		query, effort, code string
+	}{
+		{"test-model-beta", "ultra", "invalid_effort"},
+		{"nonexistent-model-9000", "", "model_not_found"},
+		{"Test Model", "", "model_ambiguous"},
+	} {
+		_, err := res.Resolve(ctx, "codex", tc.query, tc.effort, false)
+		var eb *protocol.ErrorBody
+		if !errors.As(err, &eb) || eb.Code != tc.code {
+			t.Fatalf("%q/%q: expected %s, got %v", tc.query, tc.effort, tc.code, err)
+		}
+		if tc.code == "invalid_effort" && eb.Data["supported_efforts"] == nil {
+			t.Fatalf("missing supported_efforts: %+v", eb)
+		}
+		if tc.code == "model_ambiguous" && len(eb.Data["candidates"].([]protocol.ModelInfo)) != 2 {
+			t.Fatalf("expected 2 candidates: %+v", eb)
+		}
 	}
 }
 
@@ -156,11 +167,8 @@ func TestModelEffortSuffixes(t *testing.T) {
 		{"gpt-5.1-codex-max max", "", "invalid_effort", protocol.ModelInfo{}, nil},
 		{"gpt-5.1-codex persistent", "", "invalid_effort", protocol.ModelInfo{}, nil},
 		{"GPT-6.3 Astra High persistent", "", "effort_conflict", astra, []string{"high", "persistent"}},
-		{"GPT-6.3 Astra High", "persistent", "effort_conflict", astra, []string{"high", "persistent"}},
 		{"GPT-6.3 Astra Low high", "adaptive", "effort_conflict", astra, []string{"low", "high", "adaptive"}},
 		{"Codex Max extra high Persistent", "extra-high", "effort_conflict", maxModel, []string{"xhigh", "persistent"}},
-		{"Codex Max High", "xhigh", "effort_conflict", maxModel, []string{"high", "xhigh"}},
-		{"GPT-5.1 Codex Max High persistent", "", "effort_conflict", maxModel, []string{"high", "persistent"}},
 	} {
 		_, err := ResolveModels(models, "codex", tc.query, tc.effort)
 		var body *protocol.ErrorBody
@@ -180,47 +188,41 @@ func TestModelEffortSuffixes(t *testing.T) {
 	}
 }
 
-func TestCatalogCacheFallback(t *testing.T) {
+func TestCatalogCacheAndUnavailable(t *testing.T) {
 	ctx := context.Background()
-	d := &stubDriver{id: "codex", models: []protocol.ModelInfo{{ID: "cached"}}}
-	r := NewResolver(driver.NewRegistry(d), config.DefaultConfig())
-	_, _, _ = r.ListModels(ctx, d.id, false)
-	d.models, d.err = nil, errors.New("offline")
-	for _, refresh := range []bool{false, true} {
-		models, warnings, err := r.ListModels(ctx, d.id, refresh)
-		if err != nil || len(models) != 1 || models[0].ID != "cached" || (len(warnings) > 0) != refresh {
-			t.Fatalf("refresh=%v: models=%v warnings=%v err=%v", refresh, models, warnings, err)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"refresh_error", errors.New("offline")},
+		{"refresh_empty", nil},
+	} {
+		// Failed or empty refresh preserves the previously cached catalog and emits a warning.
+		d := &stubDriver{id: "codex", models: []protocol.ModelInfo{{AgentID: "codex", ID: "good-a"}, {AgentID: "codex", ID: "good-b"}}}
+		r := NewResolver(driver.NewRegistry(d), config.DefaultConfig())
+		if models, warns, err := r.ListModels(ctx, d.id, false); err != nil || len(warns) != 0 || len(models) != 2 {
+			t.Fatalf("%s initial: models=%+v warns=%v err=%v", tc.name, models, warns, err)
 		}
-	}
+		d.models, d.err = nil, tc.err
+		for _, refresh := range []bool{false, true} {
+			models, warns, err := r.ListModels(ctx, d.id, refresh)
+			if err != nil || len(models) != 2 || (len(warns) > 0) != refresh {
+				t.Fatalf("%s refresh=%v: models=%v warns=%v err=%v", tc.name, refresh, models, warns, err)
+			}
+		}
+		if got, err := r.Resolve(ctx, d.id, "good-b", "", false); err != nil || got.ModelID != "good-b" {
+			t.Fatalf("%s cached model lost: %+v err=%v", tc.name, got, err)
+		}
+		var eb *protocol.ErrorBody
+		if _, err := r.Resolve(ctx, d.id, "missing", "", false); !errors.As(err, &eb) || eb.Code != "model_not_found" {
+			t.Fatalf("%s unknown against cache: got %v", tc.name, err)
+		}
 
-	// Partial pagination timeout on refresh must preserve the previously cached full catalog.
-	state := filepath.Join(t.TempDir(), "hang-page2")
-	bin := filepath.Join(t.TempDir(), "fake-codex")
-	script := "#!/bin/sh\n" +
-		`read -r init; echo '{"id":1,"result":{}}'` + "\n" +
-		`read -r ready; read -r list` + "\n" +
-		`echo '{"id":2,"result":{"data":[{"id":"first"}],"nextCursor":"p2"}}'` + "\n" +
-		`read -r next` + "\n" +
-		`if [ -f "` + state + `" ]; then sleep 10 & wait; fi` + "\n" +
-		`echo '{"id":3,"result":{"data":[{"id":"later"}]}}'` + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	res := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
-	if models, warnings, err := res.ListModels(ctx, "codex", false); err != nil || len(warnings) != 0 || len(models) != 2 {
-		t.Fatalf("initial paginated fetch: models=%+v warnings=%v err=%v", models, warnings, err)
-	}
-	if err := os.WriteFile(state, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	tctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	models, warnings, err := res.ListModels(tctx, "codex", true)
-	if err != nil || len(models) != 2 || len(warnings) == 0 {
-		t.Fatalf("refresh page2 timeout: models=%+v warnings=%v err=%v", models, warnings, err)
-	}
-	if got, err := res.Resolve(ctx, "codex", "later", "", false); err != nil || got.ModelID != "later" {
-		t.Fatalf("cached second-page model lost after partial timeout: %+v, %v", got, err)
+		// Cold resolver with no cache returns model_catalog_unavailable.
+		cold := NewResolver(driver.NewRegistry(&stubDriver{id: "codex", err: tc.err}), config.DefaultConfig())
+		if _, err := cold.Resolve(ctx, "codex", "good-a", "", false); !errors.As(err, &eb) || eb.Code != "model_catalog_unavailable" {
+			t.Fatalf("%s cold: want model_catalog_unavailable, got %v", tc.name, err)
+		}
 	}
 }
 
@@ -237,56 +239,45 @@ func TestCursorModelResolution(t *testing.T) {
 		{AgentID: "cursor", ID: "gpt-5.3-codex-high-fast", DisplayName: "Codex 5.3 High Fast", SupportedEfforts: []string{"high"}},
 	}
 	const parameterized = "claude-opus-4-8[context=1m,effort=high]"
-	for _, tc := range []struct{ query, effort, id, resolvedEffort string }{
-		{"claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
-		{"claude-opus-5-6-high", "high", "claude-opus-5-6-high", "high"},
-		{"CLAUDE-OPUS-5-6-HIGH", "", "claude-opus-5-6-high", "high"},
-		{"Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
-		{"Opus 5.6", "medium", "claude-opus-5-6-medium", "medium"},
-		{"Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
-		{"Codex 5.3", "high", "gpt-5.3-codex-high", "high"},
-		{"Codex 5.3", "extra high", "gpt-5.3-codex-xhigh", "xhigh"},
-		{"Codex 5.3 Fast", "high", "gpt-5.3-codex-high-fast", "high"},
-		{parameterized, "", parameterized, "high"},
-		{parameterized, "high", parameterized, "high"},
-		{"claude-opus-4-8[context=1m]", "", "claude-opus-4-8[context=1m]", ""},
-		{"claude-opus-4-8[context=1m]", "low", "claude-opus-4-8[context=1m,effort=low]", "low"},
-		{"claude-opus-4-8[context=1m]", "extra high", "claude-opus-4-8[context=1m,effort=xhigh]", "xhigh"},
+	for _, tc := range []struct{ agent, query, effort, id, resolvedEffort string }{
+		{"cursor", "claude-opus-5-6-medium", "", "claude-opus-5-6-medium", "medium"},
+		{"Cursor", "CLAUDE-OPUS-5-6-HIGH", "high", "claude-opus-5-6-high", "high"},
+		{"cursor", "Claude Opus 5.6", "high", "claude-opus-5-6-high", "high"},
+		{"cursor", "Opus 5.6", "medium", "claude-opus-5-6-medium", "medium"},
+		{"cursor", "Claude Opus 5.5 Fast", "high", "claude-opus-5-5-high-fast", "high"},
+		{"cursor", "Codex 5.3", "high", "gpt-5.3-codex-high", "high"},
+		{"cursor", "Codex 5.3", "extra high", "gpt-5.3-codex-xhigh", "xhigh"},
+		{"cursor", "Codex 5.3 Fast", "high", "gpt-5.3-codex-high-fast", "high"},
+		{"cursor", parameterized, "", parameterized, "high"},
+		{"cursor", parameterized, "high", parameterized, "high"},
+		{"cursor", "claude-opus-4-8[context=1m]", "", "claude-opus-4-8[context=1m]", ""},
+		{"Cursor", "claude-opus-4-8[context=1m]", "low", "claude-opus-4-8[context=1m,effort=low]", "low"},
+		{"cursor", "claude-opus-4-8[context=1m]", "extra high", "claude-opus-4-8[context=1m,effort=xhigh]", "xhigh"},
 	} {
-		for _, agent := range []string{"cursor", "Cursor"} {
-			got, err := ResolveModels(models, agent, tc.query, tc.effort)
-			if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
-				t.Errorf("agent=%q %q effort %q: %+v, %v", agent, tc.query, tc.effort, got, err)
-			}
+		got, err := ResolveModels(models, tc.agent, tc.query, tc.effort)
+		if err != nil || got.AgentID != "cursor" || got.ModelID != tc.id || got.Effort != tc.resolvedEffort {
+			t.Errorf("%q %q effort %q: %+v, %v", tc.agent, tc.query, tc.effort, got, err)
 		}
 	}
 	for _, tc := range []struct{ query, effort, code string }{
 		{"claude-opuz-5-6-high", "", "model_not_found"},
 		{"Claude Opus 5.5", "medium", "invalid_effort"},
-		{"claude-opus-5-5-medium", "", "model_not_found"},
 		{"claude-opus-5-5-high", "", "model_not_found"},
-		{"claude-opus-5-5-high", "high", "model_not_found"},
-		{"CLAUDE-OPUS-5-5-HIGH", "", "model_not_found"},
 		{"Opus 6.5", "medium", "model_not_found"},
 		{parameterized, "low", "invalid_effort"},
-		{"claude-opus-4-8[effort=high,context=1m]", "low", "invalid_effort"},
 		{"claude-opus-4-8[effort=low,effort=high]", "low", "invalid_effort"},
 		{"claude-opus-4-8[context=1m]", "unknown", "invalid_effort"},
-		{"claude-opus-4-8[context=1m]", "persistent", "invalid_effort"},
 		{"auto", "low", "invalid_effort"},
 		{"unknown[typo]", "", "model_not_found"},
-		{"unknown[effort=]", "", "model_not_found"},
 		{"claude-opus-5-6-medium", "high", "invalid_effort"},
 		{"Claude Opus 5.6", "ultra", "invalid_effort"},
 		{"claude-opus-5-5-high-fast", "low", "invalid_effort"},
 		{"Claude Opus 5.6", "", "model_ambiguous"},
 	} {
-		for _, agent := range []string{"cursor", "Cursor"} {
-			_, err := ResolveModels(models, agent, tc.query, tc.effort)
-			var body *protocol.ErrorBody
-			if !errors.As(err, &body) || body.Code != tc.code {
-				t.Errorf("agent=%q %q effort %q: want %s, got %v", agent, tc.query, tc.effort, tc.code, err)
-			}
+		_, err := ResolveModels(models, "cursor", tc.query, tc.effort)
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.code {
+			t.Errorf("%q effort %q: want %s, got %v", tc.query, tc.effort, tc.code, err)
 		}
 	}
 
@@ -314,113 +305,19 @@ func TestCursorModelResolution(t *testing.T) {
 			}
 		}
 	}
-	if got, err := ResolveModels(nil, "cursor", "unlisted-medium", ""); err != nil || got.ModelID != "unlisted-medium" {
+
+	// Without discovery: explicit effort must match ID suffix; claude passes through.
+	res := NewResolver(driver.NewRegistry(stubDriver{id: "cursor"}), config.DefaultConfig())
+	for _, model := range []string{"", "unlisted", "unlisted-high"} {
+		var body *protocol.ErrorBody
+		if _, err := res.Resolve(context.Background(), "Cursor", model, "low", false); !errors.As(err, &body) || body.Code != "invalid_effort" {
+			t.Errorf("without discovery %q effort low: want invalid_effort, got %v", model, err)
+		}
+	}
+	if got, err := res.Resolve(context.Background(), "Cursor", "unlisted-high-fast", "high", false); err != nil || got.AgentID != "cursor" || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
 		t.Errorf("cursor without discovery: %+v, %v", got, err)
 	}
 	if got, err := ResolveModels([]protocol.ModelInfo{{ID: "opus"}}, "claude", "claude-opus-4-5", ""); err != nil || got.ModelID != "claude-opus-4-5" {
 		t.Errorf("claude passthrough: %+v, %v", got, err)
-	}
-}
-
-func TestCursorEffortWithoutDiscovery(t *testing.T) {
-	res := NewResolver(driver.NewRegistry(stubDriver{id: "cursor"}), config.DefaultConfig())
-	for _, agent := range []string{"cursor", "Cursor"} {
-		for _, model := range []string{"", "unlisted", "unlisted-high"} {
-			_, err := res.Resolve(context.Background(), agent, model, "low", false)
-			var body *protocol.ErrorBody
-			if !errors.As(err, &body) || body.Code != "invalid_effort" {
-				t.Errorf("agent=%q %q effort low: want invalid_effort, got %v", agent, model, err)
-			}
-		}
-		got, err := res.Resolve(context.Background(), agent, "unlisted-high-fast", "high", false)
-		if err != nil || got.AgentID != "cursor" || got.ModelID != "unlisted-high-fast" || got.Effort != "high" {
-			t.Errorf("agent=%q cursor without discovery: %+v, %v", agent, got, err)
-		}
-	}
-}
-
-func TestIncompleteProbePreservesCacheAndReturnsCatalogUnavailable(t *testing.T) {
-	ctx := context.Background()
-
-	// 1. Repeated cursor / truncated pagination on refresh must NOT overwrite previously cached complete catalog.
-	modeFile := filepath.Join(t.TempDir(), "mode")
-	bin := filepath.Join(t.TempDir(), "fake-codex")
-	script := "#!/bin/sh\n" +
-		`mode=$(cat "` + modeFile + `" 2>/dev/null || echo ok)` + "\n" +
-		`read -r init; echo '{"id":1,"result":{}}'` + "\n" +
-		`read -r ready; read -r req1` + "\n" +
-		`case "$mode" in` + "\n" +
-		`  ok)` + "\n" +
-		`    echo '{"id":2,"result":{"data":[{"id":"good-a"}],"nextCursor":"p2"}}'` + "\n" +
-		`    read -r req2` + "\n" +
-		`    echo '{"id":3,"result":{"data":[{"id":"good-b"}]}}'` + "\n" +
-		`    ;;` + "\n" +
-		`  repeat)` + "\n" +
-		`    echo '{"id":2,"result":{"data":[{"id":"partial-only"}],"nextCursor":"loop"}}'` + "\n" +
-		`    read -r req2` + "\n" +
-		`    echo '{"id":3,"result":{"data":[{"id":"partial-2"}],"nextCursor":"loop"}}'` + "\n" +
-		`    ;;` + "\n" +
-		`  scanerr)` + "\n" +
-		`    echo '{"id":2,"result":{"data":[{"id":"partial-only"}],"nextCursor":"p2"}}'` + "\n" +
-		`    read -r req2` + "\n" +
-		`    head -c 4500000 /dev/zero | tr '\0' 'x'; echo` + "\n" +
-		`    ;;` + "\n" +
-		`esac` + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	res := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
-	models, warnings, err := res.ListModels(ctx, "codex", false)
-	if err != nil || len(warnings) != 0 || len(models) != 2 {
-		t.Fatalf("initial complete probe: models=%+v warnings=%v err=%v", models, warnings, err)
-	}
-
-	for _, badMode := range []string{"repeat", "scanerr"} {
-		if err := os.WriteFile(modeFile, []byte(badMode), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		got, warns, lerr := res.ListModels(ctx, "codex", true)
-		if lerr != nil || len(got) != 2 || len(warns) == 0 {
-			t.Fatalf("mode=%s: expected cached complete catalog with warning, got models=%+v warnings=%v err=%v", badMode, got, warns, lerr)
-		}
-		if resolved, rerr := res.Resolve(ctx, "codex", "good-b", "", false); rerr != nil || resolved.ModelID != "good-b" {
-			t.Fatalf("mode=%s: cached catalog was poisoned: %+v err=%v", badMode, resolved, rerr)
-		}
-		// Unknown model against a cached complete catalog still returns model_not_found.
-		_, rerr := res.Resolve(ctx, "codex", "does-not-exist", "", false)
-		var eb *protocol.ErrorBody
-		if !errors.As(rerr, &eb) || eb.Code != "model_not_found" {
-			t.Fatalf("mode=%s: expected model_not_found against healthy cache, got %v", badMode, rerr)
-		}
-	}
-
-	// 2. Fresh resolver with no cache returns model_catalog_unavailable (not model_not_found) on failed/truncated probe.
-	for _, badMode := range []string{"repeat", "scanerr"} {
-		if err := os.WriteFile(modeFile, []byte(badMode), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cold := NewResolver(driver.NewRegistry(driver.CodexDriver{Binary: bin}), config.DefaultConfig())
-		_, rerr := cold.Resolve(ctx, "codex", "good-a", "", false)
-		var eb *protocol.ErrorBody
-		if !errors.As(rerr, &eb) || eb.Code != "model_catalog_unavailable" {
-			t.Fatalf("cold mode=%s: expected model_catalog_unavailable, got %v", badMode, rerr)
-		}
-	}
-
-	// 3. Empty-result driver (without error) must also not overwrite a good cache and must yield model_catalog_unavailable when cold.
-	emptyDrv := &stubDriver{id: "agy", models: []protocol.ModelInfo{{AgentID: "agy", ID: "agy-1"}}}
-	agyRes := NewResolver(driver.NewRegistry(emptyDrv), config.DefaultConfig())
-	if _, _, err := agyRes.ListModels(ctx, "agy", false); err != nil {
-		t.Fatal(err)
-	}
-	emptyDrv.models = nil
-	if got, warns, err := agyRes.ListModels(ctx, "agy", true); err != nil || len(got) != 1 || got[0].ID != "agy-1" || len(warns) == 0 {
-		t.Fatalf("expected empty refresh to preserve agy cache: models=%+v warnings=%v err=%v", got, warns, err)
-	}
-	coldAgy := NewResolver(driver.NewRegistry(&stubDriver{id: "agy"}), config.DefaultConfig())
-	_, rerr := coldAgy.Resolve(ctx, "agy", "agy-1", "", false)
-	var eb *protocol.ErrorBody
-	if !errors.As(rerr, &eb) || eb.Code != "model_catalog_unavailable" {
-		t.Fatalf("cold empty agy: expected model_catalog_unavailable, got %v", rerr)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 )
@@ -17,6 +16,9 @@ type ClaudeDriver struct {
 
 func (ClaudeDriver) ID() string           { return "claude" }
 func (d ClaudeDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
+func (ClaudeDriver) Capabilities() Capabilities {
+	return Capabilities{}
+}
 
 func (d ClaudeDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
 	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
@@ -58,7 +60,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return nil
 	}
-	now := time.Now().Unix()
 	parentToolUseID, _ := raw["parent_tool_use_id"].(string)
 	isChild := strings.TrimSpace(parentToolUseID) != ""
 	scope := protocol.MessageScopeRoot
@@ -71,7 +72,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	if !isChild {
 		if sid, _ := raw["session_id"].(string); sid != "" && (evType == "system" || evType == "result") {
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:         now,
 				Kind:              protocol.EventSessionBound,
 				MessageScope:      protocol.MessageScopeRoot,
 				ProviderSessionID: sid,
@@ -98,7 +98,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			case "tool_use":
 				if name, _ := blk["name"].(string); name != "" {
 					events = append(events, protocol.NormalizedEvent{
-						Timestamp:    now,
 						Kind:         protocol.EventToolCall,
 						MessageScope: scope,
 						Text:         name,
@@ -111,7 +110,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 						phase = protocol.MessagePhaseCommentary
 					}
 					events = append(events, protocol.NormalizedEvent{
-						Timestamp:    now,
 						Kind:         protocol.EventMessage,
 						MessagePhase: phase,
 						MessageScope: scope,
@@ -126,7 +124,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		switch {
 		case isErr:
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:    now,
 				Kind:         protocol.EventError,
 				MessageScope: scope,
 				Text:         resText,
@@ -134,7 +131,6 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			})
 		case strings.TrimSpace(resText) != "":
 			ev := protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventMessage,
 				MessagePhase:  protocol.MessagePhaseFinalAnswer,
 				MessageScope:  scope,
@@ -143,13 +139,10 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			}
 			if isChild {
 				ev.MessagePhase = protocol.MessagePhaseCommentary
-			} else {
-				ev.Raw = append([]byte(nil), line...)
 			}
 			events = append(events, ev)
 		case !isChild:
 			events = append(events, protocol.NormalizedEvent{
-				Timestamp:     now,
 				Kind:          protocol.EventTurnCompleted,
 				MessageScope:  protocol.MessageScopeRoot,
 				TurnCompleted: true,

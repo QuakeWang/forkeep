@@ -50,57 +50,79 @@ func AbsPath(p string) (string, error) {
 	return strings.TrimRight(wd, sep) + sep + p, nil
 }
 
+// ResolvePathChain resolves path component-by-component to its cleaned physical path,
+// retaining each symlink path traversed along the way.
+// Missing tails preserve their longest existing physical prefix without lexically collapsing
+// ".." across nonexistent components. When allowDangling is false, symlinks whose targets do
+// not exist fail closed.
+func ResolvePathChain(path string, allowDangling bool) (resolved string, links []string, err error) {
+	const maxSymlinks = 40
+	abs, err := AbsPath(path)
+	if err != nil {
+		return "", links, err
+	}
+	cur := "/"
+	rest := strings.Split(abs, "/")
+	symlinkRemaining := 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		inSymlink := symlinkRemaining > 0
+		if inSymlink {
+			symlinkRemaining--
+		}
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		st, err := os.Lstat(next)
+		if os.IsNotExist(err) {
+			if inSymlink && !allowDangling {
+				return "", links, fmt.Errorf("dangling symlink resolving %q", path)
+			}
+			if slices.Contains(rest, "..") {
+				return "", links, fmt.Errorf("missing path component %q cannot be traversed with '..'", next)
+			}
+			return filepath.Join(append([]string{next}, rest...)...), links, nil
+		}
+		if err != nil {
+			return "", links, err
+		}
+		if st.Mode()&os.ModeSymlink == 0 {
+			if !st.IsDir() && len(rest) > 0 {
+				return "", links, fmt.Errorf("%q is not a directory", next)
+			}
+			cur = next
+			continue
+		}
+		if len(links) >= maxSymlinks {
+			return "", links, fmt.Errorf("too many symbolic links resolving %q", path)
+		}
+		links = append(links, next)
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", links, err
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		targetParts := strings.Split(target, "/")
+		rest = append(targetParts, rest...)
+		symlinkRemaining += len(targetParts)
+	}
+	return cur, links, nil
+}
+
 // CanonicalPath resolves a path to its cleaned physical path.
 // Existing paths follow symlinks before ".."; missing tails resolve their longest existing
 // physical prefix without lexically collapsing ".." across nonexistent or broken components.
 func CanonicalPath(dir string) (string, error) {
-	raw, err := AbsPath(dir)
-	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(raw); err == nil {
-		return filepath.Clean(resolved), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	sep := string(filepath.Separator)
-	cur := raw
-	var tail []string
-	for {
-		trimmed := strings.TrimRight(cur, sep)
-		if trimmed == "" {
-			return "", os.ErrNotExist
-		}
-		if _, lerr := os.Lstat(trimmed); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
-			return "", fmt.Errorf("cannot resolve %q", dir)
-		}
-		idx := strings.LastIndexByte(trimmed, filepath.Separator)
-		base := trimmed[idx+1:]
-		if base == "" || base == "." || base == ".." {
-			return "", fmt.Errorf("cannot resolve %q", dir)
-		}
-		tail = append(tail, base)
-		cur = strings.TrimRight(trimmed[:idx], sep)
-		if cur == "" {
-			cur = sep
-		}
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			st, serr := os.Stat(resolved)
-			if serr != nil || !st.IsDir() {
-				return "", fmt.Errorf("%q is not a directory", cur)
-			}
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, filepath.Clean(resolved))
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-	}
+	resolved, _, err := ResolvePathChain(dir, false)
+	return resolved, err
 }
 
 // ResolveExistingDir resolves an existing directory, following symlinks before processing "..".
@@ -108,15 +130,10 @@ func ResolveExistingDir(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", errors.New("directory cannot be empty")
 	}
-	raw, err := AbsPath(dir)
+	resolved, err := CanonicalPath(dir)
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(raw)
-	if err != nil {
-		return "", err
-	}
-	resolved = filepath.Clean(resolved)
 	st, err := os.Stat(resolved)
 	if err != nil {
 		return "", err
@@ -163,13 +180,6 @@ func PathsOverlap(a, b string) bool {
 	return PathWithin(a, b) || PathWithin(b, a)
 }
 
-type RepoInfo struct {
-	IsGit    bool
-	RepoRoot string
-	HeadSHA  string
-	Dirty    bool
-}
-
 type WorktreeResult struct {
 	RepoRoot     string
 	WorktreePath string
@@ -211,7 +221,6 @@ func (w WorktreeResult) Rollback(ctx context.Context) error {
 type SnapshotInfo struct {
 	HeadSHA        string
 	DirtyHash      string
-	Incomplete     bool
 	ChangedFiles   []string
 	UntrackedFiles []string
 }
@@ -231,79 +240,54 @@ type SettleResult struct {
 	DiffPartial bool
 }
 
-// ResolveRepoRoot looks up a repository without refreshing its index or scanning files.
-// Keep the canonical directory for non-Git and deleted workspaces.
-func ResolveRepoRoot(ctx context.Context, dir string) (string, error) {
+// ResolveGitRoot resolves a directory's canonical physical path and reports whether it lies
+// inside a Git repository without refreshing the index or scanning working-tree files.
+func ResolveGitRoot(ctx context.Context, dir string) (string, bool, error) {
 	abs, err := CanonicalPath(dir)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
-		return abs, nil
+		return abs, false, nil
 	}
-	return cleanGitTopLevel(out, abs), nil
-}
-
-func cleanGitTopLevel(out, fallback string) string {
 	root := strings.TrimSuffix(out, "\n")
 	if root == "" || !filepath.IsAbs(root) {
-		return fallback
+		return abs, false, nil
 	}
 	if canonical, err := CanonicalPath(root); err == nil {
-		return canonical
+		root = canonical
 	}
-	return root
+	return root, true, nil
+}
+
+// HeadCommit returns the resolved HEAD commit SHA for a Git directory, or "" if HEAD is unborn.
+func HeadCommit(ctx context.Context, dir string) (string, error) {
+	head, err := resolveCommit(ctx, dir, "HEAD")
+	if err == nil {
+		if head == "" {
+			return "", errors.New("git returned empty HEAD")
+		}
+		return head, nil
+	}
+	// Only a symbolic HEAD pointing to an absent local branch is unborn.
+	ref, symErr := runGitReadOnly(ctx, dir, "symbolic-ref", "-q", "HEAD")
+	branch, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/")
+	if symErr != nil || !ok {
+		return "", err
+	}
+	if exists, checkErr := branchExists(ctx, dir, branch); checkErr != nil || exists {
+		return "", err
+	}
+	return "", nil
 }
 
 func resolveCommit(ctx context.Context, dir, ref string) (string, error) {
 	out, err := runGitReadOnly(ctx, dir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	return strings.TrimSpace(out), err
-}
-
-func InspectRepo(ctx context.Context, dir string) (RepoInfo, error) {
-	abs, err := CanonicalPath(dir)
-	if err != nil {
-		return RepoInfo{}, err
-	}
-	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
-	root := cleanGitTopLevel(out, "")
-	if err != nil || root == "" {
-		if ctx.Err() != nil {
-			return RepoInfo{}, ctx.Err()
-		}
-		if err != nil && !strings.Contains(err.Error(), "not a git repository") {
-			return RepoInfo{}, err
-		}
-		return RepoInfo{IsGit: false, RepoRoot: abs}, nil
-	}
-	head, headErr := resolveCommit(ctx, root, "HEAD")
-	if headErr == nil && head == "" {
-		return RepoInfo{}, errors.New("git returned empty HEAD")
-	}
-	if headErr != nil {
-		ref, err := runGitReadOnly(ctx, root, "symbolic-ref", "-q", "HEAD")
-		branch, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/")
-		if err != nil || !ok {
-			return RepoInfo{}, headErr
-		}
-		if exists, err := branchExists(ctx, root, branch); err != nil || exists {
-			return RepoInfo{}, headErr
-		}
-	}
-	status, err := runGitReadOnly(ctx, abs, "status", "--porcelain", "-uall", "--ignore-submodules=none")
-	if err != nil {
-		return RepoInfo{}, err
-	}
-	return RepoInfo{
-		IsGit:    true,
-		RepoRoot: root,
-		HeadSHA:  head,
-		Dirty:    strings.TrimSpace(status) != "",
-	}, nil
 }
 
 func WorktreePath(base, root, id string) string { return filepath.Join(base, shortHash(root), id) }
@@ -331,24 +315,29 @@ func CreateWorktree(
 	setupCmd string,
 	guards ...func(context.Context, string) error,
 ) (WorktreeResult, error) {
-	info, err := InspectRepo(ctx, repoRoot)
+	root, isGit, err := ResolveGitRoot(ctx, repoRoot)
 	if err != nil {
 		return WorktreeResult{}, err
 	}
-	if !info.IsGit {
+	if !isGit {
 		return WorktreeResult{}, errors.New("target directory is not inside a git repository")
 	}
+	status, err := runGitReadOnly(ctx, root, "status", "--porcelain", "-uall", "--ignore-submodules=none")
+	if err != nil {
+		return WorktreeResult{}, err
+	}
+	sourceDirty := strings.TrimSpace(status) != ""
 	if baseRef == "" {
 		baseRef = "HEAD"
 	}
-	baseCommit, err := resolveCommit(ctx, info.RepoRoot, baseRef)
+	baseCommit, err := resolveCommit(ctx, root, baseRef)
 	if err != nil {
 		return WorktreeResult{}, fmt.Errorf("resolve base ref %q: %w", baseRef, err)
 	}
 
-	wtDir := WorktreePath(worktreesBaseDir, info.RepoRoot, taskID)
+	wtDir := WorktreePath(worktreesBaseDir, root, taskID)
 	branch := "forkeep/" + taskID
-	if entry, err := lookupWorktree(ctx, info.RepoRoot, wtDir); err != nil {
+	if entry, err := lookupWorktree(ctx, root, wtDir); err != nil {
 		return WorktreeResult{}, fmt.Errorf("cannot inspect worktrees (--worktree new requires Git 2.36+): %w", err)
 	} else if entry != nil {
 		return WorktreeResult{}, fmt.Errorf("worktree already registered: %s", wtDir)
@@ -364,14 +353,14 @@ func CreateWorktree(
 	if statErr != nil {
 		return WorktreeResult{}, fmt.Errorf("inspect created worktree: %w", statErr)
 	}
-	if _, err := runGit(ctx, info.RepoRoot, "branch", "--", branch, baseCommit); err != nil {
+	if _, err := runGit(ctx, root, "branch", "--", branch, baseCommit); err != nil {
 		if cur, statErr := os.Lstat(wtDir); statErr == nil && os.SameFile(createdInfo, cur) {
 			err = errors.Join(err, os.Remove(wtDir))
 		}
 		return WorktreeResult{}, err
 	}
 	wt := WorktreeResult{
-		RepoRoot: info.RepoRoot, WorktreePath: wtDir, BranchName: branch,
+		RepoRoot: root, WorktreePath: wtDir, BranchName: branch,
 		BaseCommit: baseCommit, createdInfo: createdInfo,
 	}
 	rollback := func(cause error) error {
@@ -387,7 +376,7 @@ func CreateWorktree(
 		}
 		return cause
 	}
-	if _, err := runGit(ctx, info.RepoRoot, "worktree", "add", "--", wtDir, branch); err != nil {
+	if _, err := runGit(ctx, root, "worktree", "add", "--", wtDir, branch); err != nil {
 		return WorktreeResult{}, rollback(fmt.Errorf("git worktree add: %w", err))
 	}
 	if cur, err := os.Lstat(wtDir); err != nil || !os.SameFile(createdInfo, cur) {
@@ -405,7 +394,7 @@ func CreateWorktree(
 		defer cancel()
 		cmd := exec.CommandContext(setupCtx, "sh", "-c", cmdStr)
 		cmd.Dir = wt.WorktreePath
-		cmd.Env = append(SanitizeGitEnv(os.Environ()), "FORKEEP_SOURCE_ROOT="+info.RepoRoot, "FORKEEP_WORKTREE_PATH="+wt.WorktreePath, "FORKEEP_TASK_ID="+taskID, "FORKEEP_BASE_COMMIT="+baseCommit)
+		cmd.Env = append(SanitizeGitEnv(os.Environ()), "FORKEEP_SOURCE_ROOT="+root, "FORKEEP_WORKTREE_PATH="+wt.WorktreePath, "FORKEEP_TASK_ID="+taskID, "FORKEEP_BASE_COMMIT="+baseCommit)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error {
 			if cmd.Process != nil {
@@ -428,7 +417,7 @@ func CreateWorktree(
 	if cur, err := os.Lstat(wtDir); err != nil || !os.SameFile(createdInfo, cur) {
 		return WorktreeResult{}, fmt.Errorf("worktree replaced during creation: %s", wtDir)
 	}
-	if info.Dirty {
+	if sourceDirty {
 		wt.Warnings = append(wt.Warnings, "source_worktree_dirty: uncommitted changes in main checkout are not included in new worktree")
 	}
 	return wt, nil
@@ -516,7 +505,6 @@ func buildSnapshotFromEntries(ctx context.Context, dir, head string, entries []s
 	return SnapshotInfo{
 		HeadSHA:        head,
 		DirtyHash:      dirtyHash,
-		Incomplete:     budgetCapped,
 		ChangedFiles:   changed,
 		UntrackedFiles: untracked,
 	}
@@ -535,7 +523,7 @@ func gitStatusEntries(ctx context.Context, dir string) ([]statusEntry, error) {
 }
 
 func Snapshot(ctx context.Context, dir string) SnapshotInfo {
-	head, _ := resolveCommit(ctx, dir, "HEAD")
+	head, _ := HeadCommit(ctx, dir)
 	entries, err := gitStatusEntries(ctx, dir)
 	if err != nil {
 		return SnapshotInfo{HeadSHA: head}
@@ -552,7 +540,7 @@ func ComputeDelta(ctx context.Context, dir, prevHead, prevDirty string) (bool, s
 	if curr.HeadSHA == "" && curr.DirtyHash == "" {
 		return false, ""
 	}
-	incomplete := isIncompleteDirtyHash(prevDirty) || curr.Incomplete || isIncompleteDirtyHash(curr.DirtyHash)
+	incomplete := isIncompleteDirtyHash(prevDirty) || isIncompleteDirtyHash(curr.DirtyHash)
 	hashesMatch := curr.HeadSHA == prevHead && curr.DirtyHash == prevDirty
 	if !incomplete && hashesMatch {
 		return false, ""
@@ -580,25 +568,6 @@ func ComputeDelta(ctx context.Context, dir, prevHead, prevDirty string) (bool, s
 	}
 	b.WriteString("Re-read affected files before making further edits so you do not overwrite external changes.\n")
 	return true, b.String()
-}
-
-func resolveGitRoot(ctx context.Context, dir string) (string, bool, error) {
-	abs, err := CanonicalPath(dir)
-	if err != nil {
-		return "", false, err
-	}
-	out, err := runGitReadOnly(ctx, abs, "rev-parse", "--show-toplevel")
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", false, ctx.Err()
-		}
-		return abs, false, nil
-	}
-	root := cleanGitTopLevel(out, "")
-	if root == "" {
-		return abs, false, nil
-	}
-	return root, true, nil
 }
 
 func resolveDiffRef(ctx context.Context, repoRoot, headSHA, baseCommit string) (string, error) {
@@ -629,20 +598,10 @@ func diffFromUntracked(ctx context.Context, repoRoot, ref string, untracked []st
 	if err != nil {
 		return DiffResult{}, false, err
 	}
-	fileSet := make(map[string]struct{})
-	for _, f := range strings.Split(nameOut, "\x00") {
-		if f != "" {
-			fileSet[f] = struct{}{}
-		}
-	}
-	for _, f := range untracked {
-		fileSet[f] = struct{}{}
-	}
-	files := make([]string, 0, len(fileSet))
-	for f := range fileSet {
-		files = append(files, f)
-	}
-	sort.Strings(files)
+	files := slices.DeleteFunc(strings.Split(nameOut, "\x00"), func(f string) bool { return f == "" })
+	files = append(files, untracked...)
+	slices.Sort(files)
+	files = slices.Compact(files)
 
 	statOut, err := runGitReadOnly(ctx, repoRoot, diffArgs("--stat")...)
 	if err != nil {
@@ -678,7 +637,7 @@ func diffFromUntracked(ctx context.Context, repoRoot, ref string, untracked []st
 // SettleWorkspace collects the post-turn snapshot and (for edit tasks) a stat-only diff
 // using a single `git status` scan.
 func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bool) SettleResult {
-	root, isGit, err := resolveGitRoot(ctx, dir)
+	root, isGit, err := ResolveGitRoot(ctx, dir)
 	if err != nil {
 		return SettleResult{DiffErr: err}
 	}
@@ -688,7 +647,10 @@ func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bo
 		}
 		return SettleResult{IsGit: false}
 	}
-	head, _ := resolveCommit(ctx, root, "HEAD")
+	head, err := HeadCommit(ctx, root)
+	if err != nil {
+		return SettleResult{IsGit: true, DiffErr: err}
+	}
 	entries, statusErr := gitStatusEntries(ctx, root)
 	if statusErr != nil {
 		res := SettleResult{Snapshot: SnapshotInfo{HeadSHA: head}, IsGit: true}
@@ -712,14 +674,17 @@ func SettleWorkspace(ctx context.Context, dir, baseCommit string, includeDiff bo
 }
 
 func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResult, error) {
-	root, isGit, err := resolveGitRoot(ctx, dir)
+	root, isGit, err := ResolveGitRoot(ctx, dir)
 	if err != nil {
 		return DiffResult{}, err
 	}
 	if !isGit {
 		return DiffResult{}, ErrNotGitRepo
 	}
-	head, _ := resolveCommit(ctx, root, "HEAD")
+	head, err := HeadCommit(ctx, root)
+	if err != nil {
+		return DiffResult{}, err
+	}
 	ref, err := resolveDiffRef(ctx, root, head, baseCommit)
 	if err != nil {
 		return DiffResult{}, err
@@ -740,9 +705,11 @@ func Diff(ctx context.Context, dir, baseCommit string, statOnly bool) (DiffResul
 
 const maxUntrackedPatchFileBytes = 2 * 1024 * 1024
 
+const diffTruncationNotice = "\n... [diff truncated at 64 KiB] ..."
+
 func buildFullPatch(ctx context.Context, repoRoot, trackedPatch string, untracked []string) (string, bool) {
 	if len(trackedPatch) > maxDiffBytes {
-		return truncateUTF8(trackedPatch, maxDiffBytes) + "\n... [diff truncated at 64 KiB] ...", true
+		return truncateUTF8(trackedPatch, maxDiffBytes) + diffTruncationNotice, true
 	}
 	var b strings.Builder
 	b.WriteString(trackedPatch)
@@ -761,33 +728,30 @@ func buildFullPatch(ctx context.Context, repoRoot, trackedPatch string, untracke
 		if err != nil {
 			continue
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
+		switch {
+		case st.Mode()&os.ModeSymlink != 0:
 			if tgt, lerr := os.Readlink(full); lerr == nil {
 				fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode 120000\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n\\ No newline at end of file\n", f, f, f, tgt)
 			}
-			if b.Len() > maxDiffBytes {
-				return truncateUTF8(b.String(), maxDiffBytes) + "\n... [diff truncated at 64 KiB] ...", true
+		case st.Mode().IsRegular():
+			if st.Size() > maxUntrackedPatchFileBytes {
+				fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode %06o\n--- /dev/null\n+++ b/%s\n(untracked file %d bytes omitted; exceeds diff preview limit)\n",
+					f, f, st.Mode().Perm()|0o100000, f, st.Size())
+				truncated = true
+			} else {
+				arg := f
+				if arg == "-" {
+					arg = "./-"
+				}
+				if out, err := readGitPatch(ctx, repoRoot, true, "-c", "core.quotePath=false", "diff", "--no-index", "--", "/dev/null", arg); err == nil && out != "" {
+					b.WriteString(out)
+				}
 			}
+		default:
 			continue
-		}
-		if !st.Mode().IsRegular() {
-			continue
-		}
-		if st.Size() > maxUntrackedPatchFileBytes {
-			fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file mode %06o\n--- /dev/null\n+++ b/%s\n(untracked file %d bytes omitted; exceeds diff preview limit)\n",
-				f, f, st.Mode().Perm()|0o100000, f, st.Size())
-			truncated = true
-		} else {
-			arg := f
-			if arg == "-" {
-				arg = "./-"
-			}
-			if out, err := readGitPatch(ctx, repoRoot, true, "-c", "core.quotePath=false", "diff", "--no-index", "--", "/dev/null", arg); err == nil && out != "" {
-				b.WriteString(out)
-			}
 		}
 		if b.Len() > maxDiffBytes {
-			return truncateUTF8(b.String(), maxDiffBytes) + "\n... [diff truncated at 64 KiB] ...", true
+			return truncateUTF8(b.String(), maxDiffBytes) + diffTruncationNotice, true
 		}
 	}
 	return b.String(), truncated

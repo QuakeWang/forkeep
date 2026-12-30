@@ -8,17 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"github.com/QuakeWang/forkeep/internal/protocol"
 	"github.com/QuakeWang/forkeep/internal/version"
+	"github.com/QuakeWang/forkeep/internal/workspace"
 )
 
 type CodexDriver struct {
@@ -26,80 +25,59 @@ type CodexDriver struct {
 	DisableMCP bool
 }
 
-func (CodexDriver) ID() string                   { return "codex" }
-func (d CodexDriver) BinaryName() string         { return cmp.Or(d.Binary, d.ID()) }
-func (CodexDriver) SupportsWritableDirs() bool   { return true }
-func (CodexDriver) ReportsCumulativeUsage() bool { return true }
-func (CodexDriver) ReportsFileChanges() bool     { return true }
+func (CodexDriver) ID() string           { return "codex" }
+func (d CodexDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
+func (CodexDriver) Capabilities() Capabilities {
+	return Capabilities{WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true, ServiceTier: true}
+}
 
 func (d CodexDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
-	return probeBinaryVersion(ctx, d.ID(), d.BinaryName())
+	rep := probeBinaryVersion(ctx, d.ID(), d.BinaryName())
+	disableMCP := d.DisableMCP
+	rep.DisableMCP = &disableMCP
+	return rep
 }
 
 func (d CodexDriver) ResumeHint(sessionID, workDir string) string {
 	return formatResumeHint(workDir, d.BinaryName(), "resume", sessionID)
 }
 
-type codexEffortKey struct {
-	path    string
-	target  string
-	size    int64
-	modTime int64
-	resume  bool
+type codexExecFlags struct {
+	hasEffort      bool
+	hasServiceTier bool
 }
 
 var (
-	codexEffortProbeTimeout = 3 * time.Second
-	codexEffortMu           sync.Mutex
-	codexEffortProbes       = make(map[codexEffortKey]func() bool)
+	codexHelpProbeTimeout        = 3 * time.Second
+	codexServiceTierProbeTimeout = 5 * time.Second
 )
 
-func (d CodexDriver) supportsEffort(resume bool) bool {
+func (d CodexDriver) probeExecFlags(ctx context.Context, workDir string, resume bool, timeout time.Duration) (codexExecFlags, error) {
 	path, err := exec.LookPath(d.BinaryName())
 	if err != nil {
-		return false
+		return codexExecFlags{}, err
 	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return false
-	}
-	target := path
-	if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil {
-		target = resolved
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		return false
-	}
-	key := codexEffortKey{path, target, info.Size(), info.ModTime().UnixNano(), resume}
-	// Share in-flight probes without blocking unrelated binaries or subcommands.
-	codexEffortMu.Lock()
-	probe := codexEffortProbes[key]
-	if probe == nil {
-		probe = sync.OnceValue(key.probe)
-		codexEffortProbes[key] = probe
-	}
-	codexEffortMu.Unlock()
-	return probe()
-}
-
-func (key codexEffortKey) probe() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), codexEffortProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	args := []string{"exec", "--help"}
-	if key.resume {
+	if resume {
 		args = []string{"exec", "resume", "--help"}
 	}
-	cmd := probeCommand(ctx, key.path, args...)
+	cmd := probeCommand(probeCtx, path, args...)
+	cmd.Dir = workDir
+	cmd.Env = workspace.SanitizeGitEnv(cmd.Env)
 	var stdout, stderr probeOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := runProbeCommand(cmd); err != nil || ctx.Err() != nil {
-		codexEffortMu.Lock()
-		delete(codexEffortProbes, key)
-		codexEffortMu.Unlock()
-		return false
+	if err := runProbeCommand(cmd); err != nil {
+		return codexExecFlags{}, err
 	}
-	return stdout.hasFlag("--effort") || stderr.hasFlag("--effort")
+	if err := probeCtx.Err(); err != nil {
+		return codexExecFlags{}, err
+	}
+	return codexExecFlags{
+		hasEffort:      stdout.hasFlag("--effort") || stderr.hasFlag("--effort"),
+		hasServiceTier: stdout.hasFlag("--service-tier") || stderr.hasFlag("--service-tier"),
+	}, nil
 }
 
 func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
@@ -123,7 +101,7 @@ func (d CodexDriver) BuildCommand(spec LaunchSpec) (CommandSpec, error) {
 		args = append(args, "-m", spec.Model)
 	}
 	if spec.Effort != "" {
-		if d.supportsEffort(resume) {
+		if spec.UseEffortFlag {
 			args = append(args, "--effort", spec.Effort)
 		} else {
 			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, spec.Effort))
@@ -194,13 +172,11 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return nil
 	}
-	now := time.Now().Unix()
 	evType, _ := raw["type"].(string)
 	switch evType {
 	case "thread.started":
 		if tid, _ := raw["thread_id"].(string); tid != "" {
 			return []protocol.NormalizedEvent{{
-				Timestamp:         now,
 				Kind:              protocol.EventSessionBound,
 				ProviderSessionID: tid,
 				Raw:               append([]byte(nil), line...),
@@ -217,26 +193,23 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			if evType == "item.completed" {
 				if text, _ := item["text"].(string); strings.TrimSpace(text) != "" {
 					return []protocol.NormalizedEvent{{
-						Timestamp:    now,
 						Kind:         protocol.EventMessage,
 						MessagePhase: parseCodexMessagePhase(item["phase"]),
 						MessageScope: protocol.MessageScopeRoot,
 						Text:         text,
-						Raw:          append([]byte(nil), line...),
 					}}
 				}
 			}
 		case "reasoning":
 			if text, _ := item["text"].(string); strings.TrimSpace(text) != "" {
 				return []protocol.NormalizedEvent{{
-					Timestamp: now,
-					Kind:      protocol.EventThought,
-					Text:      text,
+					Kind: protocol.EventThought,
+					Text: text,
 				}}
 			}
 		case "command_execution":
 			itemID, _ := item["id"].(string)
-			ev := protocol.NormalizedEvent{Timestamp: now, Kind: protocol.EventToolCall, ToolID: itemID}
+			ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall, ToolID: itemID}
 			if evType == "item.completed" {
 				if itemID == "" {
 					return nil
@@ -259,31 +232,25 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			return []protocol.NormalizedEvent{ev}
 		case "file_change":
 			paths := extractCodexFileChangePaths(item)
-			if evType == "item.started" {
-				return []protocol.NormalizedEvent{{
-					Timestamp:    now,
-					Kind:         protocol.EventToolCall,
-					MessageScope: protocol.MessageScopeRoot,
-					ToolPhase:    protocol.ToolPhaseStarted,
-					Text:         formatCodexFileChanges(paths, ""),
-				}}
-			}
-			rawStatus, _ := item["status"].(string)
-			status := strings.ToLower(strings.TrimSpace(rawStatus))
 			ev := protocol.NormalizedEvent{
-				Timestamp:    now,
 				Kind:         protocol.EventToolCall,
 				MessageScope: protocol.MessageScopeRoot,
-				ToolPhase:    protocol.ToolPhaseCompleted,
-				Text:         formatCodexFileChanges(paths, status),
+				ToolPhase:    protocol.ToolPhaseStarted,
 			}
-			if status == "" || status == "completed" {
-				ev.EditedPaths = paths
-			} else if len(paths) > 0 {
-				ev.FailedEditedPaths = paths
-			} else {
-				ev.FileChangeFailed = true
+			var status string
+			if evType == "item.completed" {
+				ev.ToolPhase = protocol.ToolPhaseCompleted
+				rawStatus, _ := item["status"].(string)
+				status = strings.ToLower(strings.TrimSpace(rawStatus))
+				if status == "" || status == "completed" {
+					ev.EditedPaths = paths
+				} else if len(paths) > 0 {
+					ev.FailedEditedPaths = paths
+				} else {
+					ev.FileChangeFailed = true
+				}
 			}
+			ev.Text = formatCodexFileChanges(paths, status)
 			return []protocol.NormalizedEvent{ev}
 		case "tool_call", "mcp_tool_call", "collab_tool_call", "web_search":
 			phase := protocol.ToolPhaseStarted
@@ -291,7 +258,6 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				phase = protocol.ToolPhaseCompleted
 			}
 			return []protocol.NormalizedEvent{{
-				Timestamp:    now,
 				Kind:         protocol.EventToolCall,
 				MessageScope: protocol.MessageScopeRoot,
 				ToolPhase:    phase,
@@ -305,7 +271,6 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			kind = protocol.EventUsage
 		}
 		return []protocol.NormalizedEvent{{
-			Timestamp:     now,
 			Kind:          kind,
 			MessageScope:  protocol.MessageScopeRoot,
 			Usage:         u,
@@ -323,12 +288,10 @@ func (CodexDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			msg = string(line)
 		}
 		return []protocol.NormalizedEvent{{
-			Timestamp:     now,
 			Kind:          protocol.EventError,
 			ErrorFallback: fallback,
 			TerminalError: evType == "turn.failed",
 			Text:          msg,
-			Raw:           append([]byte(nil), line...),
 		}}
 	}
 	return nil
@@ -472,16 +435,8 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 		killProbeGroup(cmd)
 	}()
 
-	writeMsg := func(v any) error {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		_, err = stdin.Write(append(b, '\n'))
-		return err
-	}
-
-	if err := writeMsg(map[string]any{
+	enc := json.NewEncoder(stdin)
+	if err := enc.Encode(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "initialize",
@@ -506,7 +461,7 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 		if cursor != "" {
 			params["cursor"] = cursor
 		}
-		return writeMsg(map[string]any{
+		return enc.Encode(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      nextReqID,
 			"method":  "model/list",
@@ -529,7 +484,7 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 			return nil, errors.New(msg.Error.Message)
 		}
 		if msg.ID == 1 {
-			if err := writeMsg(map[string]any{"jsonrpc": "2.0", "method": "initialized", "params": map[string]any{}}); err != nil {
+			if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "initialized", "params": map[string]any{}}); err != nil {
 				return nil, err
 			}
 			if err := sendModelList(""); err != nil {
@@ -563,16 +518,9 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 				if row.Hidden {
 					continue
 				}
-				id := row.Model
-				if id == "" {
-					id = row.ID
-				}
+				id := cmp.Or(row.Model, row.ID)
 				if id == "" {
 					continue
-				}
-				label := row.DisplayName
-				if label == "" {
-					label = id
 				}
 				efforts := make([]string, 0, len(row.SupportedReasoningEfforts))
 				for _, e := range row.SupportedReasoningEfforts {
@@ -581,9 +529,8 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 					}
 				}
 				var tiers []string
-				addTier := func(id string) {
-					tier := strings.TrimSpace(id)
-					if tier != "" && !slices.ContainsFunc(tiers, func(existing string) bool { return strings.EqualFold(existing, tier) }) {
+				addTier := func(raw string) {
+					if tier := strings.TrimSpace(raw); tier != "" && !slices.ContainsFunc(tiers, func(s string) bool { return strings.EqualFold(s, tier) }) {
 						tiers = append(tiers, tier)
 					}
 				}
@@ -598,7 +545,7 @@ func (d CodexDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, erro
 				models = append(models, protocol.ModelInfo{
 					AgentID:               d.ID(),
 					ID:                    id,
-					DisplayName:           label,
+					DisplayName:           cmp.Or(row.DisplayName, id),
 					SupportedEfforts:      efforts,
 					SupportedServiceTiers: tiers,
 					DefaultEffort:         strings.ToLower(row.DefaultReasoningEffort),

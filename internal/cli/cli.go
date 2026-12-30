@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,7 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,8 +46,8 @@ Orchestration:
 Operator & Daemon:
   version, --version, -v            Print the CLI version
   ps                                List tasks, latest dispatches, and active status
-  logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]
-                                    Page events or stdout, or follow live events
+  logs <dispatch_id> [-f | --raw | --stderr] [--cursor N] [--limit N] [--json]
+                                    Page events, stdout, or stderr, or follow live events
   gc                                Reclaim clean expired worktrees, or closed dispatch logs with --artifacts
   daemon <serve|status|stop|restart> Manage local background daemon
   install-skill                     Install global SKILL.md discovery stub
@@ -97,7 +96,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "guide":
 		return c.guide()
 	case "daemon":
-		return c.daemon(paths)
+		return c.daemon(context.Background(), paths)
 	case "install-skill":
 		return c.installSkill()
 	case "doctor":
@@ -133,11 +132,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err := resolveBriefPath(&req.BodyFile); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
 		}
-		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
+		if err := resolveSelectorCwd(&req.Cwd, req.TaskID); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
 		if ifDispatchFlag.set {
-			return runRPCWithCapability(c, &req, "if_dispatch", c.printDispatch)
+			return callRPC(c, "/v1/send", "if_dispatch", &req, c.printDispatch)
 		}
 		return runRPC(c, &req, c.printDispatch)
 	case "retry":
@@ -155,7 +154,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err := resolveBriefPath(&req.SpecFile); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "brief_file_unreadable", Message: err.Error()})
 		}
-		if err := resolveTaskCwd(req.TaskID, &req.Cwd); err != nil {
+		if err := resolveSelectorCwd(&req.Cwd, req.TaskID); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
 		return c.runSpawnOrRetry(&req, req.ServiceTier)
@@ -168,7 +167,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return c.parseError(err)
 		}
-		if err := resolveWaitCwd(req.DispatchIDs, &req.Cwd); err != nil {
+		if err := resolveSelectorCwd(&req.Cwd, req.DispatchIDs...); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
 		return runRPC(c, req, c.printWait)
@@ -176,7 +175,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		var req protocol.DiffRequest
 		c.BoolVar(&req.StatOnly, "stat", false, "diff stat only")
 		c.StringVar(&req.Cwd, "cwd", "", "repo directory for task name lookup")
-		return runTaskIDRPC(c, &req.TaskID, &req.Cwd, &req, func(resp protocol.DiffResponse) {
+		taskFlag := &singleStringFlag{target: &req.TaskID}
+		c.Var(taskFlag, "task", "task id or name")
+		if err := c.bindSingleTarget("task", taskFlag); err != nil {
+			return c.parseError(err)
+		}
+		if err := resolveSelectorCwd(&req.Cwd, req.TaskID); err != nil {
+			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+		}
+		return runRPC(c, &req, func(resp protocol.DiffResponse) {
 			fmt.Fprintf(stdout, "Task %s (%s)\n%s\n", resp.TaskID, resp.WorktreePath, resp.DiffStat)
 			if !req.StatOnly && resp.Patch != "" {
 				fmt.Fprintln(stdout, resp.Patch)
@@ -201,17 +208,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 // Commands with positional arguments or extra validation parse their flags first.
 func runRPC[Resp any](c *command, req any, printText func(Resp)) int {
-	return runRPCWithCapability(c, req, "", printText)
+	return callRPC(c, "/v1/"+c.Name(), "", req, printText)
 }
 
-func runRPCWithCapability[Resp any](c *command, req any, capability string, printText func(Resp)) int {
+func callRPC[Resp any](c *command, path, capability string, req any, printText func(Resp)) int {
 	if !c.Parsed() {
 		if err := c.parseNoPositional(); err != nil {
 			return c.parseError(err)
 		}
 	}
 	var resp Resp
-	path := "/v1/" + c.Name()
 	var err error
 	if capability != "" {
 		err = c.client.CallWithCapability(context.Background(), capability, path, req, &resp)
@@ -226,6 +232,16 @@ func runRPCWithCapability[Resp any](c *command, req any, capability string, prin
 	}
 	printText(resp)
 	return 0
+}
+
+func (c *command) flagSet(names ...string) bool {
+	found := false
+	c.Visit(func(f *flag.Flag) {
+		if slices.Contains(names, f.Name) {
+			found = true
+		}
+	})
+	return found
 }
 
 type singleStringFlag struct {
@@ -249,6 +265,22 @@ func (f *singleStringFlag) Set(v string) error {
 	return nil
 }
 
+// unconfirmedStopNextSteps is a temporary compatibility shim for daemons older
+// than v0.2.0 whose /v1/stop response omits next_steps when confirmed=false.
+// Retirement condition: remove this helper and the fallback in stop() once the
+// minimum supported daemon version is >= v0.2.0 (where engine.stopLocked always
+// populates StopResponse.NextSteps).
+func unconfirmedStopNextSteps(dispatchID, taskID string) []string {
+	check := "Inspect task and process status with `forkeep ps --json` before reusing the workspace or closing the task."
+	if taskID != "" {
+		check = fmt.Sprintf("Inspect task %s with `forkeep ps --json` before reusing the workspace or closing it.", taskID)
+	}
+	return []string{
+		check,
+		fmt.Sprintf("Re-run `forkeep stop %s` to re-check exit status, and verify process identity for dispatch %s before taking manual action.", dispatchID, dispatchID),
+	}
+}
+
 func (c *command) stop() int {
 	var req protocol.StopRequest
 	c.StringVar(&req.Reason, "reason", "", "stop reason")
@@ -261,23 +293,25 @@ func (c *command) stop() int {
 	if err := c.client.Call(context.Background(), "/v1/stop", &req, &resp); err != nil {
 		return c.fail(err)
 	}
-	code := c.output(resp, "Stopped %s (exec=%s confirmed=%v)\n", resp.DispatchID, resp.ExecStatus, resp.Confirmed)
-	if !resp.Confirmed {
-		return 1
+	// Compatibility fallback for pre-v0.2.0 daemons that do not populate NextSteps.
+	// Remove alongside unconfirmedStopNextSteps once minimum supported daemon >= v0.2.0.
+	if !resp.Confirmed && len(resp.NextSteps) == 0 {
+		resp.NextSteps = unconfirmedStopNextSteps(resp.DispatchID, resp.TaskID)
 	}
-	return code
-}
-
-func runTaskIDRPC[Resp any](c *command, id, cwd *string, req any, printText func(Resp)) int {
-	flagVal := &singleStringFlag{target: id}
-	c.Var(flagVal, "task", "task id or name")
-	if err := c.bindSingleTarget("task", flagVal); err != nil {
-		return c.parseError(err)
+	if c.asJSON {
+		code := c.success(resp)
+		if !resp.Confirmed {
+			return 1
+		}
+		return code
 	}
-	if err := resolveTaskCwd(*id, cwd); err != nil {
-		return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
+	if resp.Confirmed {
+		fmt.Fprintf(c.stdout, "Stopped %s (exec=%s confirmed=true)\n", resp.DispatchID, resp.ExecStatus)
+		return 0
 	}
-	return runRPC(c, req, printText)
+	fmt.Fprintf(c.stdout, "Stop requested; process exit unconfirmed for %s (exec=%s confirmed=false)\n", resp.DispatchID, resp.ExecStatus)
+	c.printNextSteps(resp.NextSteps)
+	return 1
 }
 
 func (c *command) bindSingleTarget(name string, flagVal *singleStringFlag) error {
@@ -304,11 +338,7 @@ func (c *command) bindParsedTarget(name string, flagVal *singleStringFlag, pos [
 	return nil
 }
 
-func resolveTaskCwd(selector string, cwd *string) error {
-	return resolveWaitCwd([]string{selector}, cwd)
-}
-
-func resolveWaitCwd(selectors []string, cwd *string) error {
+func resolveSelectorCwd(cwd *string, selectors ...string) error {
 	if strings.TrimSpace(*cwd) == "" {
 		needsCwd := false
 		for _, raw := range selectors {
@@ -373,10 +403,8 @@ func (c *command) close() int {
 	if err != nil {
 		return c.parseError(err)
 	}
-	visited := make(map[string]bool)
-	c.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-	bulkVisited := visited["missing-workspace"] || visited["older-than"] || visited["readonly-only"] || visited["dry-run"]
-	singleVisited := taskFlag.set || len(pos) > 0 || visited["cleanup-worktree"] || visited["discard-changes"]
+	bulkVisited := c.flagSet("missing-workspace", "older-than", "readonly-only", "dry-run")
+	singleVisited := taskFlag.set || len(pos) > 0 || c.flagSet("cleanup-worktree", "discard-changes")
 	if bulkVisited && singleVisited {
 		return c.invalid("Bulk close flags cannot be combined with a task target or worktree cleanup flags.")
 	}
@@ -384,7 +412,7 @@ func (c *command) close() int {
 		if err := c.bindParsedTarget("task", taskFlag, pos); err != nil {
 			return c.parseError(err)
 		}
-		if err := resolveTaskCwd(single.TaskID, &single.Cwd); err != nil {
+		if err := resolveSelectorCwd(&single.Cwd, single.TaskID); err != nil {
 			return c.fail(&protocol.ErrorBody{Code: "invalid_cwd", Message: err.Error()})
 		}
 		return runRPC(c, &single, func(resp protocol.CloseResponse) {
@@ -395,7 +423,7 @@ func (c *command) close() int {
 	if !bulk.MissingWorkspace && !olderThanFlag.set {
 		return c.invalid("Specify --missing-workspace or --older-than.")
 	}
-	if visited["cwd"] {
+	if c.flagSet("cwd") {
 		if bulk.MissingWorkspace {
 			return c.invalid("--cwd cannot be combined with --missing-workspace")
 		}
@@ -409,35 +437,27 @@ func (c *command) close() int {
 		bulk.Cwd = &abs
 	}
 	if olderThanFlag.set {
-		seconds, err := parseOlderThanDuration(olderThan)
+		seconds, err := parseDurationSeconds(olderThan, 60, maxOlderThanSec)
 		if err != nil {
 			return c.invalid(err.Error())
 		}
 		bulk.OlderThanSec = &seconds
 	}
-	var resp protocol.CloseBulkResponse
-	if err := c.client.Call(context.Background(), "/v1/close/bulk", bulk, &resp); err != nil {
-		return c.fail(err)
-	}
-	if c.asJSON {
-		return c.success(resp)
-	}
-	if len(resp.Items) == 0 {
-		fmt.Fprintln(c.stdout, "Nothing to close.")
-	}
-	for _, item := range resp.Items {
-		name := item.TaskName
-		if name == "" {
-			name = "-"
+	return callRPC(c, "/v1/close/bulk", "", bulk, func(resp protocol.CloseBulkResponse) {
+		if len(resp.Items) == 0 {
+			fmt.Fprintln(c.stdout, "Nothing to close.")
 		}
-		fmt.Fprintf(c.stdout, "%-18s %-18s %-24s %s (%s)\n", item.Action, item.TaskID, name, item.WorktreePath, item.Reason)
-	}
-	return 0
+		for _, item := range resp.Items {
+			name := item.TaskName
+			if name == "" {
+				name = "-"
+			}
+			fmt.Fprintf(c.stdout, "%-18s %-18s %-24s %s (%s)\n", item.Action, item.TaskID, name, item.WorktreePath, item.Reason)
+		}
+	})
 }
 
-func parseOlderThanDuration(raw string) (int64, error) {
-	return parseDurationSeconds(raw, 60, 3650*86400)
-}
+const maxOlderThanSec = 3650 * 86400
 
 func parseDurationSeconds(raw string, minSec, maxSec int64) (int64, error) {
 	invalid := errors.New("--older-than requires positive d/h/m/s components with no repeated units and a total between 1m and 3650d")
@@ -479,23 +499,23 @@ func parseDurationSeconds(raw string, minSec, maxSec int64) (int64, error) {
 func (c *command) gc() int {
 	var worktrees protocol.GCRequest
 	var olderThan string
+	olderThanFlag := &singleStringFlag{target: &olderThan}
 	c.BoolVar(&worktrees.DryRun, "dry-run", false, "preview cleanup")
 	c.IntVar(&worktrees.MaxAgeHr, "max-age-hours", 0, "override worktree TTL in hours")
 	artifacts := c.Bool("artifacts", false, "permanently remove closed tasks' logs across all repos (inspect result.items[].action even on success)")
-	c.Var(&singleStringFlag{target: &olderThan}, "older-than", "minimum dispatch age for --artifacts (default 24h, 0 for immediate cleanup)")
+	c.Var(olderThanFlag, "older-than", "minimum dispatch age for --artifacts (default 24h, 0 for immediate cleanup)")
 	if err := c.parseNoPositional(); err != nil {
 		return c.parseError(err)
 	}
-	visited := make(map[string]bool)
-	c.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	maxAgeSet := c.flagSet("max-age-hours")
 	switch {
-	case visited["artifacts"] && !*artifacts:
+	case c.flagSet("artifacts") && !*artifacts:
 		return c.invalid("Omit --artifacts for worktree cleanup instead of specifying --artifacts=false.")
-	case *artifacts && visited["max-age-hours"]:
+	case *artifacts && maxAgeSet:
 		return c.invalid("--max-age-hours cannot be combined with --artifacts.")
-	case !*artifacts && visited["older-than"]:
+	case !*artifacts && olderThanFlag.set:
 		return c.invalid("--older-than requires --artifacts.")
-	case visited["max-age-hours"]:
+	case maxAgeSet:
 		if err := config.ValidateWorktreeTTLHours(worktrees.MaxAgeHr); err != nil {
 			return c.invalid("--max-age-hours " + err.Error())
 		}
@@ -512,22 +532,14 @@ func (c *command) gc() int {
 	}
 
 	req := protocol.GCArtifactsRequest{DryRun: worktrees.DryRun}
-	if visited["older-than"] {
-		seconds, err := parseDurationSeconds(olderThan, 0, 3650*86400)
+	if olderThanFlag.set {
+		seconds, err := parseDurationSeconds(olderThan, 0, maxOlderThanSec)
 		if err != nil {
 			return c.invalid(err.Error())
 		}
 		req.OlderThanSec = &seconds
 	}
-	var resp protocol.GCArtifactsResponse
-	if err := c.client.Call(context.Background(), "/v1/gc/artifacts", req, &resp); err != nil {
-		return c.fail(err)
-	}
-	if c.asJSON {
-		return c.success(resp)
-	}
-	c.printGCArtifacts(resp)
-	return 0
+	return callRPC(c, "/v1/gc/artifacts", "", req, c.printGCArtifacts)
 }
 
 func (c *command) printGCArtifacts(resp protocol.GCArtifactsResponse) {
@@ -598,12 +610,6 @@ func (c *command) ps() int {
 	if *limit < 0 {
 		return c.invalid("--limit must be >= 0")
 	}
-	var limitSet bool
-	c.Visit(func(f *flag.Flag) {
-		if f.Name == "limit" {
-			limitSet = true
-		}
-	})
 	q := url.Values{}
 	q.Set("limit", strconv.Itoa(*limit))
 	if strings.TrimSpace(*cwd) != "" {
@@ -619,23 +625,9 @@ func (c *command) ps() int {
 	if *verbose {
 		q.Set("verbose", "1")
 	}
-	resp := protocol.PSResponse{TotalTasks: -1}
+	var resp protocol.PSResponse
 	if err := c.client.Get(context.Background(), "/v1/ps?"+q.Encode(), &resp); err != nil {
 		return c.fail(err)
-	}
-	if resp.TotalTasks < 0 {
-		// Older daemons always cap results at 50 and ignore the limit query.
-		if limitSet || len(resp.Tasks) >= protocol.DefaultPSLimit {
-			return c.fail(&protocol.ErrorBody{
-				Code:    "daemon_outdated",
-				Message: "Running forkeepd does not support ps --limit or truncation metadata.",
-				NextSteps: []string{
-					"Wait for active dispatches to finish, then run `forkeep daemon restart` and retry.",
-				},
-			})
-		}
-		resp.TotalTasks = len(resp.Tasks)
-		resp.Truncated = false
 	}
 	if c.asJSON {
 		return c.success(resp)
@@ -687,16 +679,7 @@ func (c *command) dispatchFlags(model, effort *string, wall *int, idle **int) {
 }
 
 func (c *command) runSpawnOrRetry(req any, serviceTier string) int {
-	if strings.TrimSpace(serviceTier) != "" {
-		return runRPCWithCapability(c, req, "service_tier", c.printDispatch)
-	}
-	var tierSet bool
-	c.Visit(func(f *flag.Flag) {
-		if f.Name == "service-tier" {
-			tierSet = true
-		}
-	})
-	if tierSet {
+	if strings.TrimSpace(serviceTier) == "" && c.flagSet("service-tier") {
 		return c.invalid("--service-tier cannot be empty")
 	}
 	return runRPC(c, req, c.printDispatch)
@@ -756,26 +739,26 @@ func (c *command) logs() int {
 	var req protocol.LogsRequest
 	follow := c.Bool("f", false, "follow normalized events")
 	c.BoolVar(&req.Raw, "raw", false, "read raw stdout")
+	c.BoolVar(&req.Stderr, "stderr", false, "read raw stderr")
 	c.Int64Var(&req.Cursor, "cursor", 0, "line cursor")
 	c.IntVar(&req.Limit, "limit", 50, "max lines")
 	pos, err := c.parsePositionals()
 	if err != nil {
-		c.asJSON = c.asJSON || hasJSONFlag(c.args)
 		return c.parseError(err)
 	}
 	if len(pos) != 1 {
-		return c.invalid("Usage: forkeep logs <dispatch_id> [-f | --raw] [--cursor N] [--limit N] [--json]")
+		return c.invalid("Usage: forkeep logs <dispatch_id> [-f | --raw | --stderr] [--cursor N] [--limit N] [--json]")
+	}
+	if req.Raw && req.Stderr {
+		return c.invalid("--raw and --stderr cannot be combined; choose one stream.")
 	}
 	if *follow && req.Raw {
 		return c.invalid("-f streams normalized events and cannot be combined with --raw.")
 	}
-	var paginationSet bool
-	c.Visit(func(f *flag.Flag) {
-		if f.Name == "cursor" || f.Name == "limit" {
-			paginationSet = true
-		}
-	})
-	if *follow && paginationSet {
+	if *follow && req.Stderr {
+		return c.invalid("-f streams normalized events and cannot be combined with --stderr.")
+	}
+	if *follow && c.flagSet("cursor", "limit") {
 		return c.invalid("-f streams all live events and cannot be combined with --cursor or --limit.")
 	}
 	req.DispatchID = pos[0]
@@ -785,7 +768,11 @@ func (c *command) logs() int {
 		}
 		return 0
 	}
-	return runRPC(c, req, func(resp protocol.LogsResponse) {
+	capability := ""
+	if req.Stderr {
+		capability = "logs_stderr"
+	}
+	return callRPC(c, "/v1/logs", capability, req, func(resp protocol.LogsResponse) {
 		if resp.Note != "" {
 			fmt.Fprintf(c.stderr, "note: %s\n", resp.Note)
 		}
@@ -857,53 +844,35 @@ func (c *command) printDispatch(resp protocol.SpawnResponse) {
 	}
 }
 
-func isLegacyDaemon(h protocol.HealthCheckResponse) bool {
-	// Pre-release daemons advertised the same version as the first release.
-	return h.Version == "0.1.0" && !slices.Contains(h.Capabilities, "effective_timeouts")
-}
-
-func checkVersion(daemonVersion string, outdated bool, steps []string) (string, bool, []string) {
+func checkVersion(daemonVersion string, steps []string) (string, bool, []string) {
 	const restart = "Wait for active dispatches to finish, then run `forkeep daemon restart`."
 	cliVersion := version.Current()
 	mismatch := daemonVersion != "" && daemonVersion != cliVersion
-	if (mismatch || outdated) && !slices.Contains(steps, restart) {
+	if mismatch && !slices.Contains(steps, restart) {
 		steps = append(steps, restart)
 	}
 	return cliVersion, mismatch, steps
 }
 
-func (c *command) printVersions(daemonVersion, cliVersion string, mismatch, outdated bool) {
+func (c *command) printVersions(daemonVersion, cliVersion string, mismatch bool) {
 	if daemonVersion == "" {
 		daemonVersion = "unknown"
 	}
-	if mismatch || outdated {
+	if mismatch {
 		fmt.Fprint(c.stdout, "Warning: ")
 	}
-	fmt.Fprintf(c.stdout, "daemon_version=%s cli_version=%s version_mismatch=%t", daemonVersion, cliVersion, mismatch)
-	if outdated {
-		fmt.Fprint(c.stdout, " daemon_outdated=true")
-	}
-	fmt.Fprintln(c.stdout)
+	fmt.Fprintf(c.stdout, "daemon_version=%s cli_version=%s version_mismatch=%t\n", daemonVersion, cliVersion, mismatch)
 }
 
 func (c *command) doctor() int {
 	if err := c.parseNoPositional(); err != nil {
 		return c.parseError(err)
 	}
-	ctx := context.Background()
 	var resp protocol.DoctorResponse
-	if err := c.client.Get(ctx, "/v1/doctor", &resp); err != nil {
+	if err := c.client.Get(context.Background(), "/v1/doctor", &resp); err != nil {
 		return c.fail(err)
 	}
-	if resp.DaemonVersion == "" {
-		// Older daemons report their version only in /v1/health.
-		h, err := c.client.Health(ctx)
-		if err == nil && (resp.DaemonPID == 0 || h.PID == resp.DaemonPID) {
-			resp.DaemonVersion = h.Version
-			resp.DaemonOutdated = isLegacyDaemon(h) || resp.Storage == nil
-		}
-	}
-	resp.CLIVersion, resp.VersionMismatch, resp.NextSteps = checkVersion(resp.DaemonVersion, resp.DaemonOutdated, resp.NextSteps)
+	resp.CLIVersion, resp.VersionMismatch, resp.NextSteps = checkVersion(resp.DaemonVersion, resp.NextSteps)
 	if c.asJSON {
 		return c.success(resp)
 	}
@@ -913,7 +882,7 @@ func (c *command) doctor() int {
 
 func (c *command) printDoctor(resp protocol.DoctorResponse) {
 	fmt.Fprintf(c.stdout, "Daemon: running (pid=%d)\n", resp.DaemonPID)
-	c.printVersions(resp.DaemonVersion, resp.CLIVersion, resp.VersionMismatch, resp.DaemonOutdated)
+	c.printVersions(resp.DaemonVersion, resp.CLIVersion, resp.VersionMismatch)
 	fmt.Fprintf(c.stdout, "DataDir: %s\nSocket: %s\n", resp.DataDir, resp.SocketPath)
 	if s := resp.Storage; s != nil {
 		fmt.Fprintf(c.stdout, "Storage: dormant tasks=%d, reclaimable logs=%s (dispatches=%d)\n",
@@ -1082,8 +1051,8 @@ func (c *command) guide() int {
 	return c.output(map[string]string{"topic": topic, "guide": txt}, "%s", txt)
 }
 
-func (c *command) daemon(paths config.Paths) int {
-	args, ctx := c.args, context.Background()
+func (c *command) daemon(ctx context.Context, paths config.Paths) int {
+	args := c.args
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		io.WriteString(c.stdout, "Usage: forkeep daemon <serve|status|stop|restart> [--force] [--json]\n")
 		return 0
@@ -1107,21 +1076,48 @@ func (c *command) daemon(paths config.Paths) int {
 		}
 		return 0
 	case "status":
-		h, err := c.client.Health(ctx)
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+		defer stop()
+		probeCtx, cancel := context.WithTimeout(ctx, daemonStatusProbeTimeout)
+		h, err := c.client.Health(probeCtx)
+		cancel()
 		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return c.fail(&protocol.ErrorBody{Code: "canceled", Message: "Daemon status check canceled."})
+			}
 			cliVersion := version.Current()
-			return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
-				"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
+			kind := daemon.ClassifyProbeError(err)
+			if kind == daemon.ProbeNotRunning {
+				return c.output(map[string]any{"running": false, "socket": paths.SocketPath, "cli_version": cliVersion},
+					"forkeepd: stopped (socket %s) cli_version=%s\n", paths.SocketPath, cliVersion)
+			}
+			code := "daemon_unreachable"
+			nextSteps := []string{
+				"Inspect " + paths.DaemonLog + " and verify permissions or health of " + paths.SocketPath + ".",
+			}
+			if kind == daemon.ProbeAccessDenied {
+				code = "sandbox_access_denied"
+				nextSteps = []string{
+					"Re-run with host Unix socket access or check permissions on " + paths.SocketPath + ".",
+				}
+			}
+			return c.fail(&protocol.ErrorBody{
+				Code:    code,
+				Message: fmt.Sprintf("forkeepd: unreachable (%s, socket %s): %v", kind, paths.SocketPath, err),
+				Data: map[string]any{
+					"status":      "unreachable",
+					"reason":      string(kind),
+					"socket":      paths.SocketPath,
+					"cli_version": cliVersion,
+				},
+				NextSteps: nextSteps,
+			})
 		}
-		outdated := isLegacyDaemon(h)
-		cliVersion, mismatch, steps := checkVersion(h.Version, outdated, nil)
+		cliVersion, mismatch, steps := checkVersion(h.Version, nil)
 		if c.asJSON {
 			result := map[string]any{
 				"running": true, "health": h, "socket": paths.SocketPath,
 				"daemon_version": h.Version, "cli_version": cliVersion, "version_mismatch": mismatch,
-			}
-			if outdated {
-				result["daemon_outdated"] = true
 			}
 			if len(steps) > 0 {
 				result["next_steps"] = steps
@@ -1129,7 +1125,7 @@ func (c *command) daemon(paths config.Paths) int {
 			return c.success(result)
 		}
 		fmt.Fprintf(c.stdout, "forkeepd: running (pid=%d, uptime=%ds, active=%d)\n", h.PID, h.UptimeSec, h.Active)
-		c.printVersions(h.Version, cliVersion, mismatch, outdated)
+		c.printVersions(h.Version, cliVersion, mismatch)
 		c.printNextSteps(steps)
 		return 0
 	case "stop":
@@ -1177,28 +1173,20 @@ func (c *command) stopDaemon(ctx context.Context, paths config.Paths, force bool
 		}
 	}
 	if !c.waitDaemonStopped(ctx, paths, time.Until(deadline)) {
-		return false, daemonStopTimeoutErr(paths)
+		return false, &protocol.ErrorBody{
+			Code:      "daemon_stop_timeout",
+			Message:   fmt.Sprintf("Timed out waiting for forkeepd to exit after %s.", daemonStopWaitTimeout),
+			NextSteps: []string{"Inspect " + paths.DaemonLog + " or run `forkeep daemon status`."},
+		}
 	}
 	return true, nil
 }
 
 const daemonStopWaitTimeout = 26 * time.Second
 
-func daemonStopTimeoutErr(paths config.Paths) *protocol.ErrorBody {
-	return &protocol.ErrorBody{
-		Code:    "daemon_stop_timeout",
-		Message: fmt.Sprintf("Timed out waiting for forkeepd to exit after %s.", daemonStopWaitTimeout),
-		NextSteps: []string{
-			"Inspect " + paths.DaemonLog + " or run `forkeep daemon status`.",
-		},
-	}
-}
+var daemonStatusProbeTimeout = 2 * time.Second
 
 func (c *command) waitDaemonStopped(ctx context.Context, paths config.Paths, timeout time.Duration) bool {
-	runLockPath := paths.RunLockPath
-	if runLockPath == "" {
-		runLockPath = filepath.Join(paths.DataDir, "daemon.run.lock")
-	}
 	deadline := time.Now().Add(timeout)
 	probeStopped := func() bool {
 		rem := time.Until(deadline)
@@ -1210,7 +1198,7 @@ func (c *command) waitDaemonStopped(ctx context.Context, paths config.Paths, tim
 		pctx, cancel := context.WithTimeout(ctx, rem)
 		defer cancel()
 		_, err := c.client.Health(pctx)
-		return err != nil && runLockFree(runLockPath)
+		return err != nil && runLockFree(paths.RunLockPath)
 	}
 	for time.Now().Before(deadline) {
 		if probeStopped() {
@@ -1223,7 +1211,7 @@ func (c *command) waitDaemonStopped(ctx context.Context, paths config.Paths, tim
 
 func runLockFree(path string) bool {
 	if path == "" {
-		return true
+		return false
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -1244,12 +1232,7 @@ func (c *command) installSkill() int {
 	if err := c.parseNoPositional(); err != nil {
 		return c.parseError(err)
 	}
-	targetFlagSet := false
-	c.Visit(func(f *flag.Flag) {
-		if f.Name == "target" {
-			targetFlagSet = true
-		}
-	})
+	targetFlagSet := c.flagSet("target")
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return c.fail(err)
@@ -1325,12 +1308,11 @@ func (c *command) output(result any, format string, args ...any) int {
 }
 
 func (c *command) success(result any) int {
-	var rawBuf bytes.Buffer
-	rawEnc := json.NewEncoder(&rawBuf)
-	rawEnc.SetEscapeHTML(false)
-	_ = rawEnc.Encode(result)
 	c.encoder.SetIndent("", "  ")
-	_ = c.encoder.Encode(protocol.Envelope{OK: true, Result: bytes.TrimSpace(rawBuf.Bytes())})
+	_ = c.encoder.Encode(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 	return 0
 }
 
