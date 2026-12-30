@@ -293,7 +293,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				case protocol.SandboxWorkspaceWrite:
 					parts = append(parts, fmt.Sprintf("Check workspace scope and `writable_dirs` in `%s`.", cmp.Or(e.paths.ConfigPath, "~/.forkeep/config.json")))
 					if tk.Placement == protocol.PlacementNewWorktree {
-						parts = append(parts, "In `--worktree new`, linked `.git` metadata points to the source repo and may be blocked by sandboxes; run Git prep via `--setup-cmd` or on the host and avoid `git`/`.git` access inside the worker.")
+						parts = append(parts, "In `--worktree new`, linked `.git` metadata points to the source repo and may be blocked by sandboxes; run Git prep on the host (or via `--setup-cmd` on a new spawn) and avoid `git`/`.git` access inside the worker.")
 					}
 				}
 				if canResume {

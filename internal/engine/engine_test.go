@@ -608,6 +608,8 @@ func TestWaitFailureHints(t *testing.T) {
 			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git", "resume_command"}, []string{"--mode edit", "--promote-edit"}},
 		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
 			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
+		{"edit_pinned_ro_bound", "s5", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit", "resume_command"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
 	} {
 		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: tc.mode, Placement: tc.placement,
 			RepoRoot: repo, WorktreePath: repo, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
