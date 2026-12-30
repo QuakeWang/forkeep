@@ -1490,9 +1490,9 @@ printf '{"event":"result","result":{"conversation_id":"c-edit","status":"SUCCESS
 			fakeDriver: fakeDriver{id: "agy_partial"},
 			script: `cat >/dev/null
 echo "dirty" > "$1/partial.go"
-printf '{"event":"init","conversation_id":"c-partial"}\n'
+printf '%s\n' '{"event":"init","conversation_id":"c-partial"}'
 printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%s/partial.go"}}}}\n' "$1"
-printf '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCCESS","response":"Done\nOUTCOME: done"}}\n'`,
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCCESS","response":"Done\nOUTCOME: done"}}'`,
 		},
 	)
 
@@ -1553,7 +1553,41 @@ printf '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCC
 		tokenUsage(40, 10, 5, 2),
 	)
 
-	// 2. Structured file changes separate worker edits from pre-existing dirty files and clear recovered errors.
+	// 2. Legacy pre-upgrade dormant agy dispatch (Usage without UsageTotal) must fail closed on first
+	// followup (Usage=nil, UsageTotal=snapshot) and resume exact delta accounting on subsequent turns.
+	legacyTask := protocol.Task{
+		ID: "task_agy_legacy", RepoRoot: repo, WorktreePath: repo, Mode: protocol.ModeReadonly,
+		Placement: protocol.PlacementCurrent, Status: protocol.TaskRunning, ActiveDispatchID: "disp_agy_legacy_1",
+		SessionAgentID: "agy", ProviderSessionID: "s-agy-legacy",
+	}
+	legacyDisp := protocol.Dispatch{
+		ID: "disp_agy_legacy_1", TaskID: legacyTask.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
+		AgentID: "agy", ProviderSessionID: "s-agy-legacy", ExecStatus: protocol.ExecRunning,
+	}
+	if err := eng.store.CreateTaskAndDispatch(ctx, legacyTask, legacyDisp, false); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := eng.store.SettleDispatch(ctx, legacyDisp.ID, protocol.ExecCompleted, &protocol.WorkerReport{
+		Outcome: protocol.OutcomeDone, Summary: "pre-upgrade", Usage: tokenUsage(100, 40, 10, 0),
+	}, nil, "", "", "", 0); err != nil || !ok {
+		t.Fatalf("settle legacy dispatch: ok=%v err=%v", ok, err)
+	}
+	runAgyTurn(
+		protocol.DispatchFollowup, legacyTask.ID,
+		`{"event":"result","result":{"conversation_id":"s-agy-legacy","status":"SUCCESS","response":"Turn 2\nOUTCOME: done","usage":{"input_tokens":180,"cache_read_tokens":80,"output_tokens":30,"thinking_tokens":12}}}`,
+		protocol.ExecCompleted,
+		nil,
+		tokenUsage(260, 80, 30, 12),
+	)
+	runAgyTurn(
+		protocol.DispatchFollowup, legacyTask.ID,
+		`{"event":"result","result":{"conversation_id":"s-agy-legacy","status":"SUCCESS","response":"Turn 3\nOUTCOME: done","usage":{"input_tokens":230,"cache_read_tokens":110,"output_tokens":45,"thinking_tokens":18}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(80, 30, 15, 6),
+		tokenUsage(340, 110, 45, 18),
+	)
+
+	// 3. Structured file changes separate worker edits from pre-existing dirty files and clear recovered errors.
 	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1562,7 +1596,8 @@ printf '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCC
 		t.Fatalf("agy_edit spawn: %v", err)
 	}
 	wEdit, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spEdit.DispatchID}, BudgetSec: 5})
-	if err != nil || !wEdit.AllSettled || wEdit.Dispatches[0].Report == nil {
+	if err != nil || !wEdit.AllSettled || wEdit.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		wEdit.Dispatches[0].WorkOutcome != protocol.OutcomeDone || wEdit.Dispatches[0].Report == nil {
 		t.Fatalf("agy_edit wait: %+v err=%v", wEdit, err)
 	}
 	rEdit := wEdit.Dispatches[0].Report
@@ -1573,13 +1608,14 @@ printf '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCC
 		t.Fatalf("agy_edit report: %+v", rEdit)
 	}
 
-	// 3. Unrecovered edit_file error with dirty workspace degrades edit_evidence to partial.
+	// 4. Unrecovered edit_file error with dirty workspace degrades edit_evidence to partial.
 	spPart, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy_partial", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
 	if err != nil {
 		t.Fatalf("agy_partial spawn: %v", err)
 	}
 	wPart, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spPart.DispatchID}, BudgetSec: 5})
-	if err != nil || !wPart.AllSettled || wPart.Dispatches[0].Report == nil {
+	if err != nil || !wPart.AllSettled || wPart.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		wPart.Dispatches[0].WorkOutcome != protocol.OutcomeDone || wPart.Dispatches[0].Report == nil {
 		t.Fatalf("agy_partial wait: %+v err=%v", wPart, err)
 	}
 	if rPart := wPart.Dispatches[0].Report; len(rPart.ToolEditedFiles) != 0 || rPart.EditEvidence != protocol.EditEvidencePartial {

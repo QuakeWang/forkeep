@@ -118,9 +118,12 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		stepType, _ := su["step_type"].(string)
 		state, _ := su["state"].(string)
 		name, _ := su["tool_name"].(string)
+		name = strings.TrimSpace(name)
 		toolInfo, _ := su["tool_info"].(map[string]any)
 		if name == "" && toolInfo != nil {
-			name, _ = toolInfo["name"].(string)
+			if rawName, _ := toolInfo["name"].(string); strings.TrimSpace(rawName) != "" {
+				name = strings.TrimSpace(rawName)
+			}
 		}
 		switch stepType {
 		case "", "user_input", "agent_response", "system_message":
@@ -313,7 +316,7 @@ func extractAgyToolPath(toolInfo map[string]any) string {
 	if params == nil {
 		return ""
 	}
-	for _, key := range []string{"Path", "path", "TargetFile", "FilePath", "filePath", "file_path", "NotebookPath"} {
+	for _, key := range []string{"Path", "path", "TargetFile", "target_file", "FilePath", "filePath", "file_path", "NotebookPath", "notebook_path"} {
 		if p, _ := params[key].(string); strings.TrimSpace(p) != "" {
 			return strings.TrimSpace(p)
 		}

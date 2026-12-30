@@ -469,6 +469,39 @@ func TestPreviousSessionUsage(t *testing.T) {
 	if _, err := s.PreviousSessionUsage(ctx, "after-reset"); err == nil {
 		t.Fatal("expected error for invalid baseline JSON")
 	}
+
+	// Legacy prior dispatch with Usage but no UsageTotal must fail closed with ErrMissingUsageBaseline
+	// (including across an intervening dispatch without usage), until a later dispatch writes UsageTotal.
+	legacyTask := protocol.Task{ID: "task_legacy", Status: protocol.TaskRunning, ActiveDispatchID: "legacy_1"}
+	legacyFirst := protocol.Dispatch{ID: "legacy_1", TaskID: legacyTask.ID, SeqNo: 1, Kind: protocol.DispatchInitial, AgentID: "agy", ProviderSessionID: "s-legacy", ExecStatus: protocol.ExecRunning}
+	if err := s.CreateTaskAndDispatch(ctx, legacyTask, legacyFirst, false); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.SettleDispatch(ctx, legacyFirst.ID, protocol.ExecCompleted, &protocol.WorkerReport{Usage: total}, nil, "", "", "", 0); err != nil || !ok {
+		t.Fatalf("settle legacy_1: %v, %v", ok, err)
+	}
+	for _, step := range []struct {
+		id      string
+		report  *protocol.WorkerReport
+		want    *protocol.TokenUsage
+		wantErr error
+	}{
+		{"legacy_2_no_usage", &protocol.WorkerReport{Summary: "interrupted"}, nil, ErrMissingUsageBaseline},
+		{"legacy_3_reseed", &protocol.WorkerReport{UsageTotal: latest}, nil, ErrMissingUsageBaseline},
+		{"legacy_4_after_reseed", nil, latest, nil},
+	} {
+		d := protocol.Dispatch{ID: step.id, TaskID: legacyTask.ID, Kind: protocol.DispatchFollowup, AgentID: "agy", ProviderSessionID: "s-legacy", ExecStatus: protocol.ExecRunning}
+		if err := s.StartFollowupOrRetryDispatch(ctx, legacyTask.ID, d, false, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := s.SettleDispatch(ctx, d.ID, protocol.ExecCompleted, step.report, nil, "", "", "", 0); err != nil || !ok {
+			t.Fatalf("settle %s: %v, %v", d.ID, ok, err)
+		}
+		got, err := s.PreviousSessionUsage(ctx, d.ID)
+		if !errors.Is(err, step.wantErr) || !reflect.DeepEqual(got, step.want) {
+			t.Fatalf("%s: got (%+v, %v), want (%+v, %v)", step.id, got, err, step.want, step.wantErr)
+		}
+	}
 }
 
 func TestListTasksWithLatestDispatchLimit(t *testing.T) {

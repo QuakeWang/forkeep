@@ -1297,7 +1297,9 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 			prev, perr := e.store.PreviousSessionUsage(usageCtx, disp.ID)
 			usageCancel()
 			if perr != nil {
-				fmt.Fprintf(os.Stderr, "previous session usage %s: %v\n", disp.ID, perr)
+				if !errors.Is(perr, store.ErrMissingUsageBaseline) {
+					fmt.Fprintf(os.Stderr, "previous session usage %s: %v\n", disp.ID, perr)
+				}
 				tot := *res.Usage
 				usage, usageTotal = nil, &tot
 			} else {

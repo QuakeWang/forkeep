@@ -160,7 +160,7 @@ func codexStub(script string) stubDriver {
 }
 
 func agyStub(script string) stubDriver {
-	return stubDriver{id: "agy", script: script, parse: driver.AgyDriver{}.ParseLine}
+	return stubDriver{id: "agy", script: script, cumulative: true, parse: driver.AgyDriver{}.ParseLine}
 }
 
 func TestRunUsageAggregation(t *testing.T) {

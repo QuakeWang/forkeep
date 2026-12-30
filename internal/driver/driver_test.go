@@ -718,7 +718,7 @@ func TestAgyToolSteps(t *testing.T) {
 		},
 		{
 			name:       "write_done_name_fallback_and_targetfile",
-			fields:     `"step_type":"tool","step_index":3,"state":"DONE","tool_info":{"name":"write_to_file","parameters":{"TargetFile":"pkg/new.go"}}`,
+			fields:     `"step_type":"tool","step_index":3,"state":"DONE","tool_name":"  ","tool_info":{"name":"write_to_file","parameters":{"target_file":"pkg/new.go"}}`,
 			wantPhase:  protocol.ToolPhaseCompleted,
 			wantToolID: "step:3",
 			wantEdited: []string{"pkg/new.go"},
