@@ -1405,3 +1405,19 @@ exit 0
 		t.Fatal("oversized normalized error event must not be written to events.ndjson")
 	}
 }
+
+func TestBuildWorkerPromptContract(t *testing.T) {
+	got := BuildWorkerPrompt("task_1", "disp_1", 0, 2, "", "Check auth flow", false)
+	for _, want := range []string{
+		"[Forkeep Worker Context]",
+		"Task ID: task_1 | Dispatch ID: disp_1 | Nesting Depth: 0/2",
+		"Do NOT spawn sub-workers via forkeep",
+		"background/async subagents",
+		"OUTCOME: done | findings_reported | blocked",
+		"=== TASK BRIEF ===\nCheck auth flow\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("BuildWorkerPrompt missing %q in:\n%s", want, got)
+		}
+	}
+}

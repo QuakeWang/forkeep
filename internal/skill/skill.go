@@ -48,6 +48,7 @@ const CoreGuide = `# Forkeep coordinator guide
    With the default idle_timeout_sec of 300 and no --idle-timeout, persistent effort warns at 300s (stall_warning) and times out at 900s. An explicit 0 disables idle checks.
    Use readonly for review, current for in-place editing (add --allow-shared-edit only when intentionally partitioning disjoint modules/files across parallel workers), new for isolated parallel editors (add --setup-cmd if needed).
    --worktree new branches from HEAD; pass --base-ref <branch> (e.g. main) for independent work off the current branch.
+   For strict sandboxes, inline needed diffs/paths in readonly briefs; in --worktree new, run host-side Git prep (e.g. git merge --no-commit) via --setup-cmd and keep commits/tests in the coordinator if the sandbox blocks .git.
    Named tasks (--name) work across wait/send/retry/diff/close; filter per repo with forkeep ps --cwd . --open --json (compact by default; pass --verbose for embedded reports, or wait <name> --json for one task's latest report).
    Start independent parallel workers (up to ~4) in one batch before waiting.
 2. Wait accepts dispatch IDs, task IDs, or partner names; add --any to act on the first settled worker (default budget 180s).

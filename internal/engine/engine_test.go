@@ -590,23 +590,26 @@ func TestWaitFailureHints(t *testing.T) {
 	for _, tc := range []struct {
 		id, session, base string
 		mode              protocol.TaskMode
+		placement         protocol.Placement
 		sandbox           protocol.SandboxPolicy
 		want, forbid      []string
 	}{
-		{"ro_git", "s1", "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"denied actions", "--promote-edit", "agy -r s1"}, []string{"writable_dirs"}},
-		{"ro_unbound", "", "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--mode edit"}, []string{"--promote-edit", "writable_dirs", "resume_command"}},
-		{"ro_nogit", "s2", "", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--allow-in-place-no-git", "resume_command"}, []string{"--promote-edit", "writable_dirs"}},
-		{"ro_unborn", "", workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--mode edit --worktree current"}, []string{"--promote-edit", "--allow-in-place-no-git", "writable_dirs"}},
-		{"edit_ww", "s3", "abc123", protocol.ModeEdit, protocol.SandboxWorkspaceWrite,
-			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--mode edit", "--promote-edit"}},
-		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.SandboxReadonly,
-			[]string{"--mode edit"}, []string{"--promote-edit", "writable_dirs"}},
+		{"ro_git", "s1", "abc123", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"denied actions", "For readonly review", "forkeep send --task task_ro_git --body-file", "--promote-edit", "agy -r s1"}, []string{"writable_dirs"}},
+		{"ro_unbound", "", "abc123", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs", "resume_command"}},
+		{"ro_nogit", "s2", "", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"For readonly review", "--allow-in-place-no-git", "resume_command"}, []string{"--promote-edit", "writable_dirs"}},
+		{"ro_unborn", "", workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit --worktree current"}, []string{"For readonly review", "--promote-edit", "--allow-in-place-no-git", "writable_dirs"}},
+		{"edit_ww", "s3", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--mode edit", "--promote-edit", "--setup-cmd"}},
+		{"edit_ww_new_wt", "s4", "abc123", protocol.ModeEdit, protocol.PlacementNewWorktree, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git", "resume_command"}, []string{"--mode edit", "--promote-edit"}},
+		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
 	} {
-		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: tc.mode,
+		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: tc.mode, Placement: tc.placement,
 			RepoRoot: repo, WorktreePath: repo, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
 		disp := protocol.Dispatch{ID: "disp_" + tc.id, TaskID: task.ID, AgentID: "agy", SeqNo: 1,
 			SandboxPolicy: tc.sandbox, ProviderSessionID: tc.session, ExecStatus: protocol.ExecCrashed, ErrorMessage: "agy headless permission denied: run_command"}

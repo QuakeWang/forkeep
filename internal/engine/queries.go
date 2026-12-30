@@ -277,6 +277,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				parts = append(parts, fmt.Sprintf("Inspect the denied actions with `forkeep logs %s --json`.", it.DispatchID))
 				switch sandbox {
 				case protocol.SandboxReadonly:
+					if canResume && tk.Mode == protocol.ModeReadonly {
+						parts = append(parts, fmt.Sprintf("For readonly review, inline needed command output or diffs with `forkeep send --task %s --body-file <file> --json`.", ref))
+					}
 					switch {
 					case tk.Mode == protocol.ModeReadonly && canResume && tk.BaseCommit != "":
 						parts = append(parts, fmt.Sprintf("Run `forkeep send --task %s --promote-edit --body-file <file> --json` if edits or shell commands are needed.", ref))
@@ -289,6 +292,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 					}
 				case protocol.SandboxWorkspaceWrite:
 					parts = append(parts, fmt.Sprintf("Check workspace scope and `writable_dirs` in `%s`.", cmp.Or(e.paths.ConfigPath, "~/.forkeep/config.json")))
+					if tk.Placement == protocol.PlacementNewWorktree {
+						parts = append(parts, "In `--worktree new`, linked `.git` metadata points to the source repo and may be blocked by sandboxes; run Git prep via `--setup-cmd` or on the host and avoid `git`/`.git` access inside the worker.")
+					}
 				}
 				if canResume {
 					parts = append(parts, fmt.Sprintf("To take over interactively, run `%s` from `resume_command`.", it.ResumeCommand))
