@@ -68,7 +68,7 @@ Track promoted capabilities explicitly so gaps remain visible across providers (
 | `TokenUsage` | Supported | Supported | Gap | Supported |
 | `WritableDirs` (`workspace_write`) | Supported | Supported | Gap | Supported |
 | `DisableMCP` | Supported | Unsupported | Gap | Unsupported |
-| `StructuredFileChanges` | Supported | Gap | Gap | Gap |
+| `StructuredFileChanges` | Supported | Supported | Gap | Gap |
 | `LiveModelDiscovery` | Supported | Supported | Gap | Supported |
 | `ServiceTier` (fresh sessions) | Supported | Unsupported | Unsupported | Unsupported |
 | `FailureClassification` (structured) | Partial | Partial | Partial | Partial |

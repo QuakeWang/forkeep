@@ -23,7 +23,11 @@ const agyDisableAutoUpdateEnv = "AGY_CLI_DISABLE_AUTO_UPDATE=true"
 func (AgyDriver) ID() string           { return "agy" }
 func (d AgyDriver) BinaryName() string { return cmp.Or(d.Binary, d.ID()) }
 func (AgyDriver) Capabilities() Capabilities {
-	return Capabilities{WritableDirs: true}
+	return Capabilities{
+		WritableDirs:          true,
+		CumulativeUsage:       true,
+		StructuredFileChanges: true,
+	}
 }
 
 func (d AgyDriver) ProbeHealth(ctx context.Context) protocol.HealthReport {
@@ -114,20 +118,39 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		stepType, _ := su["step_type"].(string)
 		state, _ := su["state"].(string)
 		name, _ := su["tool_name"].(string)
+		toolInfo, _ := su["tool_info"].(map[string]any)
+		if name == "" && toolInfo != nil {
+			name, _ = toolInfo["name"].(string)
+		}
 		switch stepType {
 		case "", "user_input", "agent_response", "system_message":
 			return events
-		case "tool":
-			ev := protocol.NormalizedEvent{Kind: protocol.EventToolCall}
+		case "tool", "subagent":
+			ev := protocol.NormalizedEvent{
+				Kind:         protocol.EventToolCall,
+				MessageScope: protocol.MessageScopeRoot,
+			}
 			if idx, ok := su["step_index"].(float64); ok && idx >= 0 && float64(int64(idx)) == idx {
 				ev.ToolID = fmt.Sprintf("step:%d", int64(idx))
 			}
-			switch strings.ToUpper(state) {
+			upperState := strings.ToUpper(state)
+			switch upperState {
 			case "ACTIVE":
 				ev.ToolPhase = protocol.ToolPhaseStarted
-				ev.Text = cmp.Or(name, "tool")
+				ev.Text = cmp.Or(name, stepType)
 			case "DONE", "ERROR", "FAILED", "CANCELLED", "CANCELED", "SKIPPED":
-				if ev.ToolID == "" {
+				if stepType == "tool" && isAgyFileChangeTool(name) {
+					path := extractAgyToolPath(toolInfo)
+					switch {
+					case upperState == "DONE" && path != "":
+						ev.EditedPaths = []string{path}
+					case upperState != "DONE" && path != "":
+						ev.FailedEditedPaths = []string{path}
+					default:
+						ev.FileChangeFailed = true
+					}
+				}
+				if ev.ToolID == "" && len(ev.EditedPaths) == 0 && len(ev.FailedEditedPaths) == 0 && !ev.FileChangeFailed {
 					return events
 				}
 				ev.ToolPhase = protocol.ToolPhaseCompleted
@@ -261,14 +284,41 @@ func parseAgyUsage(v any) *protocol.TokenUsage {
 	}
 	cached := tokens("cache_read_tokens")
 	u := &protocol.TokenUsage{
-		InputTokens:       tokens("input_tokens") + cached,
-		CachedInputTokens: cached,
-		OutputTokens:      tokens("output_tokens"),
+		InputTokens:           tokens("input_tokens") + cached,
+		CachedInputTokens:     cached,
+		OutputTokens:          tokens("output_tokens"),
+		ReasoningOutputTokens: tokens("thinking_tokens"),
 	}
 	if u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 {
 		return nil
 	}
 	return u
+}
+
+func isAgyFileChangeTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "edit_file", "write_file", "write_to_file", "replace_file_content",
+		"multi_replace_file_content", "sed_file", "notebook_edit":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractAgyToolPath(toolInfo map[string]any) string {
+	if toolInfo == nil {
+		return ""
+	}
+	params, _ := toolInfo["parameters"].(map[string]any)
+	if params == nil {
+		return ""
+	}
+	for _, key := range []string{"Path", "path", "TargetFile", "FilePath", "filePath", "file_path", "NotebookPath"} {
+		if p, _ := params[key].(string); strings.TrimSpace(p) != "" {
+			return strings.TrimSpace(p)
+		}
+	}
+	return ""
 }
 
 func extractAgyErrorText(root any) string {

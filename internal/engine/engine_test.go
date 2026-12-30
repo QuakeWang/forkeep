@@ -1455,6 +1455,138 @@ func TestCumulativeUsageSurvivesSlowWorkspaceScan(t *testing.T) {
 	}
 }
 
+type agyScriptDriver struct {
+	fakeDriver
+	script string
+}
+
+func (agyScriptDriver) Capabilities() driver.Capabilities { return driver.AgyDriver{}.Capabilities() }
+func (agyScriptDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.AgyDriver{}.ParseLine(line)
+}
+func (d agyScriptDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "/bin/sh", Args: []string{"-c", d.script, "sh", spec.WorkDir, spec.ResumeSessionID}, Stdin: spec.Prompt}, nil
+}
+
+func TestAgyCumulativeUsageAndFileChanges(t *testing.T) {
+	ctx := context.Background()
+	outsideDir := t.TempDir()
+	// Echo NDJSON lines from the brief through the real AgyDriver parser and capabilities.
+	eng, repo, brief := setupEngineTest(t,
+		agyScriptDriver{fakeDriver: fakeDriver{id: "agy"}, script: `grep '^{' || true`},
+		agyScriptDriver{
+			fakeDriver: fakeDriver{id: "agy_edit"},
+			script: fmt.Sprintf(`cat >/dev/null
+mkdir -p "$1/pkg" && echo "ok" > "$1/pkg/a.go" && echo "new" > "$1/pkg/b.go"
+printf '{"event":"init","conversation_id":"c-edit"}\n'
+printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"%%s/pkg/b.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":%q}}}}\n'
+printf '{"event":"result","result":{"conversation_id":"c-edit","status":"SUCCESS","response":"Done\\nOUTCOME: done","usage":{"input_tokens":50,"cache_read_tokens":20,"output_tokens":10,"thinking_tokens":6}}}\n'
+`, filepath.Join(outsideDir, "outside.go")),
+		},
+		agyScriptDriver{
+			fakeDriver: fakeDriver{id: "agy_partial"},
+			script: `cat >/dev/null
+echo "dirty" > "$1/partial.go"
+printf '{"event":"init","conversation_id":"c-partial"}\n'
+printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%s/partial.go"}}}}\n' "$1"
+printf '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCCESS","response":"Done\nOUTCOME: done"}}\n'`,
+		},
+	)
+
+	// 1. Cumulative usage across crashed seq 1 (denied_actions) -> followup seq 2 -> retry seq 3.
+	runAgyTurn := func(kind protocol.DispatchKind, taskID, payload string, wantExec protocol.ExecStatus, wantDelta, wantTotal *protocol.TokenUsage) string {
+		t.Helper()
+		if err := os.WriteFile(brief, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var (
+			sp  protocol.SpawnResponse
+			err error
+		)
+		switch kind {
+		case protocol.DispatchInitial:
+			sp, err = eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy", Cwd: repo, SpecFile: brief, Mode: protocol.ModeReadonly})
+			taskID = sp.TaskID
+		case protocol.DispatchFollowup:
+			sp, err = eng.Send(ctx, protocol.SendRequest{TaskID: taskID, BodyFile: brief})
+		case protocol.DispatchRetry:
+			sp, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: taskID, SpecFile: brief})
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != wantExec || w.Dispatches[0].Report == nil {
+			t.Fatalf("%s wait: %+v err=%v", kind, w, err)
+		}
+		r := w.Dispatches[0].Report
+		if !reflect.DeepEqual(r.Usage, wantDelta) || !reflect.DeepEqual(r.UsageTotal, wantTotal) {
+			t.Fatalf("%s usage=%+v total=%+v, want usage=%+v total=%+v", kind, r.Usage, r.UsageTotal, wantDelta, wantTotal)
+		}
+		return taskID
+	}
+
+	taskID := runAgyTurn(
+		protocol.DispatchInitial, "",
+		`{"event":"init","conversation_id":"s-agy-1"}`+"\n"+
+			`{"event":"result","result":{"conversation_id":"s-agy-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}],"usage":{"input_tokens":100,"cache_read_tokens":20,"output_tokens":10,"thinking_tokens":4}}}`,
+		protocol.ExecCrashed,
+		tokenUsage(120, 20, 10, 4),
+		tokenUsage(120, 20, 10, 4),
+	)
+	runAgyTurn(
+		protocol.DispatchFollowup, taskID,
+		`{"event":"result","result":{"conversation_id":"s-agy-1","status":"SUCCESS","response":"Fixed\nOUTCOME: done","usage":{"input_tokens":250,"cache_read_tokens":120,"output_tokens":40,"thinking_tokens":19}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(250, 100, 30, 15),
+		tokenUsage(370, 120, 40, 19),
+	)
+	runAgyTurn(
+		protocol.DispatchRetry, taskID,
+		`{"event":"init","conversation_id":"s-agy-2"}`+"\n"+
+			`{"event":"result","result":{"conversation_id":"s-agy-2","status":"SUCCESS","response":"Fresh\nOUTCOME: done","usage":{"input_tokens":30,"cache_read_tokens":10,"output_tokens":5,"thinking_tokens":2}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(40, 10, 5, 2),
+		tokenUsage(40, 10, 5, 2),
+	)
+
+	// 2. Structured file changes separate worker edits from pre-existing dirty files and clear recovered errors.
+	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spEdit, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy_edit", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatalf("agy_edit spawn: %v", err)
+	}
+	wEdit, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spEdit.DispatchID}, BudgetSec: 5})
+	if err != nil || !wEdit.AllSettled || wEdit.Dispatches[0].Report == nil {
+		t.Fatalf("agy_edit wait: %+v err=%v", wEdit, err)
+	}
+	rEdit := wEdit.Dispatches[0].Report
+	if !slices.Equal(rEdit.ToolEditedFiles, []string{"pkg/a.go", "pkg/b.go"}) ||
+		rEdit.EditEvidence != protocol.EditEvidenceProviderEvents ||
+		!slices.Contains(rEdit.ChangedFiles, "preexisting.txt") ||
+		!reflect.DeepEqual(rEdit.Usage, tokenUsage(70, 20, 10, 6)) {
+		t.Fatalf("agy_edit report: %+v", rEdit)
+	}
+
+	// 3. Unrecovered edit_file error with dirty workspace degrades edit_evidence to partial.
+	spPart, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy_partial", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatalf("agy_partial spawn: %v", err)
+	}
+	wPart, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spPart.DispatchID}, BudgetSec: 5})
+	if err != nil || !wPart.AllSettled || wPart.Dispatches[0].Report == nil {
+		t.Fatalf("agy_partial wait: %+v err=%v", wPart, err)
+	}
+	if rPart := wPart.Dispatches[0].Report; len(rPart.ToolEditedFiles) != 0 || rPart.EditEvidence != protocol.EditEvidencePartial {
+		t.Fatalf("agy_partial report: %+v", rPart)
+	}
+}
+
 func TestResumeCommandGating(t *testing.T) {
 	ctx := context.Background()
 	eng, repo, _ := setupEngineTest(t, fakeDriver{id: "test"})
