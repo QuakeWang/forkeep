@@ -1482,7 +1482,7 @@ printf '{"event":"init","conversation_id":"c-edit"}\n'
 printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
 printf '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
 printf '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"%%s/pkg/b.go"}}}}\n' "$1"
-printf '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":%q}}}}\n'
+printf '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"%%s"}}}}\n' %q
 printf '{"event":"result","result":{"conversation_id":"c-edit","status":"SUCCESS","response":"Done\\nOUTCOME: done","usage":{"input_tokens":50,"cache_read_tokens":20,"output_tokens":10,"thinking_tokens":6}}}\n'
 `, filepath.Join(outsideDir, "outside.go")),
 		},

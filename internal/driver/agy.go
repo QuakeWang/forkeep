@@ -181,7 +181,7 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 				ProviderSessionID: cid,
 			})
 		}
-		// Only the cumulative result counts. Step usage would be added again by the supervisor.
+		// Only the cumulative result counts; step updates carry per-step usage.
 		if u := parseAgyUsage(res["usage"]); u != nil {
 			events = append(events, protocol.NormalizedEvent{Kind: protocol.EventUsage, Usage: u})
 		}
@@ -279,6 +279,9 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 	return models, nil
 }
 
+// parseAgyUsage normalizes agy usage fields. In agy stream-json output,
+// cache_read_tokens is reported separately from input_tokens, whereas
+// output_tokens already includes thinking_tokens.
 func parseAgyUsage(v any) *protocol.TokenUsage {
 	m, _ := v.(map[string]any)
 	tokens := func(key string) int64 {

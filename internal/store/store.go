@@ -275,7 +275,8 @@ func (s *Store) SessionServiceTier(ctx context.Context, taskID, agentID, provide
 }
 
 // PreviousSessionUsage scans back to the latest earlier cumulative usage snapshot for
-// the same task, agent, and provider session, returning nil, nil if none was recorded.
+// the same task, agent, and provider session, returning nil, nil if none was recorded
+// or ErrMissingUsageBaseline if an earlier turn recorded Usage without UsageTotal.
 // Skipping turns interrupted or crashed before reporting lets the next settled
 // turn account for the missing increment exactly once in the session sum.
 func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (*protocol.TokenUsage, error) {
