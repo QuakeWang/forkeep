@@ -215,7 +215,7 @@ func (w WorktreeResult) Rollback(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return deleteWorktreeBranch(ctx, w.RepoRoot, w.BranchName, w.BaseCommit)
+	return deleteWorktreeBranch(ctx, w.RepoRoot, w.BranchName, w.BaseCommit, "")
 }
 
 type SnapshotInfo struct {
@@ -909,11 +909,6 @@ func inspectRemoval(ctx context.Context, root, path, branch string) (RemovalPlan
 	return p, nil
 }
 
-func CanSafeRemoveWorktree(ctx context.Context, root, path, branch, base string) (bool, string) {
-	_, ok, reason := PlanRemoval(ctx, root, path, branch, base, false)
-	return ok, reason
-}
-
 func PlanRemoval(ctx context.Context, root, path, branch, base string, force bool) (RemovalPlan, bool, string) {
 	p, err := inspectRemoval(ctx, root, path, branch)
 	if err != nil {
@@ -934,7 +929,7 @@ func PlanRemoval(ctx context.Context, root, path, branch, base string, force boo
 			}
 		}
 		if p.oid != "" {
-			if reason := unmergedCommitsReason(ctx, root, root, p.oid, base); reason != "" {
+			if _, reason := checkMerged(ctx, root, p.oid, base); reason != "" {
 				return p, false, reason
 			}
 		}
@@ -999,7 +994,7 @@ func ignoredLocalFiles(ctx context.Context, path string) string {
 	}
 	args := []string{"ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"}
 	var out patchPreview
-	if err := execGit(ctx, path, true, false, &out, append(args, candidates...)...); err != nil {
+	if err := execGit(ctx, path, true, false, &out, nil, append(args, candidates...)...); err != nil {
 		return "ignored_files_unverifiable"
 	}
 	if out.buf.Len() > 0 {
@@ -1009,38 +1004,30 @@ func ignoredLocalFiles(ctx context.Context, path string) string {
 	return ""
 }
 
-func unmergedCommitsReason(ctx context.Context, gitDir, repoRoot, headRef, baseCommit string) string {
+func checkMerged(ctx context.Context, repoRoot, headRef, baseCommit string) (string, string) {
 	target, err := resolveCommit(ctx, repoRoot, "HEAD")
 	if err != nil && baseCommit != "" {
-		target, err = resolveCommit(ctx, gitDir, baseCommit)
+		target, err = resolveCommit(ctx, repoRoot, baseCommit)
 	}
 	if err != nil {
-		return "commit_history_unverifiable"
+		return "", "commit_history_unverifiable"
 	}
-	head, err := resolveCommit(ctx, gitDir, headRef)
+	head, err := resolveCommit(ctx, repoRoot, headRef)
 	if err != nil {
-		return "commit_history_unverifiable"
+		return "", "commit_history_unverifiable"
 	}
-	ahead, err := runGitReadOnly(ctx, gitDir, "rev-list", "--count", target+".."+head, "--")
+	ahead, err := runGitReadOnly(ctx, repoRoot, "rev-list", "--count", target+".."+head, "--")
 	if err != nil {
-		return "commit_history_unverifiable"
+		return "", "commit_history_unverifiable"
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(ahead))
 	if err != nil {
-		return "commit_history_unverifiable"
+		return "", "commit_history_unverifiable"
 	}
 	if n > 0 {
-		return fmt.Sprintf("unmerged_commits(%d)", n)
+		return "", fmt.Sprintf("unmerged_commits(%d)", n)
 	}
-	return ""
-}
-
-func RemoveWorktree(ctx context.Context, root, path, branch string, force bool) error {
-	p, err := inspectRemoval(ctx, root, path, branch)
-	if err != nil {
-		return err
-	}
-	return p.Remove(ctx, force)
+	return target, ""
 }
 
 func (p RemovalPlan) Remove(ctx context.Context, force bool) error {
@@ -1049,8 +1036,11 @@ func (p RemovalPlan) Remove(ctx context.Context, force bool) error {
 			return errors.New(reason)
 		}
 	}
+	var target string
 	if !force && p.oid != "" {
-		if reason := unmergedCommitsReason(ctx, p.root, p.root, p.oid, ""); reason != "" {
+		var reason string
+		target, reason = checkMerged(ctx, p.root, p.oid, "")
+		if reason != "" {
 			return errors.New(reason)
 		}
 	}
@@ -1076,7 +1066,7 @@ func (p RemovalPlan) Remove(ctx context.Context, force bool) error {
 			return err
 		}
 	}
-	return deleteWorktreeBranch(ctx, p.root, p.branch, p.oid)
+	return deleteWorktreeBranch(ctx, p.root, p.branch, p.oid, target)
 }
 
 func branchExists(ctx context.Context, repoRoot, branchName string) (bool, error) {
@@ -1088,7 +1078,7 @@ func branchExists(ctx context.Context, repoRoot, branchName string) (bool, error
 	return err == nil, err
 }
 
-func deleteWorktreeBranch(ctx context.Context, root, branch, oid string) error {
+func deleteWorktreeBranch(ctx context.Context, root, branch, oid, target string) error {
 	if branch == "" || oid == "" {
 		return nil
 	}
@@ -1102,7 +1092,15 @@ func deleteWorktreeBranch(ctx context.Context, root, branch, oid string) error {
 			return fmt.Errorf("%w: %s checked out at %s", ErrBranchDeleteFailed, branch, entry.path)
 		}
 	}
-	if _, err := runGit(ctx, root, "update-ref", "--no-deref", "-d", ref, oid); err != nil {
+	if target == "" {
+		_, err = runGit(ctx, root, "update-ref", "--no-deref", "-d", ref, oid)
+	} else {
+		// Lock the merge target and task ref in one transaction. Only the deletion
+		// uses no-deref so verification follows HEAD to its current branch.
+		input := "verify HEAD\x00" + target + "\x00option no-deref\x00delete " + ref + "\x00" + oid + "\x00"
+		err = execGit(ctx, root, false, false, io.Discard, strings.NewReader(input), "update-ref", "--stdin", "-z")
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %s expected %s: %w", ErrBranchDeleteFailed, branch, oid, err)
 	}
 	return nil
@@ -1145,7 +1143,7 @@ func SanitizeGitEnv(env []string) []string {
 
 func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, error) {
 	var out strings.Builder
-	if err := execGit(ctx, dir, true, false, &out, args...); err != nil {
+	if err := execGit(ctx, dir, true, false, &out, nil, args...); err != nil {
 		return "", err
 	}
 	return out.String(), nil
@@ -1153,7 +1151,7 @@ func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, er
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	var out strings.Builder
-	if err := execGit(ctx, dir, false, false, &out, args...); err != nil {
+	if err := execGit(ctx, dir, false, false, &out, nil, args...); err != nil {
 		return "", err
 	}
 	return out.String(), nil
@@ -1171,13 +1169,13 @@ func (p *patchPreview) Write(data []byte) (int, error) {
 
 func readGitPatch(ctx context.Context, dir string, allowExit1 bool, args ...string) (string, error) {
 	var out patchPreview
-	if err := execGit(ctx, dir, true, allowExit1, &out, args...); err != nil {
+	if err := execGit(ctx, dir, true, allowExit1, &out, nil, args...); err != nil {
 		return "", err
 	}
 	return out.buf.String(), nil
 }
 
-func execGit(ctx context.Context, dir string, readOnly, allowExit1 bool, stdout io.Writer, args ...string) error {
+func execGit(ctx context.Context, dir string, readOnly, allowExit1 bool, stdout io.Writer, stdin io.Reader, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
@@ -1189,6 +1187,7 @@ func execGit(ctx context.Context, dir string, readOnly, allowExit1 bool, stdout 
 		cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0")
 	}
 	var stderr bytes.Buffer
+	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

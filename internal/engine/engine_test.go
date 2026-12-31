@@ -2119,7 +2119,11 @@ func TestCloseTaskWorktreeBlocked(t *testing.T) {
 func TestWorktreeGCClosedTaskMissingRepo(t *testing.T) {
 	ctx := context.Background()
 	eng, task := setupWorktreeGC(t, protocol.TaskClosed)
-	if err := workspace.RemoveWorktree(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, false); err != nil {
+	plan, ok, reason := workspace.PlanRemoval(ctx, task.RepoRoot, task.WorktreePath, task.BranchName, task.BaseCommit, false)
+	if !ok {
+		t.Fatal(reason)
+	}
+	if err := plan.Remove(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(task.RepoRoot); err != nil {
@@ -3521,7 +3525,8 @@ func TestGCBranchTipChanged(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", out, err)
 	}
-	gitFixture(t, `if [ "$1" = update-ref ] && [ "$3" = -d ];then "$REAL_GIT" update-ref "$4" HEAD || exit 2;fi`)
+	t.Setenv("TASK_REF", "refs/heads/"+task.BranchName)
+	gitFixture(t, `if [ "$1" = update-ref ] && [ "$2" = --stdin ];then "$REAL_GIT" update-ref "$TASK_REF" HEAD || exit 2;fi`)
 	res, err := e.GC(context.Background(), protocol.GCRequest{})
 	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "partial_cleanup" {
 		t.Fatalf("%+v %v", res, err)
@@ -3585,5 +3590,29 @@ func TestGCReplacementDuringLookup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(task.WorktreePath, "keep")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGCSourceResetDuringRemoval(t *testing.T) {
+	e, task := setupWorktreeGC(t, protocol.TaskDormant)
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git(task.WorktreePath, "commit", "--allow-empty", "-m", "worker")
+	git(task.RepoRoot, "merge", "--ff-only", task.BranchName)
+	tip := git(task.RepoRoot, "rev-parse", "HEAD")
+	t.Setenv("BASE", task.BaseCommit)
+	gitFixture(t, `if [ "$1" = update-ref ] && [ "$2" = --stdin ];then "$REAL_GIT" update-ref HEAD "$BASE" || exit 2;fi`)
+	res, err := e.GC(context.Background(), protocol.GCRequest{})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Action != "partial_cleanup" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if git(task.RepoRoot, "rev-parse", "HEAD") != task.BaseCommit || git(task.RepoRoot, "rev-parse", task.BranchName) != tip {
+		t.Fatal("lost worker tip after source reset")
 	}
 }

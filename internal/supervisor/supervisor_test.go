@@ -1421,3 +1421,37 @@ func TestBuildWorkerPromptContract(t *testing.T) {
 		}
 	}
 }
+
+func TestZombieGroupEvidence(t *testing.T) {
+	root := t.TempDir()
+	write := func(pid, stat string) {
+		t.Helper()
+		dir := filepath.Join(root, pid)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(pid+" (name ) with spaces) "+stat), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("21", "S 1 21")
+	if zombieGroup(root, 42) {
+		t.Fatal("missing group accepted")
+	}
+	write("43", "Z 1 42")
+	if !zombieGroup(root, 42) {
+		t.Fatal("unreaped child blocked cleanup")
+	}
+	write("44", "S 1 42")
+	if zombieGroup(root, 42) {
+		t.Fatal("live child ignored")
+	}
+	write("44", "Z 1 42")
+	if !zombieGroup(root, 42) {
+		t.Fatal("zombie-only group blocked cleanup")
+	}
+	write("45", "invalid")
+	if zombieGroup(root, 42) {
+		t.Fatal("incomplete evidence accepted")
+	}
+}

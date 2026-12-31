@@ -262,7 +262,7 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 		t.Fatalf("expected setup and rollback errors with path, got %v", err)
 	}
 
-	// Hide untracked files in git config: SafeRemoveWorktree & RemoveWorktree(!force) must STILL protect untracked files.
+	// Hide untracked files in git config: Non-discard cleanup must STILL protect untracked files.
 	_ = os.Remove(filepath.Join(res.WorktreePath, ".env.local"))
 	if _, err := runGit(ctx, res.WorktreePath, "config", "status.showUntrackedFiles", "no"); err != nil {
 		t.Fatal(err)
@@ -270,13 +270,9 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 	nested := filepath.Join(res.WorktreePath, "nested", "work.txt")
 	_ = os.MkdirAll(filepath.Dir(nested), 0o755)
 	_ = os.WriteFile(nested, []byte("precious\n"), 0o644)
-	if safe, _ := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit); safe {
-		t.Fatal("CanSafeRemoveWorktree must refuse untracked files even when showUntrackedFiles=no")
+	if _, safe, _ := PlanRemoval(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit, false); safe {
+		t.Fatal("PlanRemoval must refuse untracked files even when showUntrackedFiles=no")
 	}
-	if err := RemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, false); err == nil {
-		t.Fatal("non-force RemoveWorktree must refuse untracked files")
-	}
-
 	// Snapshot + ComputeDelta must detect nested untracked file modifications.
 	snap1 := Snapshot(ctx, res.WorktreePath)
 	_ = os.WriteFile(nested, []byte("precious-v2\n"), 0o644)
@@ -284,11 +280,12 @@ func TestWorktreeSetupRollbackDeltaAndSafeGC(t *testing.T) {
 		t.Fatal("ComputeDelta missed nested untracked file edit")
 	}
 	_ = os.RemoveAll(filepath.Join(res.WorktreePath, "nested"))
-	if safe, reason := CanSafeRemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit); !safe {
+	plan, safe, reason := PlanRemoval(ctx, repo, res.WorktreePath, res.BranchName, res.BaseCommit, false)
+	if !safe {
 		t.Fatalf("expected clean worktree safe to remove, got %s", reason)
 	}
-	if err := RemoveWorktree(ctx, repo, res.WorktreePath, res.BranchName, false); err != nil {
-		t.Fatalf("RemoveWorktree failed: %v", err)
+	if err := plan.Remove(ctx, false); err != nil {
+		t.Fatalf("plan.Remove failed: %v", err)
 	}
 }
 
@@ -377,10 +374,10 @@ func TestSetupRollbackRefusesReplacedWorktree(t *testing.T) {
 func checkRemovalBlocked(t *testing.T, repo, path, branch, reason string) {
 	t.Helper()
 	ctx := context.Background()
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, path, branch, ""); safe || why != reason {
+	if _, safe, why := PlanRemoval(ctx, repo, path, branch, "", false); safe || why != reason {
 		t.Fatalf("check %q: %t, %s, want %s", path, safe, why, reason)
 	}
-	if err := RemoveWorktree(ctx, repo, path, branch, true); err == nil || !strings.Contains(err.Error(), reason) {
+	if _, ok, err := PlanRemoval(ctx, repo, path, branch, "", true); ok || err != reason {
 		t.Fatalf("force removal of %q: %v, want %s", path, err, reason)
 	}
 }
@@ -393,7 +390,7 @@ func TestWorktreeRemovalIdentity(t *testing.T) {
 	if err := os.Symlink(a.WorktreePath, alias); err != nil {
 		t.Fatal(err)
 	}
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, alias, a.BranchName, a.BaseCommit); !safe || why != "clean" {
+	if _, safe, why := PlanRemoval(ctx, repo, alias, a.BranchName, a.BaseCommit, false); !safe || why != "clean" {
 		t.Fatalf("alias: %t, %s", safe, why)
 	}
 	mustGit(t, repo, "worktree", "lock", "--reason", "keep\nthis", a.WorktreePath)
@@ -423,7 +420,7 @@ func TestWorktreeRemovalIdentity(t *testing.T) {
 	if err := os.Symlink(repo, b.WorktreePath); err != nil {
 		t.Fatal(err)
 	}
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, b.WorktreePath, b.BranchName, b.BaseCommit); safe || why != "worktree_lookup_failed" {
+	if _, safe, why := PlanRemoval(ctx, repo, b.WorktreePath, b.BranchName, b.BaseCommit, false); safe || why != "worktree_lookup_failed" {
 		t.Fatalf("ambiguous registration: %t, %s", safe, why)
 	}
 }
@@ -442,17 +439,18 @@ func TestMissingWorktreeDoesNotPrune(t *testing.T) {
 	checkRemovalBlocked(t, repo, wt.WorktreePath, wt.BranchName, "worktree_locked")
 	mustGit(t, repo, "worktree", "unlock", wt.WorktreePath)
 	checkRemovalBlocked(t, repo, wt.WorktreePath, other.BranchName, "branch_mismatch")
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit); !safe || why != "already_missing" {
+	plan, safe, why := PlanRemoval(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit, false)
+	if !safe || why != "already_missing" {
 		t.Fatalf("stale registration: %t, %s", safe, why)
 	}
-	if err := RemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, false); err != nil {
+	if err := plan.Remove(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	invalid := filepath.Join(repo, "main.go", "child")
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, invalid, "", ""); safe || why != "worktree_stat_failed" {
+	if _, safe, why := PlanRemoval(ctx, repo, invalid, "", "", false); safe || why != "worktree_stat_failed" {
 		t.Fatalf("stat failure: %t, %s", safe, why)
 	}
-	if err := RemoveWorktree(ctx, repo, invalid, "", true); !errors.Is(err, syscall.ENOTDIR) {
+	if _, ok, err := PlanRemoval(ctx, repo, invalid, "", "", true); ok || err != "worktree_stat_failed" {
 		t.Fatalf("expected stat error, got %v", err)
 	}
 	out := mustGit(t, repo, "worktree", "list", "--porcelain", "-z")
@@ -460,7 +458,7 @@ func TestMissingWorktreeDoesNotPrune(t *testing.T) {
 		t.Fatalf("unexpected cleanup: %q", out)
 	}
 	mustGit(t, repo, "init", other.WorktreePath)
-	if err := RemoveWorktree(ctx, repo, other.WorktreePath, "", true); err == nil {
+	if plan, ok, _ := PlanRemoval(ctx, repo, other.WorktreePath, "", "", true); ok && plan.Remove(ctx, true) == nil {
 		t.Fatal("force removed a replacement checkout")
 	}
 }
@@ -479,7 +477,7 @@ func TestDirtySubmodule(t *testing.T) {
 	if snap := Snapshot(ctx, wt.WorktreePath); len(snap.ChangedFiles) != 1 || snap.ChangedFiles[0] != "dep" {
 		t.Fatalf("Snapshot missed submodule: %+v", snap)
 	}
-	if safe, why := CanSafeRemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit); safe || why != "uncommitted_changes" {
+	if _, safe, why := PlanRemoval(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit, false); safe || why != "uncommitted_changes" {
 		t.Fatalf("dirty submodule: %t, %s", safe, why)
 	}
 	for _, statOnly := range []bool{true, false} {
@@ -789,7 +787,7 @@ func TestRemovalPlanRevalidation(t *testing.T) {
 	}
 	nested := filepath.Join(wt.WorktreePath, "nested")
 	mustGit(t, repo, "worktree", "add", "--detach", nested, "HEAD")
-	if err := RemoveWorktree(ctx, repo, wt.WorktreePath, wt.BranchName, true); err == nil || !strings.Contains(err.Error(), "nested_worktree") {
+	if _, ok, err := PlanRemoval(ctx, repo, wt.WorktreePath, wt.BranchName, wt.BaseCommit, true); ok || err != "nested_worktree" {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(nested); err != nil {

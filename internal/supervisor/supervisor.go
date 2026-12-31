@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -934,8 +935,59 @@ func killTarget(target int, gone func() bool) bool {
 	return gone()
 }
 
+// Linux signal-zero probes include unreaped children. Only accept positive
+// evidence of zombies, never an empty or unreadable process listing.
+func zombieGroup(root string, pgid int) bool {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		group, zombie, err := procState(root, entry.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if group == pgid {
+			if !zombie {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+func procState(root, pid string) (int, bool, error) {
+	data, err := os.ReadFile(filepath.Join(root, pid, "stat"))
+	if err != nil {
+		return 0, false, err
+	}
+	// comm can contain whitespace and closing parentheses.
+	end := bytes.LastIndexByte(data, ')')
+	fields := bytes.Fields(data[end+1:])
+	if end < 0 || len(fields) < 3 {
+		return 0, false, errors.New("invalid process stat")
+	}
+	group, err := strconv.Atoi(string(fields[2]))
+	return group, string(fields[0]) == "Z", err
+}
+
 func ProcessGroupGone(pgid int) bool {
-	return pgid <= 0 || errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
+	if pgid <= 0 {
+		return true
+	}
+	err := syscall.Kill(-pgid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	return err == nil && runtime.GOOS == "linux" && zombieGroup("/proc", pgid)
 }
 
 func IsProcessAlive(pid int) bool {
@@ -943,7 +995,11 @@ func IsProcessAlive(pid int) bool {
 		return false
 	}
 	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err == nil && runtime.GOOS == "linux" {
+		_, zombie, err := procState("/proc", strconv.Itoa(pid))
+		return err != nil || !zombie
+	}
+	return !errors.Is(err, syscall.ESRCH)
 }
 
 const (
