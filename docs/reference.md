@@ -178,7 +178,7 @@ Set `writable_dirs` to narrow build or cache directories (such as `~/.m2/reposit
 - `spawn`, `send`, and `retry` accept per-dispatch `--wall-timeout` and `--idle-timeout` values in seconds. An explicit `--idle-timeout` takes precedence over configuration. Both `--idle-timeout 0` and `idle_timeout_sec` set to `0` disable idle checks.
 - With `persistent` effort, an idle configuration of 300 seconds, and no `--idle-timeout`, the supervisor logs a `stall_warning` after 300 idle seconds and stops the worker after 900. It warns once per idle period. A different configured timeout or any explicit override, including `--idle-timeout 300`, bypasses both special defaults.
 - The supervisor logs the applied limits at launch. `ps --json` exposes `effective_wall_timeout_sec` and `effective_idle_timeout_sec` on each `latest_dispatch`, and `wait --json` includes them in `dispatches[]`. An idle value of `0` means disabled. Older records omit unknown limits.
-- `forkeep` pauses idle checks while tracked Codex or agy tool calls run and starts a fresh idle window when the last tool call finishes. Wall timeout and manual `stop` remain active.
+- `forkeep` pauses idle checks while tracked tool calls run (`codex`, `agy`, `claude`, and `cursor`) and starts a fresh idle window when the last tool call finishes. Wall timeout and manual `stop` remain active (and bound any turn whose provider stream omits a matching tool completion event).
 
 ### Per-agent binaries and Codex MCP pruning
 

@@ -67,10 +67,11 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	var raw struct {
 		Type      string
 		Subtype   string
-		SessionID string `json:"session_id"`
-		Name      string
-		ToolCall  map[string]struct{} `json:"tool_call"`
-		IsError   bool                `json:"is_error"`
+		SessionID string                     `json:"session_id"`
+		CallID    string                     `json:"call_id"`
+		Name      string                     `json:"name"`
+		ToolCall  map[string]json.RawMessage `json:"tool_call"`
+		IsError   bool                       `json:"is_error"`
 		Result    string
 		Error     json.RawMessage
 		Message   string
@@ -92,19 +93,37 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 	}
 	switch raw.Type {
 	case "tool_call":
-		if raw.Subtype != "" && raw.Subtype != "started" {
-			return nil
-		}
-		name := raw.Name
-		for key := range raw.ToolCall {
-			name = key
-			break
-		}
-		if name != "" {
-			events = append(events, protocol.NormalizedEvent{
-				Kind: protocol.EventToolCall,
-				Text: name,
-			})
+		callID := strings.TrimSpace(raw.CallID)
+		name := cursorToolCallName(raw.Name, raw.ToolCall)
+		switch strings.ToLower(strings.TrimSpace(raw.Subtype)) {
+		case "":
+			if name != "" {
+				events = append(events, protocol.NormalizedEvent{
+					Kind:         protocol.EventToolCall,
+					ToolID:       callID,
+					MessageScope: protocol.MessageScopeRoot,
+					Text:         name,
+				})
+			}
+		case "started":
+			if name != "" || callID != "" {
+				events = append(events, protocol.NormalizedEvent{
+					Kind:         protocol.EventToolCall,
+					ToolID:       callID,
+					ToolPhase:    protocol.ToolPhaseStarted,
+					MessageScope: protocol.MessageScopeRoot,
+					Text:         name,
+				})
+			}
+		case "completed", "error", "failed", "cancelled", "canceled":
+			if callID != "" {
+				events = append(events, protocol.NormalizedEvent{
+					Kind:         protocol.EventToolCall,
+					ToolID:       callID,
+					ToolPhase:    protocol.ToolPhaseCompleted,
+					MessageScope: protocol.MessageScopeRoot,
+				})
+			}
 		}
 	case "result", "error":
 		var ev protocol.NormalizedEvent
@@ -139,6 +158,32 @@ func (CursorDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 		events = append(events, ev)
 	}
 	return events
+}
+
+func cursorToolCallName(rawName string, toolCall map[string]json.RawMessage) string {
+	bestKey := ""
+	bestRank := 4
+	for key, val := range toolCall {
+		k := strings.TrimSpace(key)
+		if k == "" {
+			continue
+		}
+		// Prefer protobuf *ToolCall oneof variants over sibling metadata fields
+		// such as "hookAdditionalContexts": [].
+		rank := 3
+		trimmedVal := bytes.TrimSpace(val)
+		switch {
+		case strings.HasSuffix(strings.ToLower(k), "toolcall"):
+			rank = 1
+		case len(trimmedVal) > 0 && trimmedVal[0] == '{':
+			rank = 2
+		}
+		if rank < bestRank || (rank == bestRank && (bestKey == "" || k < bestKey)) {
+			bestRank = rank
+			bestKey = k
+		}
+	}
+	return cmp.Or(bestKey, strings.TrimSpace(rawName))
 }
 
 var cursorANSI = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
