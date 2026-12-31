@@ -99,7 +99,7 @@ func BuildWorkerPrompt(taskID, dispatchID string, depth, maxDepth int, deltaNoti
 	}
 	fmt.Fprintf(&b, "[Forkeep Worker Context]\n")
 	fmt.Fprintf(&b, "- Task ID: %s | Dispatch ID: %s | Nesting Depth: %d/%d\n", taskID, dispatchID, depth, maxDepth)
-	b.WriteString("- Role: Direct Executor. Do NOT spawn sub-workers via forkeep unless the brief explicitly asks.\n")
+	b.WriteString("- Role: Direct Executor. Do NOT spawn sub-workers via forkeep unless the brief explicitly asks, and do NOT end your turn waiting on background/async subagents (headless runs exit when your turn ends).\n")
 	b.WriteString("- Ambiguity Rule: Do NOT guess on ambiguous requirements. If blocked by a missing decision, stop and end your message with:\n")
 	b.WriteString("  OUTCOME: needs_clarification\n  QUESTION: <concise question for coordinator>\n")
 	b.WriteString("- Completion Rule: Put your complete findings/summary and verification results directly in your final response (responses over 4 KiB are automatically archived in full by Forkeep; avoid writing stray /tmp report files unless asked) and end with a final line:\n")

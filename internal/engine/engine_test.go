@@ -590,23 +590,28 @@ func TestWaitFailureHints(t *testing.T) {
 	for _, tc := range []struct {
 		id, session, base string
 		mode              protocol.TaskMode
+		placement         protocol.Placement
 		sandbox           protocol.SandboxPolicy
 		want, forbid      []string
 	}{
-		{"ro_git", "s1", "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"denied actions", "--promote-edit", "agy -r s1"}, []string{"writable_dirs"}},
-		{"ro_unbound", "", "abc123", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--mode edit"}, []string{"--promote-edit", "writable_dirs", "resume_command"}},
-		{"ro_nogit", "s2", "", protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--allow-in-place-no-git", "resume_command"}, []string{"--promote-edit", "writable_dirs"}},
-		{"ro_unborn", "", workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.SandboxReadonly,
-			[]string{"--mode edit --worktree current"}, []string{"--promote-edit", "--allow-in-place-no-git", "writable_dirs"}},
-		{"edit_ww", "s3", "abc123", protocol.ModeEdit, protocol.SandboxWorkspaceWrite,
-			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--mode edit", "--promote-edit"}},
-		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.SandboxReadonly,
-			[]string{"--mode edit"}, []string{"--promote-edit", "writable_dirs"}},
+		{"ro_git", "s1", "abc123", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"denied actions", "For readonly review", "forkeep send --task task_ro_git --body-file", "--promote-edit", "agy -r s1"}, []string{"writable_dirs"}},
+		{"ro_unbound", "", "abc123", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs", "resume_command"}},
+		{"ro_nogit", "s2", "", protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"For readonly review", "--allow-in-place-no-git", "resume_command"}, []string{"--promote-edit", "writable_dirs"}},
+		{"ro_unborn", "", workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit --worktree current"}, []string{"For readonly review", "--promote-edit", "--allow-in-place-no-git", "writable_dirs"}},
+		{"edit_ww", "s3", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--mode edit", "--promote-edit", "--setup-cmd"}},
+		{"edit_ww_new_wt", "s4", "abc123", protocol.ModeEdit, protocol.PlacementNewWorktree, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git", "resume_command"}, []string{"--mode edit", "--promote-edit"}},
+		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
+		{"edit_pinned_ro_bound", "s5", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
+			[]string{"--mode edit", "resume_command"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
 	} {
-		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: tc.mode,
+		task := protocol.Task{ID: "task_" + tc.id, Status: protocol.TaskDormant, Mode: tc.mode, Placement: tc.placement,
 			RepoRoot: repo, WorktreePath: repo, BaseCommit: tc.base, SessionAgentID: "agy", ProviderSessionID: tc.session}
 		disp := protocol.Dispatch{ID: "disp_" + tc.id, TaskID: task.ID, AgentID: "agy", SeqNo: 1,
 			SandboxPolicy: tc.sandbox, ProviderSessionID: tc.session, ExecStatus: protocol.ExecCrashed, ErrorMessage: "agy headless permission denied: run_command"}
@@ -1440,6 +1445,174 @@ func TestCumulativeUsageSurvivesSlowWorkspaceScan(t *testing.T) {
 		w2.Dispatches[0].Report == nil || !reflect.DeepEqual(w2.Dispatches[0].Report.Usage, wantDelta) ||
 		!reflect.DeepEqual(w2.Dispatches[0].Report.UsageTotal, turn2Total) {
 		t.Fatalf("turn2: %+v, %v", w2, err)
+	}
+}
+
+type agyScriptDriver struct {
+	fakeDriver
+	script string
+}
+
+func (agyScriptDriver) Capabilities() driver.Capabilities { return driver.AgyDriver{}.Capabilities() }
+func (agyScriptDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
+	return driver.AgyDriver{}.ParseLine(line)
+}
+func (d agyScriptDriver) BuildCommand(spec driver.LaunchSpec) (driver.CommandSpec, error) {
+	return driver.CommandSpec{Binary: "/bin/sh", Args: []string{"-c", d.script, "sh", spec.WorkDir, spec.ResumeSessionID}, Stdin: spec.Prompt}, nil
+}
+
+func TestAgyCumulativeUsageAndFileChanges(t *testing.T) {
+	ctx := context.Background()
+	outsideDir := t.TempDir()
+	// Echo NDJSON lines from the brief through the real AgyDriver parser and capabilities.
+	eng, repo, brief := setupEngineTest(t,
+		agyScriptDriver{fakeDriver: fakeDriver{id: "agy"}, script: `grep '^{' || true`},
+		agyScriptDriver{
+			fakeDriver: fakeDriver{id: "agy_edit"},
+			script: fmt.Sprintf(`cat >/dev/null
+mkdir -p "$1/pkg" && echo "ok" > "$1/pkg/a.go" && echo "new" > "$1/pkg/b.go"
+printf '{"event":"init","conversation_id":"c-edit"}\n'
+printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%%s/pkg/a.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"%%s/pkg/b.go"}}}}\n' "$1"
+printf '{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"%%s"}}}}\n' %q
+printf '{"event":"result","result":{"conversation_id":"c-edit","status":"SUCCESS","response":"Done\\nOUTCOME: done","usage":{"input_tokens":50,"cache_read_tokens":20,"output_tokens":10,"thinking_tokens":6}}}\n'
+`, filepath.Join(outsideDir, "outside.go")),
+		},
+		agyScriptDriver{
+			fakeDriver: fakeDriver{id: "agy_partial"},
+			script: `cat >/dev/null
+echo "dirty" > "$1/partial.go"
+printf '%s\n' '{"event":"init","conversation_id":"c-partial"}'
+printf '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"%s/partial.go"}}}}\n' "$1"
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-partial","status":"SUCCESS","response":"Done\nOUTCOME: done"}}'`,
+		},
+	)
+
+	// 1. Cumulative usage across crashed seq 1 (denied_actions) -> followup seq 2 -> retry seq 3.
+	runAgyTurn := func(kind protocol.DispatchKind, taskID, payload string, wantExec protocol.ExecStatus, wantDelta, wantTotal *protocol.TokenUsage) string {
+		t.Helper()
+		if err := os.WriteFile(brief, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var (
+			sp  protocol.SpawnResponse
+			err error
+		)
+		switch kind {
+		case protocol.DispatchInitial:
+			sp, err = eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy", Cwd: repo, SpecFile: brief, Mode: protocol.ModeReadonly})
+			taskID = sp.TaskID
+		case protocol.DispatchFollowup:
+			sp, err = eng.Send(ctx, protocol.SendRequest{TaskID: taskID, BodyFile: brief})
+		case protocol.DispatchRetry:
+			sp, err = eng.Retry(ctx, protocol.RetryRequest{TaskID: taskID, SpecFile: brief})
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 5})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != wantExec || w.Dispatches[0].Report == nil {
+			t.Fatalf("%s wait: %+v err=%v", kind, w, err)
+		}
+		r := w.Dispatches[0].Report
+		if !reflect.DeepEqual(r.Usage, wantDelta) || !reflect.DeepEqual(r.UsageTotal, wantTotal) {
+			t.Fatalf("%s usage=%+v total=%+v, want usage=%+v total=%+v", kind, r.Usage, r.UsageTotal, wantDelta, wantTotal)
+		}
+		return taskID
+	}
+
+	taskID := runAgyTurn(
+		protocol.DispatchInitial, "",
+		`{"event":"init","conversation_id":"s-agy-1"}`+"\n"+
+			`{"event":"result","result":{"conversation_id":"s-agy-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"}],"usage":{"input_tokens":100,"cache_read_tokens":20,"output_tokens":10,"thinking_tokens":4}}}`,
+		protocol.ExecCrashed,
+		tokenUsage(120, 20, 10, 4),
+		tokenUsage(120, 20, 10, 4),
+	)
+	runAgyTurn(
+		protocol.DispatchFollowup, taskID,
+		`{"event":"result","result":{"conversation_id":"s-agy-1","status":"SUCCESS","response":"Fixed\nOUTCOME: done","usage":{"input_tokens":250,"cache_read_tokens":120,"output_tokens":40,"thinking_tokens":19}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(250, 100, 30, 15),
+		tokenUsage(370, 120, 40, 19),
+	)
+	runAgyTurn(
+		protocol.DispatchRetry, taskID,
+		`{"event":"init","conversation_id":"s-agy-2"}`+"\n"+
+			`{"event":"result","result":{"conversation_id":"s-agy-2","status":"SUCCESS","response":"Fresh\nOUTCOME: done","usage":{"input_tokens":30,"cache_read_tokens":10,"output_tokens":5,"thinking_tokens":2}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(40, 10, 5, 2),
+		tokenUsage(40, 10, 5, 2),
+	)
+
+	// 2. Legacy pre-upgrade dormant agy dispatch (Usage without UsageTotal) must fail closed on first
+	// followup (Usage=nil, UsageTotal=snapshot) and resume exact delta accounting on subsequent turns.
+	legacyTask := protocol.Task{
+		ID: "task_agy_legacy", RepoRoot: repo, WorktreePath: repo, Mode: protocol.ModeReadonly,
+		Placement: protocol.PlacementCurrent, Status: protocol.TaskRunning, ActiveDispatchID: "disp_agy_legacy_1",
+		SessionAgentID: "agy", ProviderSessionID: "s-agy-legacy",
+	}
+	legacyDisp := protocol.Dispatch{
+		ID: "disp_agy_legacy_1", TaskID: legacyTask.ID, SeqNo: 1, Kind: protocol.DispatchInitial,
+		AgentID: "agy", ProviderSessionID: "s-agy-legacy", ExecStatus: protocol.ExecRunning,
+	}
+	if err := eng.store.CreateTaskAndDispatch(ctx, legacyTask, legacyDisp, false); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := eng.store.SettleDispatch(ctx, legacyDisp.ID, protocol.ExecCompleted, &protocol.WorkerReport{
+		Outcome: protocol.OutcomeDone, Summary: "pre-upgrade", Usage: tokenUsage(100, 40, 10, 0),
+	}, nil, "", "", "", 0); err != nil || !ok {
+		t.Fatalf("settle legacy dispatch: ok=%v err=%v", ok, err)
+	}
+	runAgyTurn(
+		protocol.DispatchFollowup, legacyTask.ID,
+		`{"event":"result","result":{"conversation_id":"s-agy-legacy","status":"SUCCESS","response":"Turn 2\nOUTCOME: done","usage":{"input_tokens":180,"cache_read_tokens":80,"output_tokens":30,"thinking_tokens":12}}}`,
+		protocol.ExecCompleted,
+		nil,
+		tokenUsage(260, 80, 30, 12),
+	)
+	runAgyTurn(
+		protocol.DispatchFollowup, legacyTask.ID,
+		`{"event":"result","result":{"conversation_id":"s-agy-legacy","status":"SUCCESS","response":"Turn 3\nOUTCOME: done","usage":{"input_tokens":230,"cache_read_tokens":110,"output_tokens":45,"thinking_tokens":18}}}`,
+		protocol.ExecCompleted,
+		tokenUsage(80, 30, 15, 6),
+		tokenUsage(340, 110, 45, 18),
+	)
+
+	// 3. Structured file changes separate worker edits from pre-existing dirty files and clear recovered errors.
+	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spEdit, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy_edit", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatalf("agy_edit spawn: %v", err)
+	}
+	wEdit, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spEdit.DispatchID}, BudgetSec: 5})
+	if err != nil || !wEdit.AllSettled || wEdit.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		wEdit.Dispatches[0].WorkOutcome != protocol.OutcomeDone || wEdit.Dispatches[0].Report == nil {
+		t.Fatalf("agy_edit wait: %+v err=%v", wEdit, err)
+	}
+	rEdit := wEdit.Dispatches[0].Report
+	if !slices.Equal(rEdit.ToolEditedFiles, []string{"pkg/a.go", "pkg/b.go"}) ||
+		rEdit.EditEvidence != protocol.EditEvidenceProviderEvents ||
+		!slices.Contains(rEdit.ChangedFiles, "preexisting.txt") ||
+		!reflect.DeepEqual(rEdit.Usage, tokenUsage(70, 20, 10, 6)) {
+		t.Fatalf("agy_edit report: %+v", rEdit)
+	}
+
+	// 4. Unrecovered edit_file error with dirty workspace degrades edit_evidence to partial.
+	spPart, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "agy_partial", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	if err != nil {
+		t.Fatalf("agy_partial spawn: %v", err)
+	}
+	wPart, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{spPart.DispatchID}, BudgetSec: 5})
+	if err != nil || !wPart.AllSettled || wPart.Dispatches[0].ExecStatus != protocol.ExecCompleted ||
+		wPart.Dispatches[0].WorkOutcome != protocol.OutcomeDone || wPart.Dispatches[0].Report == nil {
+		t.Fatalf("agy_partial wait: %+v err=%v", wPart, err)
+	}
+	if rPart := wPart.Dispatches[0].Report; len(rPart.ToolEditedFiles) != 0 || rPart.EditEvidence != protocol.EditEvidencePartial {
+		t.Fatalf("agy_partial report: %+v", rPart)
 	}
 }
 

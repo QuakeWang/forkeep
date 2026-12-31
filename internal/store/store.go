@@ -23,6 +23,10 @@ var (
 	ErrNotFound   = errors.New("not found")
 	ErrLeaseBusy  = errors.New("workspace lease busy")
 	ErrNameExists = errors.New("task name already exists")
+	// ErrMissingUsageBaseline marks a legacy prior dispatch that recorded usage
+	// before cumulative usage_total snapshots were enabled for its driver.
+	// Retirement: safe to remove once pre-v0.1.1 dormant sessions can no longer be resumed.
+	ErrMissingUsageBaseline = errors.New("previous session dispatch recorded usage without cumulative usage_total baseline")
 )
 
 type Store struct {
@@ -271,7 +275,8 @@ func (s *Store) SessionServiceTier(ctx context.Context, taskID, agentID, provide
 }
 
 // PreviousSessionUsage scans back to the latest earlier cumulative usage snapshot for
-// the same task, agent, and provider session, returning nil, nil if none was recorded.
+// the same task, agent, and provider session, returning nil, nil if none was recorded
+// or ErrMissingUsageBaseline if an earlier turn recorded Usage without UsageTotal.
 // Skipping turns interrupted or crashed before reporting lets the next settled
 // turn account for the missing increment exactly once in the session sum.
 func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (*protocol.TokenUsage, error) {
@@ -309,6 +314,9 @@ func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (*p
 		}
 		if rep.UsageTotal != nil {
 			return rep.UsageTotal, nil
+		}
+		if rep.Usage != nil {
+			return nil, ErrMissingUsageBaseline
 		}
 	}
 	return nil, rows.Err()

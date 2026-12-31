@@ -502,7 +502,7 @@ func TestCodexParseLine(t *testing.T) {
 func TestDriverCapabilities(t *testing.T) {
 	want := map[Driver]Capabilities{
 		CodexDriver{}:  {WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true, ServiceTier: true},
-		AgyDriver{}:    {WritableDirs: true},
+		AgyDriver{}:    {WritableDirs: true, CumulativeUsage: true, StructuredFileChanges: true},
 		ClaudeDriver{}: {},
 		CursorDriver{}: {WritableDirs: true},
 	}
@@ -627,11 +627,11 @@ esac`)}
 
 func TestAgyUsage(t *testing.T) {
 	d := AgyDriver{}
-	const usage = `"usage":{"input_tokens":12,"cache_read_tokens":100,"output_tokens":7}`
+	const usage = `"usage":{"input_tokens":12,"cache_read_tokens":100,"output_tokens":7,"thinking_tokens":4}`
 	if got := d.ParseLine([]byte(`{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE",` + usage + `}}`)); len(got) != 0 {
 		t.Fatalf("unexpected step usage: %+v", got)
 	}
-	want := protocol.TokenUsage{InputTokens: 112, CachedInputTokens: 100, OutputTokens: 7}
+	want := protocol.TokenUsage{InputTokens: 112, CachedInputTokens: 100, OutputTokens: 7, ReasoningOutputTokens: 4}
 	for _, tc := range []struct {
 		fields string
 		kind   protocol.EventKind
@@ -647,9 +647,14 @@ func TestAgyUsage(t *testing.T) {
 			t.Fatalf("%s: %+v", tc.fields, got)
 		}
 	}
-	got := d.ParseLine([]byte(`{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":-1,"cache_read_tokens":0,"output_tokens":-2}}}`))
-	if len(got) != 1 || got[0].Kind != protocol.EventTurnCompleted || got[0].Usage != nil {
-		t.Fatalf("unexpected non-positive usage: %+v", got)
+	for _, line := range []string{
+		`{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":-1,"cache_read_tokens":0,"output_tokens":-2,"thinking_tokens":-3}}}`,
+		`{"event":"result","result":{"status":"SUCCESS","usage":{"thinking_tokens":5}}}`,
+	} {
+		got := d.ParseLine([]byte(line))
+		if len(got) != 1 || got[0].Kind != protocol.EventTurnCompleted || got[0].Usage != nil {
+			t.Fatalf("%s: unexpected non-positive usage: %+v", line, got)
+		}
 	}
 }
 
@@ -674,6 +679,91 @@ func TestAgyToolSteps(t *testing.T) {
 	}
 	if got := parse(`"step_type":"system_message","step_index":1,"state":"ACTIVE"`); len(got) != 0 {
 		t.Fatalf("system_message: %+v", got)
+	}
+
+	// Subagent steps use paired tool lifecycle phases so active subagents pause idle timeout.
+	subStart := parse(`"step_type":"subagent","step_index":17,"state":"ACTIVE","tool_name":"invoke_subagent"`)
+	if len(subStart) != 1 || subStart[0].Kind != protocol.EventToolCall || subStart[0].ToolID != "step:17" ||
+		subStart[0].ToolPhase != protocol.ToolPhaseStarted || subStart[0].Text != "invoke_subagent" {
+		t.Fatalf("subagent start: %+v", subStart)
+	}
+	subDone := parse(`"step_type":"subagent","step_index":17,"state":"DONE","tool_name":"invoke_subagent"`)
+	if len(subDone) != 1 || subDone[0].Kind != protocol.EventToolCall || subDone[0].ToolID != "step:17" ||
+		subDone[0].ToolPhase != protocol.ToolPhaseCompleted || subDone[0].Text != "" {
+		t.Fatalf("subagent done: %+v", subDone)
+	}
+
+	// Structured file-change attribution for agy edit/write tools.
+	for _, tc := range []struct {
+		name            string
+		fields          string
+		wantPhase       string
+		wantToolID      string
+		wantEdited      []string
+		wantFailed      []string
+		wantFailedEmpty bool
+	}{
+		{
+			name:       "edit_active_no_paths",
+			fields:     `"step_type":"tool","step_index":2,"state":"ACTIVE","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/repo/a.go"}}`,
+			wantPhase:  protocol.ToolPhaseStarted,
+			wantToolID: "step:2",
+		},
+		{
+			name:       "edit_done",
+			fields:     `"step_type":"tool","step_index":2,"state":"DONE","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/repo/a.go"}}`,
+			wantPhase:  protocol.ToolPhaseCompleted,
+			wantToolID: "step:2",
+			wantEdited: []string{"/repo/a.go"},
+		},
+		{
+			name:       "write_done_name_fallback_and_targetfile",
+			fields:     `"step_type":"tool","step_index":3,"state":"DONE","tool_name":"  ","tool_info":{"name":"write_to_file","parameters":{"target_file":"pkg/new.go"}}`,
+			wantPhase:  protocol.ToolPhaseCompleted,
+			wantToolID: "step:3",
+			wantEdited: []string{"pkg/new.go"},
+		},
+		{
+			name:       "edit_error_with_path",
+			fields:     `"step_type":"tool","step_index":4,"state":"ERROR","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/repo/b.go"}}`,
+			wantPhase:  protocol.ToolPhaseCompleted,
+			wantToolID: "step:4",
+			wantFailed: []string{"/repo/b.go"},
+		},
+		{
+			name:            "write_failed_without_path",
+			fields:          `"step_type":"tool","step_index":5,"state":"FAILED","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{}}`,
+			wantPhase:       protocol.ToolPhaseCompleted,
+			wantToolID:      "step:5",
+			wantFailedEmpty: true,
+		},
+		{
+			name:            "edit_done_without_path_marks_incomplete",
+			fields:          `"step_type":"tool","step_index":7,"state":"DONE","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{}}`,
+			wantPhase:       protocol.ToolPhaseCompleted,
+			wantToolID:      "step:7",
+			wantFailedEmpty: true,
+		},
+		{
+			name:       "edit_done_missing_index_still_emits_paths",
+			fields:     `"step_type":"tool","state":"DONE","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/repo/c.go"}}`,
+			wantPhase:  protocol.ToolPhaseCompleted,
+			wantEdited: []string{"/repo/c.go"},
+		},
+		{
+			name:       "read_file_not_treated_as_edit",
+			fields:     `"step_type":"tool","step_index":6,"state":"DONE","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/repo/r.go"}}`,
+			wantPhase:  protocol.ToolPhaseCompleted,
+			wantToolID: "step:6",
+		},
+	} {
+		evs := parse(tc.fields)
+		if len(evs) != 1 || evs[0].Kind != protocol.EventToolCall || evs[0].MessageScope != protocol.MessageScopeRoot ||
+			evs[0].ToolPhase != tc.wantPhase || evs[0].ToolID != tc.wantToolID ||
+			!slices.Equal(evs[0].EditedPaths, tc.wantEdited) || !slices.Equal(evs[0].FailedEditedPaths, tc.wantFailed) ||
+			evs[0].FileChangeFailed != tc.wantFailedEmpty {
+			t.Errorf("%s: got %+v", tc.name, evs)
+		}
 	}
 }
 

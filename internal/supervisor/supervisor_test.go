@@ -160,7 +160,7 @@ func codexStub(script string) stubDriver {
 }
 
 func agyStub(script string) stubDriver {
-	return stubDriver{id: "agy", script: script, parse: driver.AgyDriver{}.ParseLine}
+	return stubDriver{id: "agy", script: script, cumulative: true, parse: driver.AgyDriver{}.ParseLine}
 }
 
 func TestRunUsageAggregation(t *testing.T) {
@@ -1403,5 +1403,21 @@ exit 0
 	}
 	if strings.Contains(string(rawEvents), "violates our usage policy") {
 		t.Fatal("oversized normalized error event must not be written to events.ndjson")
+	}
+}
+
+func TestBuildWorkerPromptContract(t *testing.T) {
+	got := BuildWorkerPrompt("task_1", "disp_1", 0, 2, "", "Check auth flow", false)
+	for _, want := range []string{
+		"[Forkeep Worker Context]",
+		"Task ID: task_1 | Dispatch ID: disp_1 | Nesting Depth: 0/2",
+		"Do NOT spawn sub-workers via forkeep",
+		"background/async subagents",
+		"OUTCOME: done | findings_reported | blocked",
+		"=== TASK BRIEF ===\nCheck auth flow\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("BuildWorkerPrompt missing %q in:\n%s", want, got)
+		}
 	}
 }
