@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="928" height="528" viewBox="0 0 928 528"
+     lang="en" role="img" aria-labelledby="workflow-title workflow-desc">
+  <title id="workflow-title">Two tasks, one conversation</title>
+  <desc id="workflow-desc">Antigravity uses forkeep to start two Codex sessions. The developer implements a batch query for order items. The tester writes and runs regression tests. Both report back to the main conversation in Antigravity.</desc>
+  <style>
+    .paper { fill: #f6f7f6 }
+    .rule { stroke: #aab3ba }
+    .dot, .arrow { fill: #566677 }
+    .flow { stroke: #566677; stroke-width: 1.8; fill: none; marker-end: url(#workflow-arrow) }
+    .report { stroke-dasharray: 6 5 }
+    .node { fill: #fff; stroke: #aab3ba; stroke-width: 1.5 }
+    .dispatch { fill: #e0f2eb; stroke: #006d53; stroke-width: 2 }
+    text { font-family: 'Geist', system-ui, 'PingFang SC', sans-serif; font-size: 20px; fill: #252e38 }
+    .title { font-family: 'Instrument Serif', Georgia, 'Songti SC', serif; font-size: 32px }
+    .name { font-size: 25px; font-weight: 600 }
+    .mono, .tag { font-family: 'Geist Mono', ui-monospace, Menlo, 'PingFang SC', monospace; fill: #485766 }
+    .mono { font-size: 17px }
+    .tag { font-size: 15px; font-weight: 500; letter-spacing: .06em }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #192128 }
+      .rule, .node { stroke: #687784 }
+      .node { fill: #222c35 }
+      .dot, .arrow { fill: #a0b1bd }
+      .flow { stroke: #a0b1bd }
+      .dispatch { fill: #163b35; stroke: #79e1bc }
+      text { fill: #f1f4f5 }
+      .mono, .tag { fill: #bdc8d1 }
+    }
+    @media (max-width: 560px) {
+      text { font-size: 24px }
+      .name { font-size: 28px }
+      .mono { font-size: 22px }
+      .tag { font-size: 18px; letter-spacing: 0 }
+      .flow { stroke-width: 2.5 }
+    }
+  </style>
+  <defs>
+    <marker id="workflow-arrow" orient="auto" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="10" refX="12" refY="5">
+      <path d="M0 0 12 5 0 10Z" class="arrow"/>
+    </marker>
+    <pattern id="workflow-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle class="dot" cx="4" cy="4" r="1"/>
+    </pattern>
+  </defs>
+  <rect width="928" height="528" class="paper"/>
+  <rect y="72" width="928" height="456" fill="url(#workflow-dots)" opacity=".14"/>
+
+  <!-- Heading and connector key -->
+  <text class="title" x="32" y="48">Two tasks, one conversation</text>
+  <path class="flow" d="M624 40H672"/>
+  <text class="tag" x="684" y="45">TASK</text>
+  <path class="flow report" d="M772 40H820"/>
+  <text class="tag" x="832" y="45">REPORT</text>
+  <path d="M32 72H896" class="rule"/>
+
+  <!-- Each parallel task has its own dispatch and return path. -->
+  <g class="flow">
+    <path d="M464 180V216"/>
+    <path d="M416 320V340Q416 348 408 348H312Q304 348 304 356V380"/>
+    <path d="M512 320V340Q512 348 520 348H616Q624 348 624 356V380"/>
+    <path class="report" d="M176 380V148Q176 140 184 140H288"/>
+    <path class="report" d="M752 380V148Q752 140 744 140H640"/>
+  </g>
+  <rect class="paper" x="16" y="236" width="152" height="52"/>
+  <rect class="paper" x="760" y="236" width="152" height="52"/>
+  <g text-anchor="end">
+    <text class="tag" x="166" y="256">SUMMARY +</text>
+    <text class="tag" x="166" y="278">CHANGED FILES</text>
+  </g>
+  <text class="tag" x="762" y="256">TEST</text>
+  <text class="tag" x="762" y="278">RESULTS</text>
+
+  <!-- Conversation and local dispatcher -->
+  <g text-anchor="middle">
+    <rect class="node" x="288" y="100" width="352" height="80" rx="8"/>
+    <text class="tag" x="464" y="128">MAIN CONVERSATION</text>
+    <text class="name" x="464" y="160">You ↔ Antigravity</text>
+    <rect class="dispatch" x="320" y="216" width="288" height="104" rx="8"/>
+    <!-- Inline docs/forkeep.svg so the diagram needs no external resources. -->
+    <svg x="344" y="228" width="240" height="80" viewBox="0 0 2216 728" aria-hidden="true">
+      <g transform="translate(11 6) scale(1)"><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" stroke="#FFFAE9" stroke-width="132"><path fill-rule="evenodd" d="M662 404 C621 417 609 391 618 362 C627 328 651 323 680 321 C701 238 748 206 807 210 C879 214 861 297 809 281 C787 274 778 291 769 313 C834 301 819 379 777 384 L753 388 Q740 460 738 505 C735 568 612 584 630 499 Q635 475 662 404Z"/><path fill-rule="evenodd" d="M795 427 C802 357 857 299 922 295 C991 290 1027 349 1015 417 C1004 486 950 539 882 539 C818 539 787 489 795 427Z M874 414 C866 458 914 462 933 417 C961 349 886 338 874 414Z"/><g transform="translate(3 0) scale(1)"><path fill-rule="evenodd" d="M1040 332 C1046 286 1108 280 1119 315 C1165 259 1225 289 1193 350 C1171 393 1155 353 1134 366 C1107 383 1115 442 1113 479 C1111 534 1010 546 1020 480Z"/></g><g transform="translate(17 0) scale(1)"><path fill-rule="evenodd" d="M1227 236 C1236 182 1338 179 1318 245 L1283 352 Q1335 294 1352 281 C1392 248 1442 303 1391 340 L1334 379 L1385 424 C1428 466 1367 534 1320 485 L1273 421 L1267 475 C1260 520 1162 529 1177 461Z"/></g><g transform="translate(23 0) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(236 -11) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1837 283 C1841 241 1895 232 1911 266 C1965 211 2054 243 2056 338 C2059 429 1974 523 1898 457 C1883 540 1839 588 1764 609 L1795 482 Q1829 420 1837 283 Z M1909 356 C1895 416 1958 402 1972 352 C1991 284 1922 302 1909 356Z"/></g><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1797 479 C1733 605 1388 476 1238 531 C1147 564 1172 655 1250 633 C1291 621 1275 583 1255 600 C1234 618 1227 577 1291 573 C1432 565 1617 674 1766 609Z"/></g></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" stroke="#FFFAE9" stroke-width="56"><path fill-rule="evenodd" d="M207 423 C191 406 113 383 108 286 C103 206 179 136 271 129 C373 121 436 187 430 283 C427 334 399 368 409 380 C431 395 469 370 488 336 C517 285 584 315 559 383 C540 434 473 475 407 450 C443 508 513 519 505 490 C498 463 555 460 563 508 C574 573 510 606 450 588 C391 570 356 531 336 479 C323 560 264 635 181 629 C127 625 101 583 129 547 C147 523 171 531 172 550 C173 579 248 536 257 472 C204 533 85 525 65 447 C48 385 108 352 131 389 C144 408 119 413 138 429 C152 440 183 439 207 423 Z"/><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1886 174 C1881 114 1926 42 1977 47 C2028 52 2037 111 1993 132 Q1932 158 1910 186 C1900 198 1887 193 1886 174 Z"/><path fill-rule="evenodd" d="M1987 174 C2013 142 2069 125 2083 158 C2095 186 2070 202 2042 193 Q2022 185 1992 188 Q1976 188 1987 174Z"/></g><path fill-rule="evenodd" d="M291 627C300 601 347 577 382 581Q398 583 384 598C353 626 355 660 329 666C304 672 282 653 291 627Z"/><path fill-rule="evenodd" d="M458 262 Q477 221 506 215 C529 211 533 236 512 241 Q489 246 472 271 Q454 280 458 262Z"/><path fill-rule="evenodd" d="M468 301 Q491 266 524 261 C545 258 548 280 529 284 Q505 285 481 311 Q461 322 468 301Z"/></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" stroke="#FFFAE9" stroke-width="84"><circle cx="603" cy="195" r="53"/></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M227 381 L355 493 L378 614 L321 620 L393 599 L464 521 L623 537 L647 274 L571 195 L279 368Z"/></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" ><circle cx="344" cy="552" r="23"/></g><g fill="#092F2A" stroke-linejoin="round" stroke-linecap="round" stroke="#092F2A" stroke-width="74"><path fill-rule="evenodd" d="M662 404 C621 417 609 391 618 362 C627 328 651 323 680 321 C701 238 748 206 807 210 C879 214 861 297 809 281 C787 274 778 291 769 313 C834 301 819 379 777 384 L753 388 Q740 460 738 505 C735 568 612 584 630 499 Q635 475 662 404Z"/><path fill-rule="evenodd" d="M795 427 C802 357 857 299 922 295 C991 290 1027 349 1015 417 C1004 486 950 539 882 539 C818 539 787 489 795 427Z M874 414 C866 458 914 462 933 417 C961 349 886 338 874 414Z"/><g transform="translate(3 0) scale(1)"><path fill-rule="evenodd" d="M1040 332 C1046 286 1108 280 1119 315 C1165 259 1225 289 1193 350 C1171 393 1155 353 1134 366 C1107 383 1115 442 1113 479 C1111 534 1010 546 1020 480Z"/></g><g transform="translate(17 0) scale(1)"><path fill-rule="evenodd" d="M1227 236 C1236 182 1338 179 1318 245 L1283 352 Q1335 294 1352 281 C1392 248 1442 303 1391 340 L1334 379 L1385 424 C1428 466 1367 534 1320 485 L1273 421 L1267 475 C1260 520 1162 529 1177 461Z"/></g><g transform="translate(23 0) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(236 -11) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1837 283 C1841 241 1895 232 1911 266 C1965 211 2054 243 2056 338 C2059 429 1974 523 1898 457 C1883 540 1839 588 1764 609 L1795 482 Q1829 420 1837 283 Z M1909 356 C1895 416 1958 402 1972 352 C1991 284 1922 302 1909 356Z"/></g><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1797 479 C1733 605 1388 476 1238 531 C1147 564 1172 655 1250 633 C1291 621 1275 583 1255 600 C1234 618 1227 577 1291 573 C1432 565 1617 674 1766 609Z"/></g></g><g fill="#092F2A" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M700 495L868 387L980 443L1111 350L1144 319L1176 368L1161 465L1230 451L1271 521L1557 399L1718 388L1899 334L1931 407L1742 578L1286 568L1230 451L1083 454L958 433Z"/></g><g fill="#092F2A" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M1096 415H1239V485H1096Z"/></g><g fill="#092F2A" stroke-linejoin="round" stroke-linecap="round" stroke="#092F2A" stroke-width="34"><circle cx="603" cy="195" r="53"/></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M662 404 C621 417 609 391 618 362 C627 328 651 323 680 321 C701 238 748 206 807 210 C879 214 861 297 809 281 C787 274 778 291 769 313 C834 301 819 379 777 384 L753 388 Q740 460 738 505 C735 568 612 584 630 499 Q635 475 662 404Z"/><path fill-rule="evenodd" d="M795 427 C802 357 857 299 922 295 C991 290 1027 349 1015 417 C1004 486 950 539 882 539 C818 539 787 489 795 427Z M874 414 C866 458 914 462 933 417 C961 349 886 338 874 414Z"/><g transform="translate(3 0) scale(1)"><path fill-rule="evenodd" d="M1040 332 C1046 286 1108 280 1119 315 C1165 259 1225 289 1193 350 C1171 393 1155 353 1134 366 C1107 383 1115 442 1113 479 C1111 534 1010 546 1020 480Z"/></g><g transform="translate(17 0) scale(1)"><path fill-rule="evenodd" d="M1227 236 C1236 182 1338 179 1318 245 L1283 352 Q1335 294 1352 281 C1392 248 1442 303 1391 340 L1334 379 L1385 424 C1428 466 1367 534 1320 485 L1273 421 L1267 475 C1260 520 1162 529 1177 461Z"/></g><g transform="translate(23 0) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(236 -11) scale(1)"><path fill-rule="evenodd" d="M1482 401 C1495 445 1559 417 1573 401 C1596 377 1620 431 1589 464 C1544 516 1423 531 1409 431 C1396 346 1458 258 1537 259 C1646 260 1629 401 1482 401 Z M1481 357 C1521 354 1557 325 1537 314 C1518 304 1488 323 1481 357 Z"/></g><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1837 283 C1841 241 1895 232 1911 266 C1965 211 2054 243 2056 338 C2059 429 1974 523 1898 457 C1883 540 1839 588 1764 609 L1795 482 Q1829 420 1837 283 Z M1909 356 C1895 416 1958 402 1972 352 C1991 284 1922 302 1909 356Z"/></g></g><g fill="#13BC88" stroke-linejoin="round" stroke-linecap="round" ><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1797 479 C1733 605 1388 476 1238 531 C1147 564 1172 655 1250 633 C1291 621 1275 583 1255 600 C1234 618 1227 577 1291 573 C1432 565 1617 674 1766 609Z"/></g><path fill-rule="evenodd" d="M458 262 Q477 221 506 215 C529 211 533 236 512 241 Q489 246 472 271 Q454 280 458 262Z"/><path fill-rule="evenodd" d="M468 301 Q491 266 524 261 C545 258 548 280 529 284 Q505 285 481 311 Q461 322 468 301Z"/><g transform="translate(42 0) scale(1)"><path fill-rule="evenodd" d="M1886 174 C1881 114 1926 42 1977 47 C2028 52 2037 111 1993 132 Q1932 158 1910 186 C1900 198 1887 193 1886 174 Z"/><path fill-rule="evenodd" d="M1987 174 C2013 142 2069 125 2083 158 C2095 186 2070 202 2042 193 Q2022 185 1992 188 Q1976 188 1987 174Z"/></g><path fill-rule="evenodd" d="M291 627C300 601 347 577 382 581Q398 583 384 598C353 626 355 660 329 666C304 672 282 653 291 627Z"/></g><g fill="#E3F95C" stroke-linejoin="round" stroke-linecap="round" ><circle cx="603" cy="195" r="53"/></g><g fill="#092F2A" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M207 423 C191 406 113 383 108 286 C103 206 179 136 271 129 C373 121 436 187 430 283 C427 334 399 368 409 380 C431 395 469 370 488 336 C517 285 584 315 559 383 C540 434 473 475 407 450 C443 508 513 519 505 490 C498 463 555 460 563 508 C574 573 510 606 450 588 C391 570 356 531 336 479 C323 560 264 635 181 629 C127 625 101 583 129 547 C147 523 171 531 172 550 C173 579 248 536 257 472 C204 533 85 525 65 447 C48 385 108 352 131 389 C144 408 119 413 138 429 C152 440 183 439 207 423 Z"/></g><g fill="#FFFAE9" stroke-linejoin="round" stroke-linecap="round" ><g transform="rotate(-11 328 300)"><ellipse cx="287" cy="303" rx="19" ry="34"/><ellipse cx="367" cy="299" rx="19" ry="34"/></g></g><g fill="#52E3AB" stroke-linejoin="round" stroke-linecap="round" ><path fill-rule="evenodd" d="M167 224 C171 203 207 167 235 162 C257 158 263 184 244 191 C223 198 206 213 197 232 C188 248 163 241 167 224Z"/></g></g>
+    </svg>
+  </g>
+
+  <!-- Workers use separate workspaces. -->
+  <rect class="node" x="48" y="380" width="384" height="116" rx="8"/>
+  <rect class="node" x="496" y="380" width="384" height="116" rx="8"/>
+  <text class="name" x="72" y="417">Codex</text>
+  <text class="name" x="520" y="417">Codex</text>
+  <g class="rule" fill="none">
+    <rect x="292" y="396" width="120" height="28" rx="3"/>
+    <rect x="772" y="396" width="88" height="28" rx="3"/>
+  </g>
+  <text class="tag" x="352" y="415" text-anchor="middle">DEVELOPER</text>
+  <text class="tag" x="816" y="415" text-anchor="middle">TESTER</text>
+  <text x="72" y="448">Fetch order items in bulk</text>
+  <text x="520" y="448">Write and run regression tests</text>
+  <text class="mono" x="72" y="475">--name coder</text>
+  <text class="mono" x="520" y="475">--name tester</text>
+</svg>
