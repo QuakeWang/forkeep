@@ -892,31 +892,47 @@ func TestCursorParseLine(t *testing.T) {
 	}
 	for _, line := range []string{
 		`{"type":"thinking","subtype":"delta","session_id":"s1","text":"..."}`,
+		`{"type":"tool_call","subtype":"delta","call_id":"c1","tool_call":{"shellToolCall":{}}}`,
+		`{"type":"tool_call","subtype":"started"}`,
 		`{"type":"tool_call","subtype":"completed","session_id":"s1","tool_call":{"readToolCall":{}}}`,
 		`{"type":"tool_call","subtype":"completed","name":"legacy"}`,
+		`{"type":"tool_call","subtype":"error","tool_call":{"shellToolCall":{}}}`,
 	} {
 		if got := d.ParseLine([]byte(line)); len(got) != 0 {
 			t.Errorf("%s: unexpected events %+v", line, got)
 		}
 	}
 	for _, tc := range []struct {
-		line string
-		kind protocol.EventKind
-		text string
-		done bool
+		line   string
+		kind   protocol.EventKind
+		toolID string
+		phase  string
+		text   string
+		done   bool
 	}{
-		{`{"type":"tool_call","subtype":"started","tool_call":{"readToolCall":{"args":{"path":"a"}}}}`, protocol.EventToolCall, "readToolCall", false},
-		{`{"type":"tool_call","tool_call":{"shellToolCall":{}}}`, protocol.EventToolCall, "shellToolCall", false},
-		{`{"type":"tool_call","name":"legacy"}`, protocol.EventToolCall, "legacy", false},
-		{`{"type":"result","is_error":true,"result":"denied"}`, protocol.EventError, "denied", false},
-		{`{"type":"result","subtype":"error","error":"offline"}`, protocol.EventError, "offline", false},
-		{`{"type":"result","is_error":true,"result":" ","message":"failed"}`, protocol.EventError, "failed", false},
-		{`{"type":"result","result":"  "}`, protocol.EventTurnCompleted, "", true},
-		{`{"type":"error","message":"failure"}`, protocol.EventError, "failure", false},
-		{`{"type":"error","error":{"message":"nested"}}`, protocol.EventError, "nested", false},
+		{`{"type":"tool_call","subtype":"started","call_id":" call_1 ","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}`, protocol.EventToolCall, "call_1", protocol.ToolPhaseStarted, "shellToolCall", false},
+		{`{"type":"tool_call","subtype":"started","call_id":"call_meta","tool_call":{"readToolCall":{"args":{"path":"a"}},"hookAdditionalContexts":[]}}`, protocol.EventToolCall, "call_meta", protocol.ToolPhaseStarted, "readToolCall", false},
+		{`{"type":"tool_call","subtype":"started","call_id":"call_obj","tool_call":{"customExec":{"cmd":"ls"},"hookAdditionalContexts":["ctx"]}}`, protocol.EventToolCall, "call_obj", protocol.ToolPhaseStarted, "customExec", false},
+		{`{"type":"tool_call","subtype":"started","call_id":"call_nonobj","tool_call":{"shellToolCall":"scalar","hookAdditionalContexts":[]}}`, protocol.EventToolCall, "call_nonobj", protocol.ToolPhaseStarted, "shellToolCall", false},
+		{`{"type":"tool_call","subtype":"started","call_id":"call_id_only"}`, protocol.EventToolCall, "call_id_only", protocol.ToolPhaseStarted, "", false},
+		{`{"type":"tool_call","subtype":"started","tool_call":{"readToolCall":{"args":{"path":"a"}}}}`, protocol.EventToolCall, "", protocol.ToolPhaseStarted, "readToolCall", false},
+		{`{"type":"tool_call","subtype":"completed","call_id":"call_1","tool_call":{"shellToolCall":{"result":{}}}}`, protocol.EventToolCall, "call_1", protocol.ToolPhaseCompleted, "", false},
+		{`{"type":"tool_call","subtype":"error","call_id":"call_2","tool_call":{"shellToolCall":"failed"}}`, protocol.EventToolCall, "call_2", protocol.ToolPhaseCompleted, "", false},
+		{`{"type":"tool_call","subtype":"cancelled","call_id":"call_3"}`, protocol.EventToolCall, "call_3", protocol.ToolPhaseCompleted, "", false},
+		{`{"type":"tool_call","call_id":"legacy_id","tool_call":{"shellToolCall":{}}}`, protocol.EventToolCall, "legacy_id", "", "shellToolCall", false},
+		{`{"type":"tool_call","tool_call":{"shellToolCall":{}}}`, protocol.EventToolCall, "", "", "shellToolCall", false},
+		{`{"type":"tool_call","name":"legacy"}`, protocol.EventToolCall, "", "", "legacy", false},
+		{`{"type":"result","is_error":true,"result":"denied"}`, protocol.EventError, "", "", "denied", false},
+		{`{"type":"result","subtype":"error","error":"offline"}`, protocol.EventError, "", "", "offline", false},
+		{`{"type":"result","is_error":true,"result":" ","message":"failed"}`, protocol.EventError, "", "", "failed", false},
+		{`{"type":"result","result":"  "}`, protocol.EventTurnCompleted, "", "", "", true},
+		{`{"type":"error","message":"failure"}`, protocol.EventError, "", "", "failure", false},
+		{`{"type":"error","error":{"message":"nested"}}`, protocol.EventError, "", "", "nested", false},
 	} {
 		got := d.ParseLine([]byte(tc.line))
-		if len(got) != 1 || got[0].Kind != tc.kind || got[0].Text != tc.text || got[0].TurnCompleted != tc.done {
+		if len(got) != 1 || got[0].Kind != tc.kind || got[0].ToolID != tc.toolID || got[0].ToolPhase != tc.phase ||
+			got[0].Text != tc.text || got[0].TurnCompleted != tc.done ||
+			(tc.kind == protocol.EventToolCall && got[0].MessageScope != protocol.MessageScopeRoot) {
 			t.Errorf("%s: %+v", tc.line, got)
 		}
 	}
@@ -936,10 +952,16 @@ func TestClaudeParentToolUseIDScope(t *testing.T) {
 	if len(childSystem) != 0 {
 		t.Fatalf("child system event must not bind root session: %+v", childSystem)
 	}
-	childAsst := d.ParseLine([]byte(`{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"text","text":"subagent working"},{"type":"tool_use","name":"Read"}]}}`))
+	childAsst := d.ParseLine([]byte(`{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"text","text":"subagent working"},{"type":"tool_use","id":"tu_child_1","name":"Read"}]}}`))
 	if len(childAsst) != 2 || childAsst[0].MessageScope != protocol.MessageScopeChild || childAsst[0].MessagePhase != protocol.MessagePhaseCommentary ||
-		childAsst[1].Kind != protocol.EventToolCall || childAsst[1].MessageScope != protocol.MessageScopeChild {
+		childAsst[1].Kind != protocol.EventToolCall || childAsst[1].MessageScope != protocol.MessageScopeChild ||
+		childAsst[1].ToolID != "tu_child_1" || childAsst[1].ToolPhase != protocol.ToolPhaseStarted || childAsst[1].Text != "Read" {
 		t.Fatalf("unexpected child assistant events: %+v", childAsst)
+	}
+	childToolRes := d.ParseLine([]byte(`{"type":"user","parent_tool_use_id":"tu_1","message":{"content":[{"type":"tool_result","tool_use_id":"tu_child_1","content":"ok"}]}}`))
+	if len(childToolRes) != 1 || childToolRes[0].Kind != protocol.EventToolCall || childToolRes[0].MessageScope != protocol.MessageScopeChild ||
+		childToolRes[0].ToolID != "tu_child_1" || childToolRes[0].ToolPhase != protocol.ToolPhaseCompleted || childToolRes[0].Text != "" {
+		t.Fatalf("unexpected child tool_result event: %+v", childToolRes)
 	}
 	childRes := d.ParseLine([]byte(`{"type":"result","session_id":"child-sess","parent_tool_use_id":"tu_1","is_error":false,"result":"subagent summary"}`))
 	if len(childRes) != 1 || childRes[0].Kind != protocol.EventMessage || childRes[0].MessageScope != protocol.MessageScopeChild ||
@@ -951,10 +973,28 @@ func TestClaudeParentToolUseIDScope(t *testing.T) {
 		t.Fatalf("unexpected child error result: %+v", childErr)
 	}
 
-	// Root assistant text alongside tool_use is commentary; text alone is unknown (candidate unless later demoted).
-	rootToolAsst := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"running tool"},{"type":"tool_use","name":"Bash"}]}}`))
-	if len(rootToolAsst) != 2 || rootToolAsst[0].MessageScope != protocol.MessageScopeRoot || rootToolAsst[0].MessagePhase != protocol.MessagePhaseCommentary {
-		t.Fatalf("expected root text+tool_use marked commentary: %+v", rootToolAsst)
+	// Root assistant text alongside tool_use is commentary; tool_use pairs with user tool_result by tool_use_id.
+	rootToolAsst := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"running tools"},{"type":"tool_use","id":" tu_a ","name":"Bash"},{"type":"tool_use","id":"tu_b","name":"Read"}]}}`))
+	if len(rootToolAsst) != 3 ||
+		rootToolAsst[0].MessageScope != protocol.MessageScopeRoot || rootToolAsst[0].MessagePhase != protocol.MessagePhaseCommentary ||
+		rootToolAsst[1].Kind != protocol.EventToolCall || rootToolAsst[1].MessageScope != protocol.MessageScopeRoot || rootToolAsst[1].ToolID != "tu_a" || rootToolAsst[1].ToolPhase != protocol.ToolPhaseStarted || rootToolAsst[1].Text != "Bash" ||
+		rootToolAsst[2].Kind != protocol.EventToolCall || rootToolAsst[2].MessageScope != protocol.MessageScopeRoot || rootToolAsst[2].ToolID != "tu_b" || rootToolAsst[2].ToolPhase != protocol.ToolPhaseStarted || rootToolAsst[2].Text != "Read" {
+		t.Fatalf("expected root text+tool_use started events: %+v", rootToolAsst)
+	}
+	rootToolRes := d.ParseLine([]byte(`{"type":"user","session_id":"root-sess","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":" tu_a ","content":"PASS"},{"type":"text","text":"<system-reminder>hook</system-reminder>"},{"type":"tool_result","tool_use_id":"tu_b","is_error":true,"content":"denied"},{"type":"tool_result","tool_use_id":"  "}]}}`))
+	if len(rootToolRes) != 2 ||
+		rootToolRes[0].Kind != protocol.EventToolCall || rootToolRes[0].MessageScope != protocol.MessageScopeRoot || rootToolRes[0].ToolID != "tu_a" || rootToolRes[0].ToolPhase != protocol.ToolPhaseCompleted || rootToolRes[0].Text != "" ||
+		rootToolRes[1].Kind != protocol.EventToolCall || rootToolRes[1].MessageScope != protocol.MessageScopeRoot || rootToolRes[1].ToolID != "tu_b" || rootToolRes[1].ToolPhase != protocol.ToolPhaseCompleted || rootToolRes[1].Text != "" {
+		t.Fatalf("expected paired root tool_result completed events: %+v", rootToolRes)
+	}
+	for _, line := range []string{
+		`{"type":"user","session_id":"root-sess","message":{"role":"user","content":"plain prompt"}}`,
+		`{"type":"user","session_id":"root-sess","message":{"role":"user","content":[{"type":"text","text":"prompt block"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"  ","name":" "}]}}`,
+	} {
+		if got := d.ParseLine([]byte(line)); len(got) != 0 {
+			t.Fatalf("%s: expected no events, got %+v", line, got)
+		}
 	}
 	rootTextOnly := d.ParseLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}`))
 	if len(rootTextOnly) != 1 || rootTextOnly[0].MessageScope != protocol.MessageScopeRoot || rootTextOnly[0].MessagePhase != protocol.MessagePhaseUnknown {

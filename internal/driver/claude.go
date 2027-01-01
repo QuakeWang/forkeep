@@ -96,9 +96,15 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			}
 			switch blk["type"] {
 			case "tool_use":
-				if name, _ := blk["name"].(string); name != "" {
+				id, _ := blk["id"].(string)
+				id = strings.TrimSpace(id)
+				name, _ := blk["name"].(string)
+				name = strings.TrimSpace(name)
+				if name != "" || id != "" {
 					events = append(events, protocol.NormalizedEvent{
 						Kind:         protocol.EventToolCall,
+						ToolID:       id,
+						ToolPhase:    protocol.ToolPhaseStarted,
 						MessageScope: scope,
 						Text:         name,
 					})
@@ -116,6 +122,24 @@ func (ClaudeDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 						Text:         txt,
 					})
 				}
+			}
+		}
+	case "user":
+		msg, _ := raw["message"].(map[string]any)
+		content, _ := msg["content"].([]any)
+		for _, item := range content {
+			blk, _ := item.(map[string]any)
+			if blk == nil || blk["type"] != "tool_result" {
+				continue
+			}
+			id, _ := blk["tool_use_id"].(string)
+			if id = strings.TrimSpace(id); id != "" {
+				events = append(events, protocol.NormalizedEvent{
+					Kind:         protocol.EventToolCall,
+					ToolID:       id,
+					ToolPhase:    protocol.ToolPhaseCompleted,
+					MessageScope: scope,
+				})
 			}
 		}
 	case "result":

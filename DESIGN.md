@@ -64,7 +64,7 @@ Track promoted capabilities explicitly so gaps remain visible across providers (
 
 | Capability | `codex` | `agy` | `claude` | `cursor` |
 | --- | --- | --- | --- | --- |
-| `ToolLifecycle` (idle-timeout pause) | Supported | Supported | Gap | Gap |
+| `ToolLifecycle` (idle-timeout pause) | Supported | Supported | Supported | Supported |
 | `TokenUsage` | Supported | Supported | Gap | Supported |
 | `WritableDirs` (`workspace_write`) | Supported | Supported | Gap | Supported |
 | `DisableMCP` | Supported | Unsupported | Gap | Unsupported |

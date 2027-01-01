@@ -865,6 +865,130 @@ printf '%s\n' '{"type":"result","session_id":"sess-root","is_error":false,"resul
 	}
 }
 
+func TestRunClaudeAndCursorActiveToolsPauseAndRearmIdleWatchdog(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name, agentID, toolID string
+		parse                 func([]byte) []protocol.NormalizedEvent
+		rearmTimeout          bool
+		buildScript           func(releaseToolPath string) string
+	}{
+		{
+			name:    "claude_active_tool_pauses_idle_and_ignores_unclosed_child",
+			agentID: "claude",
+			toolID:  "tu_1",
+			parse:   driver.ClaudeDriver{}.ParseLine,
+			buildScript: func(releaseToolPath string) string {
+				return fmt.Sprintf(`printf '%%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Agent"}]}}'
+printf '%%s\n' '{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"tool_use","id":"tu_child_unclosed","name":"Bash"}]}}'
+while [ ! -f %q ]; do sleep 0.01; done
+printf '%%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"PASS"}]}}'
+printf '%%s\n' '{"type":"result","session_id":"s1","is_error":false,"result":"Done.\nOUTCOME: done"}'`, releaseToolPath)
+			},
+		},
+		{
+			name:         "claude_completed_tool_rearms_idle_despite_unclosed_child",
+			agentID:      "claude",
+			toolID:       "tu_1",
+			parse:        driver.ClaudeDriver{}.ParseLine,
+			rearmTimeout: true,
+			buildScript: func(releaseToolPath string) string {
+				return fmt.Sprintf(`printf '%%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Agent"}]}}'
+printf '%%s\n' '{"type":"assistant","parent_tool_use_id":"tu_1","message":{"content":[{"type":"tool_use","id":"tu_child_unclosed","name":"Bash"}]}}'
+while [ ! -f %q ]; do sleep 0.01; done
+printf '%%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"PASS"}]}}'
+exec sleep 20`, releaseToolPath)
+			},
+		},
+		{
+			name:    "cursor_active_tool_pauses_idle",
+			agentID: "cursor",
+			toolID:  "call_1",
+			parse:   driver.CursorDriver{}.ParseLine,
+			buildScript: func(releaseToolPath string) string {
+				return fmt.Sprintf(`printf '%%s\n' '{"type":"tool_call","subtype":"started","call_id":"call_1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}'
+while [ ! -f %q ]; do sleep 0.01; done
+printf '%%s\n' '{"type":"tool_call","subtype":"completed","call_id":"call_1","tool_call":{"shellToolCall":{"result":{}}}}'
+printf '%%s\n' '{"type":"result","session_id":"u1","is_error":false,"result":"Done.\nOUTCOME: done"}'`, releaseToolPath)
+			},
+		},
+		{
+			name:         "cursor_completed_tool_rearms_idle",
+			agentID:      "cursor",
+			toolID:       "call_1",
+			parse:        driver.CursorDriver{}.ParseLine,
+			rearmTimeout: true,
+			buildScript: func(releaseToolPath string) string {
+				return fmt.Sprintf(`printf '%%s\n' '{"type":"tool_call","subtype":"started","call_id":"call_1","tool_call":{"shellToolCall":{"args":{"command":"go test ./..."}}}}'
+while [ ! -f %q ]; do sleep 0.01; done
+printf '%%s\n' '{"type":"tool_call","subtype":"completed","call_id":"call_1","tool_call":{"shellToolCall":{"result":{}}}}'
+exec sleep 20`, releaseToolPath)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			syncDir := t.TempDir()
+			releaseToolPath := filepath.Join(syncDir, "release-tool")
+
+			var awakeNs atomic.Int64
+			var toolActive, sawCompleted atomic.Bool
+			var warningsWhileActive atomic.Int32
+
+			res := Run(context.Background(), RunParams{
+				ArtifactDir:   t.TempDir(),
+				WorkDir:       t.TempDir(),
+				Driver:        stubDriver{id: tc.agentID, script: tc.buildScript(releaseToolPath), parse: tc.parse},
+				IdleWarnAfter: idle / 2,
+				IdleTimeout:   idle,
+				WallTimeout:   4 * time.Second,
+				awakeSince:    func() time.Duration { return time.Duration(awakeNs.Load()) },
+				OnStallWarning: func(int) {
+					if toolActive.Load() && !sawCompleted.Load() {
+						warningsWhileActive.Add(1)
+					}
+				},
+				OnEvent: func(ev protocol.NormalizedEvent) {
+					if ev.Kind != protocol.EventToolCall || ev.MessageScope == protocol.MessageScopeChild || ev.ToolID != tc.toolID {
+						return
+					}
+					switch ev.ToolPhase {
+					case protocol.ToolPhaseStarted:
+						toolActive.Store(true)
+						// Jump the awake clock to 3x idle while the root tool is active and hold
+						// completion across multiple 50ms watchdog ticks; if activeToolCount were
+						// not > 0, the first tick would terminate before completion is released.
+						awakeNs.Store(int64(3 * idle))
+						time.AfterFunc(180*time.Millisecond, func() {
+							_ = os.WriteFile(releaseToolPath, nil, 0o600)
+						})
+					case protocol.ToolPhaseCompleted:
+						// publishToolCount already reset lastActivityAwakeNs to 3x idle.
+						sawCompleted.Store(true)
+						if tc.rearmTimeout {
+							awakeNs.Store(int64(5 * idle))
+						}
+					}
+				},
+			})
+
+			if !sawCompleted.Load() {
+				t.Fatalf("worker terminated before processing root tool completion: %+v", res)
+			}
+			if warningsWhileActive.Load() != 0 {
+				t.Fatalf("unexpected stall warnings while root tool was active: %d", warningsWhileActive.Load())
+			}
+			if tc.rearmTimeout {
+				if res.ExecStatus != protocol.ExecTimedOut || res.ErrorMessage != "worker exceeded idle timeout" {
+					t.Fatalf("expected re-armed idle timeout after completion, got %+v", res)
+				}
+			} else if res.ExecStatus != protocol.ExecCompleted || res.ErrorMessage != "" || res.StallWarningCount != 0 || !res.TurnCompleted {
+				t.Fatalf("expected clean completion with zero stall warnings, got %+v", res)
+			}
+		})
+	}
+}
+
 func TestRunNormalizedToolEditedFiles(t *testing.T) {
 	workDir, outsideDir := t.TempDir(), t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
