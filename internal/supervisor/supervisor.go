@@ -990,11 +990,14 @@ func procState(root, pid string) (int, bool, error) {
 	// comm can contain whitespace and closing parentheses.
 	end := bytes.LastIndexByte(data, ')')
 	fields := bytes.Fields(data[end+1:])
-	if end < 0 || len(fields) < 3 {
+	if end < 0 || len(fields) < 18 {
 		return 0, false, errors.New("invalid process stat")
 	}
 	group, err := strconv.Atoi(string(fields[2]))
-	return group, string(fields[0]) == "Z", err
+	// A leader can be Z after pthread_exit while siblings still write.
+	// Field 20 (num_threads) includes the unreaped leader. Read it from
+	// the same stat record as field 3 (state) for both PID and PGID checks.
+	return group, string(fields[0]) == "Z" && string(fields[17]) == "1", err
 }
 
 func ProcessGroupGone(pgid int) bool {

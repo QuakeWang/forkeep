@@ -1433,8 +1433,9 @@ func TestBuildWorkerPromptContract(t *testing.T) {
 
 func TestZombieGroupEvidence(t *testing.T) {
 	root := t.TempDir()
-	write := func(pid, stat string) {
+	write := func(pid, stat, threads string) {
 		t.Helper()
+		stat += strings.Repeat(" 0", 14) + " " + threads + " 0 0"
 		dir := filepath.Join(root, pid)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -1443,23 +1444,29 @@ func TestZombieGroupEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("21", "S 1 21")
+	write("21", "S 1 21", "1")
 	if zombieGroup(root, 42) {
 		t.Fatal("missing group accepted")
 	}
-	write("43", "Z 1 42")
+	for _, threads := range []string{"2", "0", "invalid"} {
+		write("43", "Z 1 42", threads)
+		if zombieGroup(root, 42) {
+			t.Fatalf("accepted zombie leader with thread count %q", threads)
+		}
+	}
+	write("43", "Z 1 42", "1")
 	if !zombieGroup(root, 42) {
 		t.Fatal("unreaped child blocked cleanup")
 	}
-	write("44", "S 1 42")
+	write("44", "S 1 42", "1")
 	if zombieGroup(root, 42) {
 		t.Fatal("live child ignored")
 	}
-	write("44", "Z 1 42")
+	write("44", "Z 1 42", "1")
 	if !zombieGroup(root, 42) {
 		t.Fatal("zombie-only group blocked cleanup")
 	}
-	write("45", "invalid")
+	write("45", "Z 1 invalid", "1")
 	if zombieGroup(root, 42) {
 		t.Fatal("incomplete evidence accepted")
 	}
