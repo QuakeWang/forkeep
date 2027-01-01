@@ -1282,6 +1282,9 @@ func (e *Engine) launchBackground(drv driver.Driver, task protocol.Task, disp pr
 				}
 				e.publishLogEvent(disp.ID, ev)
 			},
+			OnActivity: func(ts int64) {
+				supervisor.StoreMaxInt64(&ap.lastActivityAt, ts)
+			},
 			OnStderrLine: func(total int) {
 				supervisor.StoreMaxInt64(&ap.stderrLines, int64(total))
 			},

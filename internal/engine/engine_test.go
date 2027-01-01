@@ -452,11 +452,13 @@ func TestRecentToolActions(t *testing.T) {
 func TestDispatchActivityOnSettleAndStop(t *testing.T) {
 	ctx := context.Background()
 	eng, repo, _ := setupEngineTest(t)
-	const events = `echo '{"type":"msg","text":"activity","ts":130}'
-echo '{"type":"msg","text":"late event","ts":120}'`
+	// Keep synthetic event timestamps ahead of wall time so OnActivity(now) does not mask event ordering checks.
+	base := time.Now().Unix() + 100
+	high, low := base+30, base+20
+	events := fmt.Sprintf("echo '{\"type\":\"msg\",\"text\":\"activity\",\"ts\":%d}'\necho '{\"type\":\"msg\",\"text\":\"late event\",\"ts\":%d}'", high, low)
 	for _, op := range []string{"settle", "stop", "stop_all"} {
 		task := protocol.Task{ID: "task_" + op, Status: protocol.TaskRunning, Mode: protocol.ModeReadonly, ActiveDispatchID: "disp_" + op, WorktreePath: repo}
-		d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, ExecStatus: protocol.ExecRunning, StartedAt: 100, LastActivityAt: 100, ArtifactDir: t.TempDir()}
+		d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, ExecStatus: protocol.ExecRunning, StartedAt: base, LastActivityAt: base, ArtifactDir: t.TempDir()}
 		if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
 			t.Fatal(err)
 		}
@@ -475,8 +477,8 @@ echo '{"type":"msg","text":"late event","ts":120}'`
 				t.Fatalf("%s: missing activity", op)
 			}
 		}
-		if snap, active := eng.activeSnapshot(d.ID); op != "settle" && (!active || snap.lastActivityAt != 130) {
-			t.Errorf("%s: activity regressed to %d", op, snap.lastActivityAt)
+		if snap, active := eng.activeSnapshot(d.ID); op != "settle" && (!active || snap.lastActivityAt != high) {
+			t.Errorf("%s: activity regressed to %d (want %d)", op, snap.lastActivityAt, high)
 		}
 		var err error
 		switch op {
@@ -488,9 +490,80 @@ echo '{"type":"msg","text":"late event","ts":120}'`
 			err = eng.StopAllActive(ctx, "shutdown")
 		}
 		got, readErr := eng.store.GetDispatch(ctx, d.ID)
-		if err != nil || readErr != nil || got.ExecStatus != want || got.LastActivityAt != 130 {
-			t.Fatalf("%s: dispatch=%+v errors=%v, %v", op, got, err, readErr)
+		if err != nil || readErr != nil || got.ExecStatus != want || got.LastActivityAt != high {
+			t.Fatalf("%s: dispatch=%+v errors=%v, %v (want last_activity_at=%d)", op, got, err, readErr, high)
 		}
+	}
+}
+
+func TestDispatchActivityTracksRawStreaming(t *testing.T) {
+	ctx := context.Background()
+	eng, repo, _ := setupEngineTest(t)
+	now := time.Now().Unix()
+	stale := now - 120
+	artDir := t.TempDir()
+	release := filepath.Join(artDir, "release")
+	eventsPath := filepath.Join(artDir, "events.ndjson")
+
+	task := protocol.Task{ID: "task_stream", RepoRoot: repo, Status: protocol.TaskRunning, Mode: protocol.ModeReadonly, ActiveDispatchID: "disp_stream", WorktreePath: repo}
+	d := protocol.Dispatch{ID: task.ActiveDispatchID, TaskID: task.ID, ExecStatus: protocol.ExecRunning, StartedAt: stale, LastActivityAt: stale, ArtifactDir: artDir}
+	if err := eng.store.CreateTaskAndDispatch(ctx, task, d, false); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`
+printf '{"type":"stream","delta":"chunk"}\n'
+while [ ! -f %q ]; do sleep 0.01; done
+printf '{"type":"msg","text":"done","ts":%d}\n'
+`, release, stale)
+	eng.launchBackground(fakeDriver{id: "fake", script: script}, task, d, driver.LaunchSpec{}, 10*time.Second, 5*time.Minute, false, 0)
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, []byte("cleanup"), 0o600)
+		_, _ = eng.Stop(context.Background(), protocol.StopRequest{DispatchID: d.ID})
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, active := eng.activeSnapshot(d.ID)
+		if active && snap.lastActivityAt >= now-2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for raw stream activity update: active=%v lastActivityAt=%d (stale=%d)", active, snap.lastActivityAt, stale)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if data, err := os.ReadFile(eventsPath); err != nil || len(data) != 0 {
+		t.Fatalf("expected no events during raw streaming, got %q (err=%v)", data, err)
+	}
+	ps, err := eng.PS(ctx, repo, true, false, 0)
+	if err != nil || len(ps.Tasks) != 1 || ps.Tasks[0].LatestDispatch == nil || ps.Tasks[0].LatestDispatch.LastActivityAt < now-2 {
+		t.Fatalf("expected fresh ps LatestDispatch.LastActivityAt >= %d during raw streaming, got %+v (err=%v)", now-2, ps, err)
+	}
+	liveWait, _, err := eng.buildWaitResponse(ctx, []string{d.ID}, false)
+	if err != nil || len(liveWait.Dispatches) != 1 || liveWait.Dispatches[0].LastActivityAgeSec >= 30 {
+		t.Fatalf("expected fresh live wait last_activity_age_sec (<30s) during raw streaming, got %+v (err=%v)", liveWait, err)
+	}
+
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{d.ID}, BudgetSec: 5})
+	if err != nil || !w.AllSettled || len(w.Dispatches) != 1 || w.Dispatches[0].ExecStatus != protocol.ExecCompleted || w.Dispatches[0].LastActivityAgeSec >= 30 {
+		t.Fatalf("expected fresh settled wait completion with last_activity_age_sec (<30s), got %+v (err=%v)", w, err)
+	}
+	got, err := eng.store.GetDispatch(ctx, d.ID)
+	if err != nil || got.LastActivityAt < now-2 {
+		t.Fatalf("expected persisted LastActivityAt >= %d, got %+v (err=%v)", now-2, got, err)
+	}
+	// Activity can precede parsing. Decode the entire file to rule out extra events.
+	data, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev protocol.NormalizedEvent
+	if err := json.Unmarshal(data, &ev); err != nil || ev.Kind != protocol.EventMessage || ev.Text != "done" || ev.Timestamp != stale {
+		t.Fatalf("expected only the final message, got %q (err=%v)", data, err)
 	}
 }
 

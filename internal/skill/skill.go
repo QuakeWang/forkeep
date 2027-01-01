@@ -48,14 +48,14 @@ const CoreGuide = `# Forkeep coordinator guide
    With the default idle_timeout_sec of 300 and no --idle-timeout, persistent effort warns at 300s (stall_warning) and times out at 900s. An explicit 0 disables idle checks.
    Use readonly for review, current for in-place editing (add --allow-shared-edit only when intentionally partitioning disjoint modules/files across parallel workers), new for isolated parallel editors (add --setup-cmd if needed).
    --worktree new branches from HEAD; pass --base-ref <branch> (e.g. main) for independent work off the current branch.
-   For strict sandboxes, inline needed diffs/paths in readonly briefs; in --worktree new, run host-side Git prep (e.g. git merge --no-commit) via --setup-cmd and keep commits/git-dependent tests in the coordinator if the sandbox blocks .git.
+   In strict readonly briefs, inline needed diffs, file lists, or search indexes. Don't assume shell/IDE search. For --worktree new, use --setup-cmd for host Git prep (e.g. git merge --no-commit). If .git is blocked, keep commits and Git-dependent tests in the coordinator.
    Named tasks (--name) work across wait/send/retry/diff/close; filter per repo with forkeep ps --cwd . --open --json (compact by default; pass --verbose for embedded reports, or wait <name> --json for one task's latest report).
    Start independent parallel workers (up to ~4) in one batch before waiting.
 2. Wait accepts dispatch IDs, task IDs, or partner names; add --any to act on the first settled worker (default budget 180s).
    forkeep wait [--any] [--budget-sec 600] coder reviewer --json
    For deep 5-15 min tasks, prefer running wait with --budget-sec 600 in your host's async/background command runner so you wake automatically when it finishes without polling loops.
    Check wait_reason (all_settled, any_settled, budget_exhausted). If all_settled is false, wait again on the remaining running IDs.
-   Check exec_status and work_outcome separately. Inspect failure_kind and retryable before retrying. ps and wait report effective_wall_timeout_sec and effective_idle_timeout_sec when known.
+   Check exec_status and work_outcome separately. For done with outcome_source=inferred, check the summary for early exit. Inspect failure_kind and retryable before retrying. ps and wait report effective_wall_timeout_sec and effective_idle_timeout_sec when known.
    wait --json and ps --json include resume_command for human takeover in the native CLI if needed.
    Summarize worker verification evidence; re-run checks only for a gap or contradiction.
 3. Inspect a page, follow live events, or review changes.

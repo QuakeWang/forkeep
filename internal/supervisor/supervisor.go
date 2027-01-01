@@ -57,11 +57,15 @@ type RunParams struct {
 	pipeDrainTimeout   time.Duration
 	CleanupGroup       func(int) bool
 	awakeSince         func() time.Duration
+	nowUnix            func() int64
 	OnStarted          func(pid, pgid int)
 	OnSessionBound     func(sessionID string)
 	OnEvent            func(ev protocol.NormalizedEvent)
-	OnStderrLine       func(total int)
-	OnStallWarning     func(total int)
+	// OnActivity reports Unix-second process I/O or tool-completion activity
+	// (throttled to at most once per second; may be called concurrently and out of order).
+	OnActivity     func(unixSec int64)
+	OnStderrLine   func(total int)
+	OnStallWarning func(total int)
 
 	// LogWriter receives supervisor lifecycle logs, including the exit summary, and defaults to os.Stderr.
 	// Callers sharing a writer across concurrent Run calls must ensure it is safe for concurrent use.
@@ -344,8 +348,22 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 		stderrTail                = byteTailBuffer{max: maxStderrTailBytes}
 		timedOutKind              string
 	)
-	recordActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
-	recordActivity()
+	nowUnix := p.nowUnix
+	if nowUnix == nil {
+		nowUnix = func() int64 { return time.Now().Unix() }
+	}
+	var lastActivityReportSec atomic.Int64
+	recordAwakeActivity := func() { StoreMaxInt64(&lastActivityAwakeNs, int64(awakeSince())) }
+	recordActivity := func() {
+		recordAwakeActivity()
+		if p.OnActivity == nil {
+			return
+		}
+		if nowSec := nowUnix(); StoreMaxInt64(&lastActivityReportSec, nowSec) {
+			p.OnActivity(nowSec)
+		}
+	}
+	recordAwakeActivity()
 	turnDoneCh := make(chan struct{})
 	var turnDoneOnce sync.Once
 
@@ -807,14 +825,14 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	return result
 }
 
-// StoreMaxInt64 atomically updates dst to max(*dst, value).
-// Concurrent pipe reads and tool completions can publish timestamps out of order.
-func StoreMaxInt64(dst *atomic.Int64, value int64) {
+// StoreMaxInt64 reports whether it atomically increased dst to value.
+func StoreMaxInt64(dst *atomic.Int64, value int64) bool {
 	for old := dst.Load(); old < value; old = dst.Load() {
 		if dst.CompareAndSwap(old, value) {
-			return
+			return true
 		}
 	}
+	return false
 }
 
 type activityReader struct {

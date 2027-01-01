@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -445,10 +446,18 @@ func TestRunStallWarningOncePerIdleWindow(t *testing.T) {
 
 func TestStoreMaxInt64(t *testing.T) {
 	var last atomic.Int64
-	StoreMaxInt64(&last, 10)
-	StoreMaxInt64(&last, 5)
-	if got := last.Load(); got != 10 {
-		t.Fatalf("out-of-order activity: got %d, want 10", got)
+	for _, tc := range []struct {
+		value   int64
+		updated bool
+		want    int64
+	}{
+		{0, false, 0}, {-1, false, 0}, {10, true, 10},
+		{10, false, 10}, {5, false, 10}, {15, true, 15},
+	} {
+		updated := StoreMaxInt64(&last, tc.value)
+		if got := last.Load(); updated != tc.updated || got != tc.want {
+			t.Fatalf("StoreMaxInt64(%d): updated=%t value=%d, want %t, %d", tc.value, updated, got, tc.updated, tc.want)
+		}
 	}
 }
 
@@ -1453,5 +1462,85 @@ func TestZombieGroupEvidence(t *testing.T) {
 	write("45", "invalid")
 	if zombieGroup(root, 42) {
 		t.Fatal("incomplete evidence accepted")
+	}
+}
+
+func TestRunOnActivityThrottlingAndRawStreams(t *testing.T) {
+	t.Parallel()
+
+	run := func(script string, nowUnix func() int64, onLine func(workDir, line string)) []int64 {
+		t.Helper()
+		artDir, workDir := t.TempDir(), t.TempDir()
+		var mu sync.Mutex
+		var reported []int64
+		res := Run(context.Background(), RunParams{
+			ArtifactDir: artDir, WorkDir: workDir, WallTimeout: 5 * time.Second,
+			nowUnix: nowUnix,
+			OnActivity: func(ts int64) {
+				mu.Lock()
+				reported = append(reported, ts)
+				mu.Unlock()
+			},
+			Driver: stubDriver{script: script, parse: func(line []byte) []protocol.NormalizedEvent {
+				if onLine != nil {
+					onLine(workDir, string(line))
+				}
+				return nil
+			}},
+		})
+		if res.ExecStatus != protocol.ExecCompleted || !res.HasStarted {
+			t.Fatalf("expected clean exit, got %+v", res)
+		}
+		if data, err := os.ReadFile(filepath.Join(artDir, "events.ndjson")); err != nil || len(data) != 0 {
+			t.Fatalf("expected empty events.ndjson, got %q (err=%v)", data, err)
+		}
+		return reported
+	}
+	release := func(workDir, line string) {
+		if err := os.WriteFile(filepath.Join(workDir, line), nil, 0o600); err != nil {
+			t.Errorf("release %s: %v", line, err)
+		}
+	}
+
+	if got := run("exit 0", func() int64 { return 500 }, nil); len(got) != 0 {
+		t.Fatalf("silent exit reported activity: %v", got)
+	}
+
+	// Each read samples the clock before parsing advances it for the next read.
+	var clock atomic.Int64
+	next := map[string]int64{"raw0": 500, "raw1": 500, "raw2": 499, "raw3": 501, "raw4": 502}
+	got := run(`
+for line in raw0 raw1 raw2 raw3 raw4; do
+    echo "$line"
+    while [ ! -f "$line" ]; do sleep 0.01; done
+done
+echo err1 >&2
+`, clock.Load, func(workDir, line string) {
+		clock.Store(next[line])
+		release(workDir, line)
+	})
+	if !slices.Equal(got, []int64{500, 501, 502}) {
+		t.Fatalf("OnActivity timestamps = %v, want [500 501 502]", got)
+	}
+
+	startSec := time.Now().Unix()
+	got = run(`
+echo tick1
+while [ ! -f tick1 ]; do sleep 0.01; done
+echo tick2
+`, nil, func(workDir, line string) {
+		if line != "tick1" {
+			return
+		}
+		firstSec := time.Now().Unix()
+		for time.Now().Unix() <= firstSec {
+			delay := time.Second - time.Duration(time.Now().Nanosecond())
+			time.Sleep(min(delay+20*time.Millisecond, 1050*time.Millisecond))
+		}
+		release(workDir, line)
+	})
+	endSec := time.Now().Unix()
+	if len(got) != 2 || got[1] <= got[0] || got[0] < startSec || got[1] > endSec {
+		t.Fatalf("OnActivity timestamps = %v, want two increasing Unix seconds in [%d, %d]", got, startSec, endSec)
 	}
 }

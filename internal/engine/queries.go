@@ -283,7 +283,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				switch sandbox {
 				case protocol.SandboxReadonly:
 					if canResume && tk.Mode == protocol.ModeReadonly {
-						parts = append(parts, fmt.Sprintf("For readonly review, inline needed command output or diffs with `forkeep send --task %s --body-file <file> --json`.", ref))
+						parts = append(parts, fmt.Sprintf("For readonly review, inline needed command output, file lists, or diffs with `forkeep send --task %s --body-file <file> --json`.", ref))
 					}
 					switch {
 					case tk.Mode == protocol.ModeReadonly && canResume && tk.BaseCommit != "":
