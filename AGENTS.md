@@ -50,11 +50,13 @@ When touching `install.sh`, also run `sh -n install.sh` (and `shellcheck install
 - Keep package-internal unit tests focused on private state machines, parsers, and boundary invariants that black-box tests cannot reach cleanly.
 - When replacing or consolidating an internal helper, update its tests in the same change. Never retain a zero-caller wrapper function solely to avoid editing an old unit test.
 - Coordinate concurrent tests deterministically with channels, barriers, or fake clocks rather than arbitrary `time.Sleep` delays.
+- **Test restraint**: Avoid tests that mirror constant structs verbatim or assert brittle full English error sentences; when touching a package, prefer structured error-code checks and local/instance dependency injection over mutating package globals or root-fragile `chmod` permission tricks.
 - Keep `go.mod` minimal and CGO-free; do not add third-party dependencies without clear justification.
 
 ### 3. Invariant-Gated `deslopify` Cadence
 
 - Use the shared [deslopify skill](.agents/skills/deslopify/SKILL.md) to run a periodic read-only simplification survey every 5-8 feature/fix PRs or before a release.
+- Keep concurrency and state-machine PRs scoped to one cohesive subsystem at a time rather than bundling independent lifecycle mechanisms in a single large diff.
 - Never merge or delete safety, symlink, lease, SQLite WAL, process-group, or GC guardrails without first verifying their git history and confirming regression tests cover the underlying attack or race boundary.
 
 ## Style and Conventions
