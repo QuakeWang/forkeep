@@ -1045,10 +1045,7 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	disp.TaskID = task.ID
 	disp.StartedAt = time.Now().Unix()
 	disp.LastActivityAt = disp.StartedAt
-	if wallSec == 0 {
-		wallSec = e.cfg.WallTimeoutSec
-	}
-	wallTimeout := time.Duration(wallSec) * time.Second
+	wallSec = resolveWallTimeoutSec(e.cfg.WallTimeoutSec, disp.ResolvedEffort, wallSec)
 	idleTimeout, disableIdleTimeout, idleWarnAfter := resolveIdleTimeout(e.cfg.IdleTimeoutSec, disp.ResolvedEffort, idleSec)
 	effectiveIdleSec := int(idleTimeout / time.Second)
 	disp.EffectiveWallTimeoutSec = &wallSec
@@ -1071,7 +1068,7 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
 	}
 	launchSpec.Prompt = supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
-	e.launchBackground(drv, task, disp, launchSpec, wallTimeout, idleTimeout, disableIdleTimeout, idleWarnAfter)
+	e.launchBackground(drv, task, disp, launchSpec, time.Duration(wallSec)*time.Second, idleTimeout, disableIdleTimeout, idleWarnAfter)
 	return protocol.SpawnResponse{
 		TaskID: task.ID, TaskName: task.Name, DispatchID: disp.ID, AgentID: disp.AgentID,
 		ResolvedModel: disp.ResolvedModel, ResolvedEffort: disp.ResolvedEffort, ResolvedServiceTier: disp.ResolvedServiceTier,
@@ -1081,9 +1078,20 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 }
 
 const (
+	persistentDefaultWallTimeoutSec = 5400
 	persistentDefaultIdleTimeoutSec = 900
 	persistentIdleWarnAfter         = 5 * time.Minute
 )
+
+func resolveWallTimeoutSec(cfgSec int, resolvedEffort string, override int) int {
+	if override > 0 {
+		return override
+	}
+	if strings.EqualFold(resolvedEffort, "persistent") && cfgSec == config.DefaultConfig().WallTimeoutSec {
+		return persistentDefaultWallTimeoutSec
+	}
+	return cfgSec
+}
 
 func resolveIdleTimeout(cfgSec int, resolvedEffort string, override *int) (idle time.Duration, disable bool, warnAfter time.Duration) {
 	if override != nil {

@@ -4,6 +4,8 @@ All notable changes to `forkeep` are documented in this file.
 
 ## Unreleased
 
+- Raised the default wall timeout for `persistent` effort from 2400s to 5400s. After a wall timeout, `forkeep wait` now suggests a longer limit when possible.
+
 ## v0.1.0
 
 Initial public release of `forkeep`, a lightweight background daemon and CLI for delegating coding, review, and research tasks to local coding-agent CLIs (`codex`, `agy`, `claude`, `cursor`).

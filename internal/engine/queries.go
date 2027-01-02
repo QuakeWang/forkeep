@@ -164,6 +164,17 @@ func capDiffStat(stat, ref string, maxLines int) string {
 	return strings.Join(out, "\n")
 }
 
+func nextWallTimeoutFlag(effective *int) string {
+	suggested := 3600
+	if effective != nil && *effective >= suggested {
+		suggested = *effective + 1800
+		if suggested <= *effective || config.ValidateWallTimeoutOverride(suggested) != nil {
+			return ""
+		}
+	}
+	return fmt.Sprintf(" --wall-timeout %d", suggested)
+}
+
 func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bool) (protocol.WaitResponse, bool, error) {
 	now := time.Now().Unix()
 	allSettled := true
@@ -307,7 +318,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 				case "worker exceeded idle timeout":
 					timeoutFlag = " --idle-timeout 0"
 				case "worker exceeded wall timeout":
-					timeoutFlag = " --wall-timeout 3600"
+					timeoutFlag = nextWallTimeoutFlag(it.EffectiveWallTimeoutSec)
 				}
 				parts = append(parts, fmt.Sprintf("Inspect `forkeep logs %s --json`, then resume the preserved session with `forkeep send --task %s --body-file <file>%s --json`.", it.DispatchID, ref, timeoutFlag))
 			} else if canResume {

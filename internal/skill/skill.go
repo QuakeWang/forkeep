@@ -46,6 +46,7 @@ const CoreGuide = `# Forkeep coordinator guide
    For fresh Codex sessions only, spawn and retry accept --service-tier <id> (e.g. fast or default). Omit it on send or when --reuse resumes a session. A same-agent retry inherits the previous dispatch's tier override unless you supply a new one. After send, retry inherits the override set when the session began.
    On effort_conflict, use an exact model ID and one supported --effort from forkeep models --agent <id> --json.
    With the default idle_timeout_sec of 300 and no --idle-timeout, persistent effort warns at 300s (stall_warning) and times out at 900s. An explicit 0 disables idle checks.
+   With the default wall_timeout_sec of 2400 and no nonzero --wall-timeout override, persistent effort uses a 5400s wall timeout.
    Use readonly for review, current for in-place editing (add --allow-shared-edit only when intentionally partitioning disjoint modules/files across parallel workers), new for isolated parallel editors (add --setup-cmd if needed).
    --worktree new branches from HEAD; pass --base-ref <branch> (e.g. main) for independent work off the current branch.
    In strict readonly briefs, inline needed diffs, file lists, or search indexes. Don't assume shell/IDE search. For --worktree new, use --setup-cmd for host Git prep (e.g. git merge --no-commit). If .git is blocked, keep commits and Git-dependent tests in the coordinator.

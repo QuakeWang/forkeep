@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,18 +218,24 @@ func TestEffectiveDispatchTimeouts(t *testing.T) {
 	zero, override := 0, 300
 	for _, tc := range []struct {
 		name, effort       string
+		cfgWall            int
 		idle               *int
 		wall               int
 		wantWall, wantIdle string
 	}{
-		{"default", "high", nil, 0, "2400", "300"},
-		{"persistent", "persistent", nil, 0, "2400", "900"},
-		{"override", "persistent", &override, 600, "600", "300"},
-		{"disabled", "persistent", &zero, 0, "2400", "0"},
-		{"legacy", "", nil, 0, "", ""},
+		{"default", "high", 0, nil, 0, "2400", "300"},
+		{"persistent", "Persistent", 0, nil, 0, "5400", "900"},
+		{"custom config wall", "persistent", 1800, nil, 0, "1800", "900"},
+		{"explicit default wall", "persistent", 0, nil, 2400, "2400", "900"},
+		{"override", "persistent", 0, &override, 600, "600", "300"},
+		{"disabled", "persistent", 0, &zero, 0, "5400", "0"},
+		{"legacy", "", 0, nil, 0, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng, repo, brief := setupEngineTest(t, fakeDriver{id: "fake", script: "cat >/dev/null"})
+			if tc.cfgWall > 0 {
+				eng.cfg.WallTimeoutSec = tc.cfgWall
+			}
 			id := "disp_task_legacy"
 			if tc.name == "legacy" {
 				seedDormantTask(t, eng, protocol.Task{ID: "task_legacy"})
@@ -641,12 +648,12 @@ func TestWaitContracts(t *testing.T) {
 func TestWaitFailureHints(t *testing.T) {
 	ctx := context.Background()
 	eng, repo, _ := setupEngineTest(t, driver.AgyDriver{}, fakeDriver{id: "fake"})
-	seed := func(id, agent, session string, status protocol.ExecStatus, errMsg string) {
+	seed := func(id, agent, session string, status protocol.ExecStatus, errMsg string, wall *int) {
 		t.Helper()
 		task := protocol.Task{ID: "task_" + id, Status: protocol.TaskDormant, RepoRoot: repo, WorktreePath: repo,
 			SessionAgentID: agent, ProviderSessionID: session}
 		disp := protocol.Dispatch{ID: "disp_" + id, TaskID: task.ID, AgentID: agent, SeqNo: 1,
-			ProviderSessionID: session, ExecStatus: status, ErrorMessage: errMsg}
+			ProviderSessionID: session, ExecStatus: status, ErrorMessage: errMsg, EffectiveWallTimeoutSec: wall}
 		if err := eng.store.CreateTaskAndDispatch(ctx, task, disp, false); err != nil {
 			t.Fatal(err)
 		}
@@ -710,12 +717,28 @@ func TestWaitFailureHints(t *testing.T) {
 		t.Fatalf("closed task should not emit recovery actions: %s", steps)
 	}
 
-	seed("teardown", "fake", "s2", protocol.ExecTimedOut, "worker exceeded teardown grace period without final message")
+	wall5400, wallMax := 5400, int(min(math.MaxInt, math.MaxInt64/int64(time.Second)))
+	for _, tc := range []struct {
+		id, wantFlag string
+		wall         *int
+	}{
+		{"wall_legacy", " --wall-timeout 3600", nil},
+		{"wall_5400", " --wall-timeout 7200", &wall5400},
+		{"wall_max", "", &wallMax},
+	} {
+		seed(tc.id, "fake", "s1", protocol.ExecTimedOut, "worker exceeded wall timeout", tc.wall)
+		want := "forkeep send --task task_" + tc.id + " --body-file <file>" + tc.wantFlag + " --json"
+		if steps := waitSteps("disp_" + tc.id); !strings.Contains(steps, want) {
+			t.Fatalf("%s recovery: want %q in %s", tc.id, want, steps)
+		}
+	}
+
+	seed("teardown", "fake", "s2", protocol.ExecTimedOut, "worker exceeded teardown grace period without final message", nil)
 	if steps := waitSteps("disp_teardown"); !strings.Contains(steps, "forkeep logs disp_teardown") || !strings.Contains(steps, "forkeep send --task task_teardown --body-file <file> --json") || strings.Contains(steps, "-timeout") {
 		t.Fatalf("teardown recovery: %s", steps)
 	}
 
-	seed("policy", "codex", "s3", protocol.ExecCrashed, "Request violates our usage policy")
+	seed("policy", "codex", "s3", protocol.ExecCrashed, "Request violates our usage policy", nil)
 	if steps := waitSteps("disp_policy"); !strings.Contains(steps, "forkeep logs disp_policy --json") || strings.Contains(steps, "forkeep send") || strings.Contains(steps, "forkeep retry") {
 		t.Fatalf("unsafe policy guidance: %s", steps)
 	}

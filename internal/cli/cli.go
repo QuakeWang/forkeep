@@ -654,7 +654,7 @@ func (c *command) parsePositionals() ([]string, error) {
 func (c *command) dispatchFlags(model, effort *string, wall *int, idle **int) {
 	c.StringVar(model, "model", "", "model id or human name")
 	c.StringVar(effort, "effort", "", "reasoning effort")
-	c.Func("wall-timeout", "wall timeout seconds (0 inherits the configured timeout)", func(value string) error {
+	c.Func("wall-timeout", "wall timeout seconds (0 uses the effective default)", func(value string) error {
 		n, err := strconv.Atoi(value)
 		if err != nil {
 			return err
