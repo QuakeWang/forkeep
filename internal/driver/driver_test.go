@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -99,6 +100,63 @@ func TestProbeCancellationClosesChildPipes(t *testing.T) {
 	}
 }
 
+func TestListModelsRejectsOversizedOutput(t *testing.T) {
+	// Keep stdout open so the probe must cancel the writer on the first excess byte.
+	path := fakeBinary(t, "head -c 1048577 /dev/zero; exec sleep 30")
+	for _, d := range []Driver{AgyDriver{Binary: path}, CursorDriver{Binary: path}} {
+		t.Run(d.ID(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			models, err := d.ListModels(ctx)
+			if !errors.Is(err, errProbeOutputTooLarge) || len(models) != 0 || ctx.Err() != nil {
+				t.Fatalf("expected prompt output limit error, got %d models, %v", len(models), err)
+			}
+		})
+	}
+}
+
+func checkProbeChildExit(t *testing.T, pidFile string) {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q", raw)
+	}
+	deadline := time.Now().Add(time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("probe left child %d running", pid)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.Remove(pidFile); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListModelsWaitDelayWithInheritedStdout(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("PIDFILE", pidFile)
+	path := fakeBinary(t, `
+printf 'm1\tModel 1\n'
+sleep 30 &
+echo $! > "$PIDFILE"
+exit 0`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	models, err := (AgyDriver{Binary: path}).ListModels(ctx)
+	if elapsed := time.Since(start); !errors.Is(err, exec.ErrWaitDelay) || len(models) != 0 || ctx.Err() != nil || elapsed > 3*time.Second {
+		t.Errorf("expected prompt WaitDelay error, got %d models, %v after %s (context: %v)", len(models), err, elapsed, ctx.Err())
+	}
+	checkProbeChildExit(t, pidFile)
+}
+
 func TestSuccessfulProbesKillBackgroundChildren(t *testing.T) {
 	ctx := context.Background()
 	pidFile := filepath.Join(t.TempDir(), "pid")
@@ -111,45 +169,22 @@ case "$1" in
   models) printf 'model\tModel\nmodel - Model\n' ;;
   -c) echo '[]' ;;
 esac`)
-	checkChild := func() {
-		t.Helper()
-		raw, err := os.ReadFile(pidFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil || pid <= 0 {
-			t.Fatalf("invalid child pid %q", raw)
-		}
-		deadline := time.Now().Add(time.Second)
-		for syscall.Kill(pid, 0) == nil {
-			if time.Now().After(deadline) {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-				t.Errorf("probe left child %d running", pid)
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if err := os.Remove(pidFile); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if rep := probeBinaryVersion(ctx, "test", path); !rep.Installed || rep.Version != "v1" {
 		t.Errorf("version: %+v", rep)
 	}
-	checkChild()
+	checkProbeChildExit(t, pidFile)
 	if models, err := (AgyDriver{Binary: path}).ListModels(ctx); err != nil || len(models) != 1 {
 		t.Errorf("models: %+v, %v", models, err)
 	}
-	checkChild()
+	checkProbeChildExit(t, pidFile)
 	if models, err := (CursorDriver{Binary: path}).ListModels(ctx); err != nil || len(models) != 1 {
 		t.Errorf("cursor models: %+v, %v", models, err)
 	}
-	checkChild()
+	checkProbeChildExit(t, pidFile)
 	if _, err := (CodexDriver{Binary: path, DisableMCP: true}).PrepareLaunch(ctx, LaunchSpec{}); err != nil {
 		t.Errorf("prepare: %v", err)
 	}
-	checkChild()
+	checkProbeChildExit(t, pidFile)
 }
 
 func TestCodexPreparedCommands(t *testing.T) {
@@ -1015,7 +1050,7 @@ func TestModelDiscoveryPaginationAndScannerSafety(t *testing.T) {
 	}
 
 	for _, tc := range []struct{ name, script string }{
-		{"scanner_error", `printf 'm1\tModel 1\n'; head -c 1200000 /dev/zero | tr '\0' 'a'; echo`},
+		{"scanner_error", `printf 'm1\tModel 1\n'; head -c 120000 /dev/zero | tr '\0' 'a'; echo`},
 		{"empty_exit_0", `exit 0`},
 	} {
 		d := AgyDriver{Binary: fakeBinary(t, tc.script)}

@@ -2,7 +2,6 @@ package driver
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -242,13 +241,12 @@ func (d AgyDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, error)
 
 	cmd := probeCommand(ctx, path, "models")
 	cmd.Env = append(cmd.Environ(), agyDisableAutoUpdateEnv)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := runProbeCommand(cmd); err != nil {
+	out, err := runBoundedProbeStdout(ctx, cmd, maxModelListProbeBytes)
+	if err != nil {
 		return nil, err
 	}
 	var models []protocol.ModelInfo
-	sc := bufio.NewScanner(&out)
+	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(strings.ToLower(line), "fetching ") {

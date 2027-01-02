@@ -2,7 +2,6 @@ package driver
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -165,15 +164,14 @@ func (d CursorDriver) ListModels(ctx context.Context) ([]protocol.ModelInfo, err
 	defer cancel()
 
 	cmd := probeCommand(ctx, path, "models")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := runProbeCommand(cmd); err != nil {
+	out, err := runBoundedProbeStdout(ctx, cmd, maxModelListProbeBytes)
+	if err != nil {
 		return nil, err
 	}
 
 	var models []protocol.ModelInfo
 	seen := make(map[string]bool)
-	sc := bufio.NewScanner(&out)
+	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		line := strings.TrimSpace(cursorANSI.ReplaceAllString(sc.Text(), ""))
 		if strings.HasPrefix(line, "Tip:") || strings.HasPrefix(line, "Loading...") || strings.HasPrefix(line, "Available models") {

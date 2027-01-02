@@ -3,6 +3,7 @@ package driver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -93,13 +94,26 @@ func (r *Registry) IDs() []string {
 }
 
 type probeOutput struct {
-	buf strings.Builder
+	buf      strings.Builder
+	limit    int
+	cancel   func() error
+	exceeded bool
 }
 
 func (out *probeOutput) Write(p []byte) (int, error) {
-	const limit = 64 << 10
-	// Keep draining the pipe after the cap so the child can finish.
-	out.buf.Write(p[:min(len(p), limit-out.buf.Len())])
+	limit := cmp.Or(out.limit, 64<<10)
+	rem := limit - out.buf.Len()
+	if len(p) <= rem {
+		return out.buf.Write(p)
+	}
+	if !out.exceeded {
+		out.buf.Write(p[:rem])
+		out.exceeded = true
+		if out.cancel != nil {
+			_ = out.cancel()
+		}
+	}
+	// Keep draining the pipe after the cap so the child cannot deadlock on a full pipe.
 	return len(p), nil
 }
 
@@ -161,6 +175,34 @@ func runProbeCommand(cmd *exec.Cmd) error {
 	err := cmd.Run()
 	killProbeGroup(cmd)
 	return err
+}
+
+const maxModelListProbeBytes = 1 << 20
+
+var errProbeOutputTooLarge = errors.New("probe output too large")
+
+type probeWaitError struct{ error }
+
+func (e *probeWaitError) Unwrap() error { return e.error }
+
+func runBoundedProbeStdout(ctx context.Context, cmd *exec.Cmd, limit int) (string, error) {
+	// Let os/exec enforce WaitDelay when a descendant keeps stdout open.
+	out := &probeOutput{limit: limit, cancel: cmd.Cancel}
+	cmd.Stdout = out
+	err := runProbeCommand(cmd)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if out.exceeded {
+		return "", fmt.Errorf("%w: limit is %d bytes", errProbeOutputTooLarge, limit)
+	}
+	if err != nil {
+		if cmd.Process == nil {
+			return "", err
+		}
+		return "", &probeWaitError{err}
+	}
+	return out.buf.String(), nil
 }
 
 func probeBinaryVersion(ctx context.Context, agentID, binary string, env ...string) protocol.HealthReport {

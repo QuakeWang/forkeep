@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,44 +76,25 @@ func (d CodexDriver) PrepareLaunch(ctx context.Context, spec LaunchSpec) (Launch
 	cmd := probeCommand(probeCtx, path, "-c", "features.plugins=false", "-c", "features.apps=false", "mcp", "list", "--json")
 	cmd.Dir = spec.WorkDir
 	cmd.Env = workspace.SanitizeGitEnv(cmd.Env)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return LaunchSpec{}, mcpProbeError(err.Error())
-	}
-	if err := cmd.Start(); err != nil {
-		return LaunchSpec{}, mcpProbeError(err.Error())
-	}
-	defer killProbeGroup(cmd)
-
 	// The JSON may contain credentials. Never echo it or a decoder error to the caller.
-	// Bound the read even if a descendant outside the process group holds stdout open.
-	stopClose := context.AfterFunc(probeCtx, func() { _ = stdout.Close() })
-	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxMCPProbeBytes+1))
-	stopClose()
-	if readErr != nil || len(raw) > maxMCPProbeBytes {
-		// A writer blocked on the full pipe cannot exit on its own.
-		_ = cmd.Cancel()
-	}
-	waitErr := cmd.Wait()
-	if err := probeCtx.Err(); err != nil {
-		return LaunchSpec{}, mcpProbeError(err.Error())
-	}
-	if readErr != nil {
-		return LaunchSpec{}, mcpProbeError("could not read probe output")
-	}
-	if len(raw) > maxMCPProbeBytes {
+	raw, err := runBoundedProbeStdout(probeCtx, cmd, maxMCPProbeBytes)
+	if errors.Is(err, errProbeOutputTooLarge) {
 		return LaunchSpec{}, mcpProbeError("output exceeds 1 MiB")
 	}
-	if waitErr != nil {
+	var waitErr *probeWaitError
+	if errors.As(err, &waitErr) {
 		fmt.Fprintf(os.Stderr, "%s [driver] codex mcp probe failed: %v\n", time.Now().UTC().Format(time.RFC3339), waitErr)
 		return LaunchSpec{}, mcpProbeError(fmt.Sprintf("command exited with error (%v)", waitErr))
+	}
+	if err != nil {
+		return LaunchSpec{}, mcpProbeError(err.Error())
 	}
 
 	var servers []struct {
 		Name *string `json:"name"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if !utf8.Valid(raw) || dec.Decode(&servers) != nil || servers == nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if !utf8.ValidString(raw) || dec.Decode(&servers) != nil || servers == nil {
 		return LaunchSpec{}, mcpProbeError("expected a JSON array of MCP servers")
 	}
 	var extra json.RawMessage
