@@ -137,6 +137,48 @@ func TestModelAndEffortResolution(t *testing.T) {
 	}
 }
 
+func TestModelVersionAndTokenMatching(t *testing.T) {
+	gemini := protocol.ModelInfo{ID: "gemini-2.5-pro-03-25"}
+	datedNamed := protocol.ModelInfo{ID: "gpt-5.4-20260301", DisplayName: "GPT-5.4", SupportedEfforts: []string{"low", "high"}}
+	for _, tc := range []struct {
+		agent, query, wantID, wantEffort string
+		models                           []protocol.ModelInfo
+	}{
+		{"codex", "GPT 5.4 High", datedNamed.ID, "high", []protocol.ModelInfo{datedNamed}},
+		{"codex", "gpt-5.4", "gpt-5.4-20260301", "", []protocol.ModelInfo{{ID: "gpt-5.4-20260301", DisplayName: "gpt-5.4-20260301"}}},
+		{"codex", "gpt-5.4", "gpt-5.4-2026-03-01", "", []protocol.ModelInfo{{ID: "gpt-5.4-2026-03-01", DisplayName: "gpt-5.4-2026-03-01"}}},
+		{"agy", "2.5 pro 03 25", gemini.ID, "", []protocol.ModelInfo{gemini}},
+	} {
+		got, err := ResolveModels(tc.models, tc.agent, tc.query, "")
+		if err != nil || got.ModelID != tc.wantID || got.Effort != tc.wantEffort {
+			t.Errorf("%s %q: got %+v, %v", tc.agent, tc.query, got, err)
+		}
+	}
+
+	mini := protocol.ModelInfo{ID: "gpt-5.4-mini", DisplayName: "gpt-5.4-mini"}
+	for _, tc := range []struct {
+		agent, query, wantCode string
+		models                 []protocol.ModelInfo
+	}{
+		{"codex", "gpt-5.4", "model_ambiguous", []protocol.ModelInfo{{ID: "gpt-5.4-20260301", DisplayName: "gpt-5.4-20260301"}, mini}},
+		{"codex", "gpt-5.4", "model_ambiguous", []protocol.ModelInfo{{ID: "gpt-5.4-2026-03-01", DisplayName: "gpt-5.4-2026-03-01"}, mini}},
+		{"codex", "gpt-5.5", "model_not_found", []protocol.ModelInfo{{ID: "gpt-5.6", DisplayName: "GPT-5.6"}}},
+		{"codex", "gpt-5", "model_not_found", []protocol.ModelInfo{{ID: "gpt-5.3-codex"}}},
+		{"agy", "gemini-4.4-pro", "model_not_found", []protocol.ModelInfo{{ID: "gemini-4.5-pro"}}},
+		{"agy", "gemini-2.5-pro-03-03", "model_not_found", []protocol.ModelInfo{gemini}},
+		{"agy", "gemini-2.5-pro-25-03", "model_not_found", []protocol.ModelInfo{gemini}},
+		{"agy", "gemini-03-25-pro-2.5", "model_not_found", []protocol.ModelInfo{gemini}},
+		{"agy", "gemini-pro-pro", "model_not_found", []protocol.ModelInfo{gemini}},
+		{"codex", "GPT 5.5", "model_not_found", []protocol.ModelInfo{{ID: "gpt-5.6-codex-high", DisplayName: "Codex 5.5 High"}}},
+	} {
+		got, err := ResolveModels(tc.models, tc.agent, tc.query, "")
+		var body *protocol.ErrorBody
+		if !errors.As(err, &body) || body.Code != tc.wantCode {
+			t.Errorf("%s %q: want %s, got %+v, %v", tc.agent, tc.query, tc.wantCode, got, err)
+		}
+	}
+}
+
 func TestModelEffortSuffixes(t *testing.T) {
 	astra := protocol.ModelInfo{ID: "gpt-6.3-astra", SupportedEfforts: []string{"high", "xhigh", "persistent", "adaptive"}}
 	maxModel := protocol.ModelInfo{ID: "gpt-5.1-codex-max", SupportedEfforts: []string{"low", "high", "xhigh"}}
@@ -180,7 +222,7 @@ func TestModelEffortSuffixes(t *testing.T) {
 			t.Errorf("%q effort=%q: unexpected conflict data: %+v", tc.query, tc.effort, body.Data)
 		}
 	}
-	if base, _ := splitTrailingEfforts("high persistent", models, "codex"); base != "high" {
+	if base, _ := splitTrailingEfforts("high persistent", models); base != "high" {
 		t.Error("stripped the entire query")
 	}
 	if got, err := ResolveModels(nil, "claude", "Custom persistent", ""); err != nil || got.ModelID != "Custom persistent" || got.Effort != "" {

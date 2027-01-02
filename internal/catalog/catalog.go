@@ -148,7 +148,7 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 				return validateEffort(agentID, m, effort)
 			}
 		}
-		return resolutionError(scoreCandidates(models, agentID, query, effort), agentID, rawModel, effort, false)
+		return resolutionError(scoreCandidates(models, query, effort), agentID, rawModel, effort, false)
 	}
 	if agentID == "cursor" && effort != "" {
 		if variant, ok := cursorVariant(models, query, effort); ok {
@@ -159,7 +159,7 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 		return validateEffort(agentID, m, effort)
 	}
 
-	baseQuery, queryEfforts := splitTrailingEfforts(query, models, agentID)
+	baseQuery, queryEfforts := splitTrailingEfforts(query, models)
 	var distinct []string
 	for _, level := range append(queryEfforts, effort) {
 		if level != "" && !slices.Contains(distinct, level) {
@@ -180,7 +180,7 @@ func ResolveModels(models []protocol.ModelInfo, agentID, rawModel, rawEffort str
 	if m, ok := exactMatch(models, baseQuery); ok {
 		return validateEffort(agentID, m, effort)
 	}
-	scored := scoreCandidates(models, agentID, baseQuery, effort)
+	scored := scoreCandidates(models, baseQuery, effort)
 	if m, ok := uniqueMatch(scored); ok {
 		return validateEffort(agentID, m, effort)
 	}
@@ -201,7 +201,7 @@ func effortConflict(models []protocol.ModelInfo, agentID, rawModel, baseQuery st
 	data := map[string]any{"agent": agentID, "query": rawModel, "conflicting_efforts": efforts}
 	m, ok := exactMatch(models, baseQuery)
 	if !ok {
-		m, ok = uniqueMatch(scoreCandidates(models, agentID, baseQuery, ""))
+		m, ok = uniqueMatch(scoreCandidates(models, baseQuery, ""))
 	}
 	if ok {
 		data["model"] = m.ID
@@ -436,34 +436,15 @@ func uniqueMatch(scored []scoredModel) (protocol.ModelInfo, bool) {
 	return protocol.ModelInfo{}, false
 }
 
-// Normalization turns both "5.5" and "5-5" into "5 5". Token membership
-// alone would let "5 6" match both occurrences of "5".
-var cursorVersion = regexp.MustCompile(`\b[0-9]+( [0-9]+)*\b`)
-
-func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort string) []scoredModel {
-	query := normalizeTokens(baseQuery)
-	qTokens := strings.Fields(query)
+func scoreCandidates(models []protocol.ModelInfo, baseQuery, effort string) []scoredModel {
+	qTokens := strings.Fields(normalizeTokens(baseQuery))
 	if len(qTokens) == 0 {
 		return nil
 	}
-	var version string
-	if agentID == "cursor" {
-		version = cursorVersion.FindString(query)
-	}
+	qRuns := numericRuns(qTokens)
 	var out []scoredModel
 	for _, m := range models {
-		hay := normalizeTokens(m.ID + " " + m.DisplayName)
-		if version != "" && cursorVersion.FindString(hay) != version {
-			continue
-		}
-		hTokens := strings.Fields(hay)
-		matched := 0
-		for _, qt := range qTokens {
-			if slices.Contains(hTokens, qt) {
-				matched++
-			}
-		}
-		score := (matched * 100) / len(qTokens)
+		score := max(scoreModelName(qTokens, qRuns, m.ID), scoreModelName(qTokens, qRuns, m.DisplayName))
 		if score == 100 && effort != "" {
 			id := strings.ReplaceAll(strings.ToLower(m.ID), "extra-high", "xhigh")
 			if strings.HasSuffix(id, "-"+effort) {
@@ -480,36 +461,78 @@ func scoreCandidates(models []protocol.ModelInfo, agentID, baseQuery, effort str
 	return out
 }
 
-func matchesIntrinsicModelName(models []protocol.ModelInfo, agentID, candidate, trailingToken string) bool {
+func numericRuns(tokens []string) [][]string {
+	var runs [][]string
+	start := 0
+	for i, token := range tokens {
+		if strings.Trim(token, "0123456789") == "" {
+			continue
+		}
+		if start < i {
+			runs = append(runs, tokens[start:i])
+		}
+		start = i + 1
+	}
+	if start < len(tokens) {
+		runs = append(runs, tokens[start:])
+	}
+	return runs
+}
+
+func scoreModelName(qTokens []string, qRuns [][]string, name string) int {
+	tokens := strings.Fields(normalizeTokens(name))
+	runs := numericRuns(tokens)
+	limit := 100
+	for _, qr := range qRuns {
+		i := slices.IndexFunc(runs, func(nr []string) bool {
+			// Allow a snapshot date after the version, but not another minor component.
+			return slices.Equal(qr, nr) ||
+				(len(nr) > len(qr) && len(nr[len(qr)]) >= 4 && slices.Equal(qr, nr[:len(qr)]))
+		})
+		if i < 0 {
+			limit = 99 // Keep near misses as suggestions only.
+			break
+		}
+		runs = runs[i+1:]
+	}
+	return min(limit, consumeMatchingTokens(qTokens, tokens)*100/len(qTokens))
+}
+
+func consumeMatchingTokens(query, tokens []string) int {
+	matched := 0
+	for _, token := range query {
+		if i := slices.Index(tokens, token); i >= 0 {
+			tokens[i] = ""
+			matched++
+		}
+	}
+	return matched
+}
+
+func matchesIntrinsicModelName(models []protocol.ModelInfo, candidate, trailingToken string) bool {
 	if _, ok := exactMatch(models, candidate); ok {
 		return true
 	}
-	m, ok := uniqueMatch(scoreCandidates(models, agentID, candidate, ""))
+	m, ok := uniqueMatch(scoreCandidates(models, candidate, ""))
 	suffix := strings.Fields(normalizeTokens(trailingToken))
 	if !ok || len(m.SupportedEfforts) == 1 || len(suffix) == 0 {
 		return false
 	}
 	query := strings.Fields(normalizeTokens(candidate))
 	// A suffix like "Max" must belong to the same name as every other query token.
-names:
 	for _, name := range []string{m.ID, m.DisplayName} {
 		tokens := strings.Fields(strings.ReplaceAll(normalizeTokens(name), "extra high", "xhigh"))
 		if len(tokens) < len(suffix) || !slices.Equal(tokens[len(tokens)-len(suffix):], suffix) {
 			continue
 		}
-		for _, token := range query {
-			i := slices.Index(tokens, token)
-			if i < 0 {
-				continue names
-			}
-			tokens[i] = "" // Each occurrence can match only once.
+		if consumeMatchingTokens(query, tokens) == len(query) {
+			return true
 		}
-		return true
 	}
 	return false
 }
 
-func splitTrailingEfforts(query string, models []protocol.ModelInfo, agentID string) (string, []string) {
+func splitTrailingEfforts(query string, models []protocol.ModelInfo) (string, []string) {
 	fields := strings.Fields(query)
 	if len(fields) < 2 {
 		return query, nil
@@ -529,7 +552,7 @@ func splitTrailingEfforts(query string, models []protocol.ModelInfo, agentID str
 			i--
 		}
 		level, ok := levels[last]
-		if !ok || matchesIntrinsicModelName(models, agentID, query, last) {
+		if !ok || matchesIntrinsicModelName(models, query, last) {
 			break
 		}
 		efforts = append(efforts, level)
