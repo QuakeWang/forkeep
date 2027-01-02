@@ -322,8 +322,13 @@ func (s *Store) PreviousSessionUsage(ctx context.Context, dispatchID string) (*p
 	return nil, rows.Err()
 }
 
-func checkLease(ctx context.Context, tx *sql.Tx, path string) error {
-	rows, err := tx.QueryContext(ctx, "SELECT worktree_path FROM tasks WHERE mode = 'edit' AND status = 'running'")
+func checkLease(ctx context.Context, tx *sql.Tx, path string, exclusive bool) error {
+	query := "SELECT worktree_path FROM tasks WHERE mode = 'edit' AND status = 'running'"
+	if !exclusive {
+		// Shared edits may coexist only with workers that are still executing.
+		query += " AND EXISTS (SELECT 1 FROM dispatches WHERE id = tasks.active_dispatch_id AND exec_status != 'running')"
+	}
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -342,8 +347,8 @@ func checkLease(ctx context.Context, tx *sql.Tx, path string) error {
 
 func (s *Store) CreateTaskAndDispatch(ctx context.Context, t protocol.Task, d protocol.Dispatch, acquireLease bool) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
-		if acquireLease {
-			if err := checkLease(ctx, tx, t.WorktreePath); err != nil {
+		if acquireLease || t.Mode == protocol.ModeEdit {
+			if err := checkLease(ctx, tx, t.WorktreePath, acquireLease); err != nil {
 				return err
 			}
 		}
@@ -369,8 +374,8 @@ func (s *Store) StartFollowupOrRetryDispatch(ctx context.Context, taskID string,
 		if promoteToEdit && t.Mode == protocol.ModeReadonly {
 			t.Mode = protocol.ModeEdit
 		}
-		if acquireLease {
-			if err := checkLease(ctx, tx, t.WorktreePath); err != nil {
+		if acquireLease || t.Mode == protocol.ModeEdit {
+			if err := checkLease(ctx, tx, t.WorktreePath, acquireLease); err != nil {
 				return err
 			}
 		}
@@ -402,7 +407,24 @@ func insertDispatchTx(ctx context.Context, tx *sql.Tx, d protocol.Dispatch) erro
 }
 
 func (s *Store) UpdateDispatchProcess(ctx context.Context, id string, pid, pgid int) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE dispatches SET pid = ?, pgid = ? WHERE id = ? AND exec_status = 'running'", pid, pgid, id)
+	res, err := s.db.ExecContext(ctx, "UPDATE dispatches SET pid = ?, pgid = ? WHERE id = ? AND exec_status = 'running'", pid, pgid, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n > 0 {
+		return err
+	}
+	// Stop can win before OnStarted. Persist identity while the lease is still held.
+	res, err = s.db.ExecContext(ctx, `UPDATE dispatches SET pid=?, pgid=? WHERE id=? AND exec_status='stopped'
+ AND EXISTS(SELECT 1 FROM tasks WHERE active_dispatch_id=?)`, pid, pgid, id, id)
+	if err != nil {
+		return err
+	}
+	n, err = res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrNotFound
+	}
 	return err
 }
 
@@ -425,6 +447,10 @@ func (s *Store) BindDispatchSession(ctx context.Context, dispatchID, taskID, ses
 }
 
 func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string, lastActivityAt int64) (bool, error) {
+	return s.SettleDispatchWithExit(ctx, id, status, report, exitCode, errMsg, headSHA, dirtyHash, lastActivityAt, true)
+}
+
+func (s *Store) SettleDispatchWithExit(ctx context.Context, id string, status protocol.ExecStatus, report *protocol.WorkerReport, exitCode *int, errMsg, headSHA, dirtyHash string, lastActivityAt int64, confirmed bool) (bool, error) {
 	outcome := protocol.OutcomeUnreported
 	var reportJSON string
 	if report != nil {
@@ -447,9 +473,11 @@ func (s *Store) SettleDispatch(ctx context.Context, id string, status protocol.E
 		if err != nil || n == 0 {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE tasks SET status = 'dormant', active_dispatch_id = '', updated_at = ?,
-			last_head_sha = COALESCE(NULLIF(?, ''), last_head_sha), last_dirty_hash = COALESCE(NULLIF(?, ''), last_dirty_hash)
-			WHERE id = (SELECT task_id FROM dispatches WHERE id = ?) AND active_dispatch_id = ?`, now, headSHA, dirtyHash, id, id)
+		_, err = tx.ExecContext(ctx, `UPDATE tasks SET
+ status = CASE WHEN ? THEN 'dormant' ELSE status END,
+ active_dispatch_id = CASE WHEN ? THEN '' ELSE active_dispatch_id END, updated_at = ?,
+ last_head_sha = COALESCE(NULLIF(?, ''), last_head_sha), last_dirty_hash = COALESCE(NULLIF(?, ''), last_dirty_hash)
+			WHERE id = (SELECT task_id FROM dispatches WHERE id = ?) AND active_dispatch_id = ?`, confirmed, confirmed, now, headSHA, dirtyHash, id, id)
 		settled = true
 		return err
 	})

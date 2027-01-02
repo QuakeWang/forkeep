@@ -697,7 +697,7 @@ func (c *command) spawn() int {
 	c.StringVar(&req.Title, "title", "", "short task title")
 	c.StringVar(&req.SpecFile, "spec-file", "", "path to task brief file")
 	c.StringVar(&req.Cwd, "cwd", "", "working directory (defaults to current directory)")
-	c.StringVar(&req.BaseRef, "base-ref", "", "base git ref for new worktree")
+	c.StringVar(&req.BaseRef, "base-ref", "", "base git ref for a new isolated edit worktree only")
 	sandbox := c.String("sandbox", "", "sandbox policy override")
 	c.BoolVar(&req.AllowInPlaceNoGit, "allow-in-place-no-git", false, "allow edit outside git repo")
 	c.BoolVar(&req.AllowSharedEdit, "allow-shared-edit", false, "allow concurrent in-place edits on disjoint modules/files")
@@ -947,6 +947,9 @@ func (c *command) printWait(resp protocol.WaitResponse) {
 		}
 		fmt.Fprintf(c.stdout, "%s (task=%s%s agent=%s) exec=%s outcome=%s elapsed=%ds idle=%ds\n",
 			d.DispatchID, d.TaskID, namePart, d.AgentID, d.ExecStatus, d.WorkOutcome, d.ElapsedSec, d.LastActivityAgeSec)
+		if d.CleanupPending {
+			fmt.Fprintln(c.stdout, "  cleanup_pending")
+		}
 		if d.ErrorMessage != "" {
 			fmt.Fprintf(c.stdout, "  error: %s\n", d.ErrorMessage)
 		}
@@ -1006,6 +1009,9 @@ func (c *command) printPS(resp protocol.PSResponse) {
 		if d := row.LatestDispatch; d != nil {
 			dispID = d.ID
 			execSt = string(d.ExecStatus)
+			if row.CleanupPending {
+				execSt += " (cleanup_pending)"
+			}
 			if d.ExecStatus == protocol.ExecRunning && d.StartedAt > 0 {
 				elapsed := max(0, now-d.StartedAt)
 				idle := max(0, now-d.LastActivityAt)

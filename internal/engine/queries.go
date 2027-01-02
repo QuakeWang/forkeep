@@ -209,7 +209,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 		var resumeCommand string
 		if d.ExecStatus.IsTerminal() {
 			anySettled = true
-			if taskErr == nil {
+			if taskErr == nil && task.ActiveDispatchID != d.ID {
 				resumeCommand = e.resumeHint(task, d.AgentID, d.ProviderSessionID)
 			}
 		} else {
@@ -217,6 +217,7 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 			runningIDs = append(runningIDs, d.ID)
 		}
 		items = append(items, protocol.WaitDispatchItem{
+			CleanupPending:      d.ExecStatus.IsTerminal() && task.ActiveDispatchID == d.ID,
 			DispatchID:          d.ID,
 			TaskID:              d.TaskID,
 			TaskName:            task.Name,
@@ -251,6 +252,10 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 	var nextSteps []string
 	for i, it := range items {
 		if !it.ExecStatus.IsTerminal() {
+			continue
+		}
+		if it.CleanupPending {
+			nextSteps = append(nextSteps, fmt.Sprintf("Process cleanup pending for %s. Check forkeep ps --json before editing this workspace.", it.DispatchID))
 			continue
 		}
 		latestDisp, lerr := e.store.LatestDispatch(ctx, it.TaskID)
@@ -590,6 +595,10 @@ func (e *Engine) PS(ctx context.Context, cwd string, openOnly, verbose bool, lim
 	for i := range tasks {
 		t := tasks[i].Task
 		d := tasks[i].LatestDispatch
+		if d != nil && d.ExecStatus.IsTerminal() && t.ActiveDispatchID == d.ID {
+			tasks[i].CleanupPending = true
+			continue
+		}
 		if d != nil {
 			if d.ExecStatus == protocol.ExecRunning {
 				if snap, ok := e.activeSnapshot(d.ID); ok {
@@ -688,8 +697,6 @@ func (e *Engine) Doctor(ctx context.Context) protocol.DoctorResponse {
 }
 
 func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCResponse, error) {
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
 	maxHr := req.MaxAgeHr
 	if maxHr == 0 {
 		maxHr = e.cfg.WorktreeTTLHours
@@ -704,61 +711,81 @@ func (e *Engine) GC(ctx context.Context, req protocol.GCRequest) (protocol.GCRes
 	}
 	items := make([]protocol.GCItem, 0)
 	for _, t := range tasks {
-		if t.Status == protocol.TaskClosed {
-			if _, statErr := os.Stat(t.WorktreePath); errors.Is(statErr, os.ErrNotExist) {
-				pending, err := workspace.HasPendingWorktreeCleanup(ctx, t.RepoRoot, t.WorktreePath, t.BranchName)
-				if err != nil {
-					items = append(items, protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath,
-						Action: "retained_dirty", Reason: "worktree_lookup_failed: " + err.Error()})
-					continue
-				}
-				if !pending {
-					continue
-				}
-			}
+		item, err := e.gcWorktree(ctx, t, cutoff, req.DryRun)
+		if err != nil {
+			return protocol.GCResponse{}, err
 		}
-		active, aerr := e.findRunningTaskInPath(ctx, t.ID, t.WorktreePath)
-		if aerr != nil {
-			items = append(items, protocol.GCItem{
-				TaskID:       t.ID,
-				WorktreePath: t.WorktreePath,
-				Action:       "retained_active",
-				Reason:       fmt.Sprintf("unable to verify active tasks: %v", aerr),
-			})
-			continue
+		if item.Action != "" {
+			items = append(items, item)
 		}
-		if active != nil {
-			items = append(items, protocol.GCItem{
-				TaskID:       t.ID,
-				WorktreePath: t.WorktreePath,
-				Action:       "retained_active",
-				Reason:       fmt.Sprintf("in use by running task %s", active.ID),
-			})
-			continue
-		}
-		safe, reason := workspace.CanSafeRemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, t.BaseCommit)
-		item := protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath, Reason: reason}
-		switch {
-		case !safe:
-			item.Action = "retained_dirty"
-		case req.DryRun:
-			item.Action = "would_remove"
-		default:
-			if err := workspace.RemoveWorktree(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, false); err != nil {
-				item.Action, item.Reason = "retained_dirty", err.Error()
-				if errors.Is(err, workspace.ErrBranchDeleteFailed) {
-					item.Action = "partial_cleanup"
-				}
-			} else if err := e.store.UpdateTaskStatus(ctx, t.ID, protocol.TaskClosed); err != nil {
-				return protocol.GCResponse{}, &protocol.ErrorBody{
-					Code:    "store_error",
-					Message: fmt.Sprintf("Worktree %s removed but failed to close task %s: %v", t.WorktreePath, t.ID, err),
-				}
-			} else {
-				item.Action = "removed"
-			}
-		}
-		items = append(items, item)
 	}
 	return protocol.GCResponse{Items: items}, nil
+}
+
+func (e *Engine) gcWorktree(ctx context.Context, t protocol.Task, cutoff int64, dry bool) (protocol.GCItem, error) {
+	item := protocol.GCItem{TaskID: t.ID, WorktreePath: t.WorktreePath, Action: "retained_active"}
+	release, err := e.reservePath(t.WorktreePath, "")
+	if err != nil {
+		item.Reason = "workspace reserved"
+		return item, nil
+	}
+	defer release()
+	if t.Status == protocol.TaskClosed {
+		if _, err := os.Stat(t.WorktreePath); errors.Is(err, os.ErrNotExist) {
+			pending, err := workspace.HasPendingWorktreeCleanup(ctx, t.RepoRoot, t.WorktreePath, t.BranchName)
+			if err != nil {
+				item.Action = "retained_dirty"
+				item.Reason = "worktree_lookup_failed: " + err.Error()
+				return item, nil
+			}
+			if !pending {
+				return protocol.GCItem{}, nil
+			}
+		}
+	}
+	plan, safe, reason := workspace.PlanRemoval(ctx, t.RepoRoot, t.WorktreePath, t.BranchName, t.BaseCommit, false)
+	item.Reason = reason
+	if !safe {
+		item.Action = "retained_dirty"
+		return item, nil
+	}
+	// Re-run the shared-path TTL filter after inspection, while admissions are fenced.
+	eligible, err := e.store.ListGCTargetTasks(ctx, cutoff)
+	if err != nil {
+		return item, err
+	}
+	found := false
+	for _, candidate := range eligible {
+		if candidate.ID == t.ID && candidate.UpdatedAt == t.UpdatedAt && candidate.WorktreePath == t.WorktreePath {
+			found = true
+			break
+		}
+	}
+	if !found {
+		item.Reason = "workspace recently used"
+		return item, nil
+	}
+	active, err := e.findRunningTaskInPath(ctx, "", t.WorktreePath)
+	if err != nil {
+		return item, err
+	}
+	if active != nil {
+		item.Reason = "in use by running task " + active.ID
+		return item, nil
+	}
+	if dry {
+		item.Action = "would_remove"
+		return item, nil
+	}
+	if err := plan.Remove(ctx, false); err != nil {
+		item.Action, item.Reason = "retained_dirty", err.Error()
+		if errors.Is(err, workspace.ErrBranchDeleteFailed) {
+			item.Action = "partial_cleanup"
+		}
+	} else if err := e.store.UpdateTaskStatus(ctx, t.ID, protocol.TaskClosed); err != nil {
+		return item, &protocol.ErrorBody{Code: "store_error", Message: fmt.Sprintf("Worktree %s removed but failed to close task %s: %v", t.WorktreePath, t.ID, err)}
+	} else {
+		item.Action = "removed"
+	}
+	return item, nil
 }
