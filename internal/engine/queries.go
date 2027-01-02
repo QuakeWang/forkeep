@@ -306,6 +306,9 @@ func (e *Engine) buildWaitResponse(ctx context.Context, ids []string, anyMode bo
 					if tk.Placement == protocol.PlacementNewWorktree {
 						parts = append(parts, "In `--worktree new`, linked `.git` metadata points to the source repo and may be blocked by sandboxes; run Git prep on the host (or via `--setup-cmd` on a new spawn) and avoid `git`/`.git` access inside the worker.")
 					}
+					if canResume {
+						parts = append(parts, fmt.Sprintf("To continue in this workspace with an adjusted brief, run `forkeep send --task %s --body-file <file> --json`.", ref))
+					}
 				}
 				if canResume {
 					parts = append(parts, fmt.Sprintf("To take over interactively, run `%s` from `resume_command`.", it.ResumeCommand))

@@ -96,7 +96,6 @@ func (AgyDriver) ParseLine(line []byte) []protocol.NormalizedEvent {
 			return []protocol.NormalizedEvent{{
 				Kind:              protocol.EventSessionBound,
 				ProviderSessionID: cid,
-				Raw:               append([]byte(nil), line...),
 			}}
 		}
 	case "step_update":

@@ -1067,6 +1067,9 @@ func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, tas
 	if err != nil {
 		return protocol.SpawnResponse{}, &protocol.ErrorBody{Code: "store_error", Message: err.Error()}
 	}
+	if disp.Kind != protocol.DispatchFollowup && task.Placement == protocol.PlacementNewWorktree && disp.SandboxPolicy != protocol.SandboxFullAccess {
+		delta = linkedWorktreeNotice + delta
+	}
 	launchSpec.Prompt = supervisor.BuildWorkerPrompt(task.ID, disp.ID, disp.Depth, e.cfg.MaxDepth, delta, body, disp.Kind == protocol.DispatchFollowup)
 	e.launchBackground(drv, task, disp, launchSpec, time.Duration(wallSec)*time.Second, idleTimeout, disableIdleTimeout, idleWarnAfter)
 	return protocol.SpawnResponse{
@@ -1520,6 +1523,7 @@ func (e *Engine) CloseTask(ctx context.Context, req protocol.CloseRequest) (prot
 const (
 	sharedWorkspaceNotice  = "[Forkeep Shared Workspace Notice]\nMultiple edit workers are intentionally sharing this checkout on disjoint modules/files. Modify ONLY files strictly within your assigned scope and never run destructive workspace-wide commands (`git reset`, `git checkout .`, `git clean`).\n"
 	sharedWorkspaceWarning = "shared_workspace_edit: concurrent edit allowed; keep modifications strictly within assigned files"
+	linkedWorktreeNotice   = "[Forkeep Linked Worktree Notice]\nThis workspace is an isolated linked Git worktree whose `.git` pointer references the source repository, so sandboxes may block `git` commands and `.git` access. If `git` fails, do not read or inspect `.git`; inspect and edit workspace files directly instead.\n"
 )
 
 func terminateDispatch(ap *activeProcess, pid, pgid int) bool {

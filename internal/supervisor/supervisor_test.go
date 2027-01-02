@@ -3,6 +3,7 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1508,5 +1509,76 @@ echo tick2
 	endSec := time.Now().Unix()
 	if len(got) != 2 || got[1] <= got[0] || got[0] < startSec || got[1] > endSec {
 		t.Fatalf("OnActivity timestamps = %v, want two increasing Unix seconds in [%d, %d]", got, startSec, endSec)
+	}
+}
+
+func TestRunDeduplicatesSessionBound(t *testing.T) {
+	t.Parallel()
+
+	readEvents := func(t *testing.T, artDir string) []protocol.NormalizedEvent {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(artDir, "events.ndjson"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []protocol.NormalizedEvent
+		for dec := json.NewDecoder(bytes.NewReader(data)); dec.More(); {
+			var ev protocol.NormalizedEvent
+			if err := dec.Decode(&ev); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, ev)
+		}
+		return out
+	}
+
+	// Agy emits session_bound on init, step_index=0, and result; only the first is kept with contiguous seq.
+	artDir := t.TempDir()
+	var bound []string
+	var live []protocol.NormalizedEvent
+	res := Run(context.Background(), RunParams{
+		ArtifactDir: artDir, WorkDir: t.TempDir(),
+		Driver: agyStub(`
+printf '%s\n' '{"event":"init","conversation_id":"c1","init":{"tools":["read_file"]}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"step_type":"user_input","state":"DONE"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"step_type":"tool","state":"ACTIVE","tool_name":"read_file"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK\nOUTCOME: done"}}'`),
+		OnSessionBound: func(id string) { bound = append(bound, id) },
+		OnEvent:        func(ev protocol.NormalizedEvent) { live = append(live, ev) },
+	})
+	evs := readEvents(t, artDir)
+	wantKinds := []protocol.EventKind{protocol.EventSessionBound, protocol.EventToolCall, protocol.EventMessage}
+	if res.ExecStatus != protocol.ExecCompleted || !slices.Equal(bound, []string{"c1"}) || len(evs) != len(wantKinds) || len(live) != len(wantKinds) {
+		t.Fatalf("agy dedup: status=%s bound=%v evs=%+v live=%+v", res.ExecStatus, bound, evs, live)
+	}
+	for i, kind := range wantKinds {
+		if evs[i].Kind != kind || evs[i].Seq != int64(i+1) || live[i].Seq != int64(i+1) {
+			t.Fatalf("agy event[%d]: file=%+v live=%+v, want kind=%s seq=%d", i, evs[i], live[i], kind, i+1)
+		}
+	}
+
+	// Only duplicate root session_bound events for the same session are suppressed; other sessions and child scope are preserved.
+	cases := map[string]protocol.NormalizedEvent{
+		"root1":         {Kind: protocol.EventSessionBound, ProviderSessionID: "s1"},
+		"dup_root":      {Kind: protocol.EventSessionBound, ProviderSessionID: "s1"},
+		"other_session": {Kind: protocol.EventSessionBound, ProviderSessionID: "s2"},
+		"child_same":    {Kind: protocol.EventSessionBound, MessageScope: protocol.MessageScopeChild, ProviderSessionID: "s1"},
+	}
+	artDir2 := t.TempDir()
+	res = Run(context.Background(), RunParams{
+		ArtifactDir: artDir2, WorkDir: t.TempDir(),
+		Driver: stubDriver{
+			script: `printf '%s\n' root1 dup_root other_session child_same`,
+			parse:  func(line []byte) []protocol.NormalizedEvent { return []protocol.NormalizedEvent{cases[string(line)]} },
+		},
+	})
+	evs = readEvents(t, artDir2)
+	if res.ExecStatus != protocol.ExecCompleted || len(evs) != 3 {
+		t.Fatalf("preserve cases: res=%+v evs=%+v", res, evs)
+	}
+	for i, ev := range evs {
+		if ev.Seq != int64(i+1) {
+			t.Fatalf("non-contiguous seq at %d: got %d", i, ev.Seq)
+		}
 	}
 }

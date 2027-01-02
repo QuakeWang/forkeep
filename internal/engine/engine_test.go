@@ -683,9 +683,11 @@ func TestWaitFailureHints(t *testing.T) {
 		{"ro_unborn", "", workspace.EmptyTreeSHA(ctx, repo), protocol.ModeReadonly, protocol.PlacementCurrent, protocol.SandboxReadonly,
 			[]string{"--mode edit --worktree current"}, []string{"For readonly review", "--promote-edit", "--allow-in-place-no-git", "writable_dirs"}},
 		{"edit_ww", "s3", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxWorkspaceWrite,
-			[]string{"writable_dirs", eng.paths.ConfigPath, "resume_command"}, []string{"--mode edit", "--promote-edit", "--setup-cmd"}},
+			[]string{"writable_dirs", eng.paths.ConfigPath, "forkeep send --task task_edit_ww --body-file", "resume_command"}, []string{"--mode edit", "--promote-edit", "--setup-cmd"}},
 		{"edit_ww_new_wt", "s4", "abc123", protocol.ModeEdit, protocol.PlacementNewWorktree, protocol.SandboxWorkspaceWrite,
-			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git", "resume_command"}, []string{"--mode edit", "--promote-edit"}},
+			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git", "forkeep send --task task_edit_ww_new_wt --body-file", "resume_command"}, []string{"--mode edit", "--promote-edit"}},
+		{"edit_ww_unbound", "", "abc123", protocol.ModeEdit, protocol.PlacementNewWorktree, protocol.SandboxWorkspaceWrite,
+			[]string{"writable_dirs", eng.paths.ConfigPath, "--worktree new", "--setup-cmd", ".git"}, []string{"--mode edit", "--promote-edit", "forkeep send", "resume_command"}},
 		{"edit_pinned_ro", "", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
 			[]string{"--mode edit"}, []string{"For readonly review", "--promote-edit", "writable_dirs"}},
 		{"edit_pinned_ro_bound", "s5", "abc123", protocol.ModeEdit, protocol.PlacementCurrent, protocol.SandboxReadonly,
@@ -3447,4 +3449,50 @@ func TestStopUnconfirmedReturnsRecoveryNextSteps(t *testing.T) {
 		!strings.Contains(res.NextSteps[1], "forkeep stop "+disp.ID) || !strings.Contains(res.NextSteps[1], "verify process identity") {
 		t.Fatalf("expected unconfirmed stop with recovery next_steps, got %+v", res)
 	}
+}
+
+func TestLinkedWorktreeNoticeInjection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, repo, brief := setupEngineTest(t,
+		fakeDriver{id: "bound", script: `printf '%s\n' '{"type":"session","id":"sess-wt"}' '{"type":"msg","text":"ok\nOUTCOME: done"}'`},
+	)
+	eng.cfg.AllowFullAccess = true
+
+	check := func(label string, sp protocol.SpawnResponse, err error, wantNotice bool) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		w, err := eng.Wait(ctx, protocol.WaitRequest{DispatchIDs: []string{sp.DispatchID}, BudgetSec: 10})
+		if err != nil || !w.AllSettled || len(w.Dispatches) != 1 {
+			t.Fatalf("%s wait: %+v, %v", label, w, err)
+		}
+		prompt, err := os.ReadFile(filepath.Join(w.Dispatches[0].ArtifactDir, "prompt.txt"))
+		if err != nil {
+			t.Fatalf("%s prompt: %v", label, err)
+		}
+		disp, err := eng.store.GetDispatch(ctx, sp.DispatchID)
+		if err != nil {
+			t.Fatalf("%s dispatch: %v", label, err)
+		}
+		if got := strings.Contains(string(prompt), linkedWorktreeNotice); got != wantNotice {
+			t.Fatalf("%s: linkedWorktreeNotice=%t, want %t", label, got, wantNotice)
+		}
+		if wantNotice && disp.DeltaInjected {
+			t.Fatalf("%s: linkedWorktreeNotice must not set DeltaInjected", label)
+		}
+	}
+
+	sp, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "bound", Name: "wt-task", Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree, SpecFile: brief, Cwd: repo})
+	check("spawn_new_wt", sp, err, true)
+	sent, err := eng.Send(ctx, protocol.SendRequest{TaskID: sp.TaskID, BodyFile: brief})
+	check("send_followup", sent, err, false)
+	retried, err := eng.Retry(ctx, protocol.RetryRequest{TaskID: sp.TaskID, SpecFile: brief})
+	check("retry_new_wt", retried, err, true)
+
+	spFull, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "bound", Mode: protocol.ModeEdit, Worktree: protocol.PlacementNewWorktree, Sandbox: protocol.SandboxFullAccess, SpecFile: brief, Cwd: repo})
+	check("spawn_full_access", spFull, err, false)
+	spCur, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: "bound", Mode: protocol.ModeEdit, Worktree: protocol.PlacementCurrent, SpecFile: brief, Cwd: repo})
+	check("spawn_current", spCur, err, false)
 }

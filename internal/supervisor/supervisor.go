@@ -422,6 +422,10 @@ func Run(ctx context.Context, p RunParams) (result RunResult) {
 	}
 	recordEvent := func(ev protocol.NormalizedEvent) {
 		isChild := ev.MessageScope == protocol.MessageScopeChild
+		if ev.Kind == protocol.EventSessionBound && !isChild && boundSession != "" &&
+			ev.ProviderSessionID == boundSession && ev.Text == "" && ev.Usage == nil && !ev.TurnCompleted {
+			return
+		}
 		ev.Seq = seq + 1
 		if ev.Timestamp == 0 {
 			ev.Timestamp = time.Now().Unix()

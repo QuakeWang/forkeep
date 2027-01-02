@@ -662,6 +662,10 @@ esac`)}
 
 func TestAgyUsage(t *testing.T) {
 	d := AgyDriver{}
+	if got := d.ParseLine([]byte(`{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-high","tools":["read_file"]}}`)); len(got) != 1 ||
+		got[0].Kind != protocol.EventSessionBound || got[0].ProviderSessionID != "c1" || len(got[0].Raw) != 0 {
+		t.Fatalf("init event: %+v", got)
+	}
 	const usage = `"usage":{"input_tokens":12,"cache_read_tokens":100,"output_tokens":7,"thinking_tokens":4}`
 	if got := d.ParseLine([]byte(`{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE",` + usage + `}}`)); len(got) != 0 {
 		t.Fatalf("unexpected step usage: %+v", got)
