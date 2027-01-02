@@ -1034,6 +1034,9 @@ func (e *Engine) continueTask(ctx context.Context, kind protocol.DispatchKind, r
 
 func (e *Engine) startDispatchLocked(ctx context.Context, drv driver.Driver, task protocol.Task, disp protocol.Dispatch, launchSpec driver.LaunchSpec, body, delta string, warnings []string, wallSec int, idleSec *int, promoteToEdit, allowSharedEdit bool) (protocol.SpawnResponse, error) {
 	// Paths may have changed while waiting for the lifecycle lock or an interrupted worker.
+	if err := checkTaskWorkspace(task.WorktreePath); err != nil {
+		return protocol.SpawnResponse{}, err
+	}
 	dirs, err := e.runtimeWritableDirs(drv, disp.SandboxPolicy)
 	if err != nil {
 		return protocol.SpawnResponse{}, err

@@ -900,6 +900,23 @@ func TestSpawnRollbackPreservesActiveWorktree(t *testing.T) {
 	}
 }
 
+func TestSpawnRechecksWorkspaceAfterPrepareLaunch(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	drv := preparingDriver{
+		fakeDriver: fakeDriver{id: "fake"},
+		prepare:    func(driver.LaunchSpec) error { return os.Remove(cwd) },
+	}
+	eng, _, brief := setupEngineTest(t, drv)
+	_, err := eng.Spawn(ctx, protocol.SpawnRequest{Agent: drv.ID(), Cwd: cwd, SpecFile: brief, Mode: protocol.ModeReadonly})
+	if !isErrorCode(err, "invalid_cwd") {
+		t.Errorf("expected synchronous invalid_cwd, got %v", err)
+	}
+	if ps, err := eng.PS(ctx, "", false, false, 0); err != nil || len(ps.Tasks) != 0 {
+		t.Fatalf("expected no persisted tasks, got %+v, %v", ps, err)
+	}
+}
+
 func TestSpawnRechecksWritableDirsAfterLifecycleWait(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
